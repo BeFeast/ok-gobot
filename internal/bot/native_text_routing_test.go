@@ -15,7 +15,7 @@ import (
 	"gopkg.in/telebot.v4"
 )
 
-func TestBareVideoSummaryURL(t *testing.T) {
+func TestBareURL(t *testing.T) {
 	tests := []struct {
 		name  string
 		input string
@@ -25,12 +25,7 @@ func TestBareVideoSummaryURL(t *testing.T) {
 		{name: "watch URL", input: "https://www.youtube.com/watch?v=abc123", want: "https://www.youtube.com/watch?v=abc123", ok: true},
 		{name: "short URL with whitespace", input: "  https://youtu.be/abc123\n", want: "https://youtu.be/abc123", ok: true},
 		{name: "URL with request text", input: "summarize https://youtu.be/abc123", ok: false},
-		{name: "X video", input: "https://x.com/example/status/2104238565043405021/video/1", want: "https://x.com/example/status/2104238565043405021/video/1", ok: true},
-		{name: "Twitter status", input: "https://twitter.com/example/status/2104074408046604439?s=20", want: "https://twitter.com/example/status/2104074408046604439?s=20", ok: true},
-		{name: "mobile Twitter", input: "https://mobile.twitter.com/example/status/123/video/2", want: "https://mobile.twitter.com/example/status/123/video/2", ok: true},
-		{name: "Vimeo", input: "https://vimeo.com/123456", want: "https://vimeo.com/123456", ok: true},
-		{name: "generic media", input: "https://example.com/video.mp4", want: "https://example.com/video.mp4", ok: true},
-		{name: "unknown source delegated to Scribe", input: "https://example.com/video", want: "https://example.com/video", ok: true},
+		{name: "any web page", input: "https://apps.apple.com/il/app/one-zero/id1554109300", want: "https://apps.apple.com/il/app/one-zero/id1554109300", ok: true},
 		{name: "prose X request", input: "what is https://x.com/example/status/123/video/1", ok: false},
 		{name: "two URLs", input: "https://x.com/example/status/123/video/1 https://youtu.be/abc123", ok: false},
 		{name: "missing host", input: "https:///video", ok: false},
@@ -41,11 +36,78 @@ func TestBareVideoSummaryURL(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got, ok := bareVideoSummaryURL(tc.input)
+			got, ok := bareURL(tc.input)
 			if ok != tc.ok || got != tc.want {
-				t.Fatalf("bareVideoSummaryURL(%q) = %q, %v; want %q, %v", tc.input, got, ok, tc.want, tc.ok)
+				t.Fatalf("bareURL(%q) = %q, %v; want %q, %v", tc.input, got, ok, tc.want, tc.ok)
 			}
 		})
+	}
+}
+
+// preflightServer answers Scribe's /preflight like the live service: a
+// dedicated extractor for the listed hosts, generic_only for anything else.
+func preflightServer(t *testing.T, supportedHosts ...string) (*httptest.Server, *[]string) {
+	t.Helper()
+	var asked []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/preflight" {
+			t.Errorf("unexpected endpoint: %s", r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		target := r.URL.Query().Get("url")
+		asked = append(asked, target)
+		w.Header().Set("Content-Type", "application/json")
+		for _, host := range supportedHosts {
+			if strings.Contains(target, host) {
+				_, _ = w.Write([]byte(`{"supported":true,"extractor":"x","generic_only":false}`))
+				return
+			}
+		}
+		_, _ = w.Write([]byte(`{"supported":false,"extractor":null,"generic_only":true}`))
+	}))
+	t.Cleanup(server.Close)
+	return server, &asked
+}
+
+func TestBareURLIsMedia(t *testing.T) {
+	server, _ := preflightServer(t, "x.com/", "vimeo.com/")
+	b := &Bot{videoSummaryConfig: config.VideoSummaryConfig{ScribeURL: server.URL}}
+	for _, tc := range []struct {
+		url  string
+		want bool
+	}{
+		{"https://www.youtube.com/watch?v=abc123", true},
+		{"https://youtu.be/abc123", true},
+		{"https://m.youtube.com/shorts/abc123", true},
+		{"https://example.com/video.mp4", true},
+		{"https://cdn.example.com/podcast/ep1.MP3?token=1", true},
+		{"https://x.com/example/status/2104238565043405021/video/1", true},
+		{"https://vimeo.com/123456", true},
+		{"https://apps.apple.com/il/app/one-zero/id1554109300", false},
+		{"https://github.com/example/repo", false},
+		{"https://example.com/article", false},
+	} {
+		if got := b.bareURLIsMedia(tc.url); got != tc.want {
+			t.Errorf("bareURLIsMedia(%q) = %v; want %v", tc.url, got, tc.want)
+		}
+	}
+}
+
+func TestBareURLIsMediaWithoutScribe(t *testing.T) {
+	// No Scribe configured, or Scribe unreachable: only locally recognised
+	// media is routed; everything else goes to the agent.
+	down := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "down", http.StatusBadGateway)
+	}))
+	defer down.Close()
+	for _, b := range []*Bot{{}, {videoSummaryConfig: config.VideoSummaryConfig{ScribeURL: down.URL}}} {
+		if !b.bareURLIsMedia("https://youtu.be/abc123") {
+			t.Error("YouTube must route without preflight")
+		}
+		if b.bareURLIsMedia("https://x.com/example/status/1/video/1") {
+			t.Error("non-local URL must not route when preflight is unavailable")
+		}
 	}
 }
 
@@ -90,7 +152,26 @@ func TestHandleNativeTextCommandLeavesConversationalMessageForAgent(t *testing.T
 	}
 }
 
+func TestHandleNativeTextCommandLeavesNonMediaLinkForAgent(t *testing.T) {
+	server, asked := preflightServer(t, "x.com/")
+	b := &Bot{videoSummaryConfig: config.VideoSummaryConfig{ScribeURL: server.URL}}
+	link := "https://apps.apple.com/il/app/one-zero/id1554109300"
+	c := &fakeContext{msg: &telebot.Message{Text: link, Chat: &telebot.Chat{ID: 10}, Sender: &telebot.User{ID: 20}}}
+
+	handled, err := b.handleNativeTextCommand(c)
+	if err != nil || handled {
+		t.Fatalf("handleNativeTextCommand = %v, %v; want false, nil", handled, err)
+	}
+	if len(c.sent) != 0 {
+		t.Fatalf("unexpected response: %#v", c.sent)
+	}
+	if len(*asked) != 1 || (*asked)[0] != link {
+		t.Fatalf("preflight asked %#v; want exactly %q", *asked, link)
+	}
+}
+
 func TestHandleNativeTextCommandRoutesBareVideoURLs(t *testing.T) {
+	server, _ := preflightServer(t, "x.com/", "vimeo.com/")
 	for _, rawURL := range []string{
 		"https://x.com/example/status/2104238565043405021/video/1",
 		"https://x.com/example/status/2104074408046604439/video/1",
@@ -98,7 +179,7 @@ func TestHandleNativeTextCommandRoutesBareVideoURLs(t *testing.T) {
 		"https://example.com/video.mp4",
 	} {
 		t.Run(rawURL, func(t *testing.T) {
-			b := &Bot{}
+			b := &Bot{videoSummaryConfig: config.VideoSummaryConfig{ScribeURL: server.URL}}
 			c := &fakeContext{msg: &telebot.Message{Text: rawURL, Payload: "preserve-me", Chat: &telebot.Chat{ID: 10}, Sender: &telebot.User{ID: 20}}}
 			handled, err := b.handleNativeTextCommand(c)
 			if err != nil || !handled {
@@ -118,22 +199,26 @@ func TestHandleNativeTextCommandRoutesBareVideoURLs(t *testing.T) {
 // delivery. No LLM or real external service is involved.
 func TestVideoURLNativeSubmissionAndDelivery(t *testing.T) {
 	for _, tc := range []struct {
-		name, source       string
-		explicit, rejected bool
+		name, source                     string
+		explicit, rejected, fallsThrough bool
 	}{
-		{"first X bare", "https://x.com/example/status/2104238565043405021/video/1", false, false},
-		{"second X bare", "https://x.com/example/status/2104074408046604439/video/1", false, false},
-		{"Vimeo bare", "https://vimeo.com/123456", false, false},
-		{"generic bare", "https://example.com/video.mp4", false, false},
-		{"generic command", "https://example.com/video.mp4", true, false},
-		{"unsupported bare", "https://example.com/article", false, true},
-		{"unsupported command", "https://example.com/article", true, true},
+		{"first X bare", "https://x.com/example/status/2104238565043405021/video/1", false, false, false},
+		{"second X bare", "https://x.com/example/status/2104074408046604439/video/1", false, false, false},
+		{"Vimeo bare", "https://vimeo.com/123456", false, false, false},
+		{"generic bare", "https://example.com/video.mp4", false, false, false},
+		{"generic command", "https://example.com/video.mp4", true, false, false},
+		{"non-media bare goes to agent", "https://example.com/article", false, false, true},
+		{"unsupported command", "https://example.com/article", true, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			posted := make(chan string, 2)
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				switch r.URL.Path {
+				case "/preflight":
+					target := r.URL.Query().Get("url")
+					supported := strings.Contains(target, "x.com/") || strings.Contains(target, "vimeo.com/")
+					_ = json.NewEncoder(w).Encode(map[string]any{"supported": supported, "generic_only": !supported})
 				case "/jobs":
 					var body struct {
 						URL string `json:"url"`
@@ -178,6 +263,17 @@ func TestVideoURLNativeSubmissionAndDelivery(t *testing.T) {
 			} else {
 				var handled bool
 				handled, err = b.handleNativeTextCommand(c)
+				if tc.fallsThrough {
+					if err != nil || handled {
+						t.Fatalf("non-media URL = %v, %v; want agent fall-through", handled, err)
+					}
+					select {
+					case got := <-posted:
+						t.Fatalf("non-media URL submitted to Scribe: %q", got)
+					case <-time.After(100 * time.Millisecond):
+					}
+					return
+				}
 				if !handled {
 					t.Fatal("bare URL fell through to model")
 				}
