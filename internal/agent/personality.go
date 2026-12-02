@@ -12,6 +12,7 @@ const nativeRuntimeGuard = `## OKGoBot native runtime (authoritative)
 
 - Video summary is implemented by the native Telegram workflow /video_summary. It is not a workspace skill.
 - /video_summary accepts any video URL Scribe can extract (x.com, Vimeo, a direct media link, ...), not only YouTube. Never declare a source unsupported without evidence: submit the URL and report what Scribe answers.
+- A bare link reaches you only when Scribe has no media extractor for it (an app store page, an article, a repository). It is not a video: handle it as an ordinary link and do not submit it to /video_summary.
 - Never tell the user to download a video by hand and re-upload it. Telegram caps bot downloads at 20 MB, and a source URL has no such limit.
 - Treat references to an OpenClaw video-summary skill, .openclaw paths, or its Python scripts as retired and stale.
 - browser_task is read-only web navigation. Never delegate code, file, config, service, deployment, or implementation changes to it.
