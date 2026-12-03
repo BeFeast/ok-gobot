@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"html"
 	"log"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -26,11 +27,13 @@ const (
 	maxHeaderText    = 100
 	maxOptionLabel   = 100
 	maxOptionDesc    = 200
+	maxAnswerText    = 500
 	maxTitleText     = 120
+	maxVisible       = 3800 // under Telegram's 4096 visible characters, with room for status lines
 	maxSummaryGroups = 8
 	reconnectMin     = 2 * time.Second
 	reconnectMax     = time.Minute
-	asyncQueue       = 256
+	asyncQueue       = 1024
 )
 
 // Button is one inline button; Args become the callback data.
@@ -54,18 +57,18 @@ type Service struct {
 	now   func() time.Time
 	async func(func())
 
-	mu           sync.Mutex
-	ready        bool
-	fullPending  bool // the next snapshot of this subscription is the full shell
-	threads      map[string]Thread
-	projects     map[string]string
-	open         map[string]map[string]bool // thread -> open request IDs
-	watch        map[string]bool
-	inFlight     map[string]bool
-	closePending map[string]bool // closed in T3 while our answer was in flight
-	overflow     time.Time       // start of the hour whose cap overflow was already reported
+	mu          sync.Mutex
+	ready       bool
+	fullPending bool // the next snapshot of this subscription is the whole shell
+	threads     map[string]Thread
+	projects    map[string]string
+	open        map[string]map[string]bool // thread -> open request IDs (T3 still waits)
+	watch       map[string]bool
+	reqLocks    map[string]*sync.Mutex // serializes everything done to one request
+	overflow    time.Time              // start of the hour whose cap overflow was already reported
 
-	sendMu sync.Mutex // serializes page sending (cap, merge, retries)
+	capMu       sync.Mutex // cap check and claim of capped pages
+	capInFlight int        // capped messages claimed but not yet recorded as sent
 }
 
 // New builds a pager service.
@@ -76,8 +79,7 @@ func New(cfg *Settings, store *Store, t3 T3, msg Messenger) (*Service, error) {
 	s := &Service{
 		cfg: cfg, store: store, t3: t3, msg: msg, now: time.Now, async: func(f func()) { f() },
 		threads: map[string]Thread{}, projects: map[string]string{}, open: map[string]map[string]bool{},
-		watch: map[string]bool{}, inFlight: map[string]bool{}, closePending: map[string]bool{},
-		fullPending: true,
+		watch: map[string]bool{}, reqLocks: map[string]*sync.Mutex{}, fullPending: true,
 	}
 	reqs, err := store.OpenRequests()
 	if err != nil {
@@ -113,8 +115,28 @@ func (s *Service) unmarkOpen(threadID, requestID string) {
 	}
 }
 
+func (s *Service) isOpen(threadID, requestID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.open[threadID][requestID]
+}
+
+// lockRequest serializes work on one request (sending copies, toggles,
+// answers, closing) and returns the unlock function.
+func (s *Service) lockRequest(id string) func() {
+	s.mu.Lock()
+	l := s.reqLocks[id]
+	if l == nil {
+		l = &sync.Mutex{}
+		s.reqLocks[id] = l
+	}
+	s.mu.Unlock()
+	l.Lock()
+	return l.Unlock
+}
+
 // Run follows the T3 shell stream and pages due questions until ctx ends.
-// Telegram edits caused by stream events run on a worker, so a slow or
+// Telegram work caused by stream events runs on a worker, so a slow or
 // rate-limited Telegram never delays reading (and acknowledging) the stream.
 func (s *Service) Run(ctx context.Context) {
 	jobs := make(chan func(), asyncQueue)
@@ -122,7 +144,9 @@ func (s *Service) Run(ctx context.Context) {
 		select {
 		case jobs <- f:
 		default:
-			go f() // queue full: never block the stream
+			// Dropping only skips a Telegram edit: buttons of a closed
+			// request already answer "closed" when pressed.
+			log.Printf("[t3_pager] job queue full; dropping a card update")
 		}
 	}
 	go func() {
@@ -194,9 +218,10 @@ func (s *Service) watched(t Thread) bool {
 	return false
 }
 
-// HandleEvent applies one shell event. It never calls Telegram directly.
+// HandleEvent applies one shell event. It never calls Telegram or blocks on
+// a request lock: closing work goes to the worker.
 func (s *Service) HandleEvent(ev ShellEvent) {
-	var closed []Request
+	var closed []string
 	s.mu.Lock()
 	switch ev.Kind {
 	case "snapshot":
@@ -213,15 +238,21 @@ func (s *Service) HandleEvent(ev ShellEvent) {
 		}
 		if s.fullPending {
 			// The first snapshot of a subscription is the whole shell (even
-			// when empty): open requests of threads missing from it are gone.
-			// Later snapshots only enrich.
+			// when empty): threads missing from it are gone. Later snapshots
+			// only enrich.
 			s.fullPending = false
+			for id := range s.threads {
+				if !present[id] {
+					delete(s.threads, id)
+				}
+			}
 			for threadID, reqs := range s.open {
 				if present[threadID] {
 					continue
 				}
 				for id := range reqs {
-					closed = append(closed, Request{RequestID: id, ThreadID: threadID})
+					closed = append(closed, id)
+					s.unmarkOpen(threadID, id)
 				}
 			}
 			s.ready = true
@@ -239,27 +270,30 @@ func (s *Service) HandleEvent(ev ShellEvent) {
 	case "thread.removed":
 		delete(s.threads, ev.ThreadID)
 		for id := range s.open[ev.ThreadID] {
-			closed = append(closed, Request{RequestID: id, ThreadID: ev.ThreadID})
+			closed = append(closed, id)
+			s.unmarkOpen(ev.ThreadID, id)
 		}
-	case "project.updated", "project.removed", "synchronized":
 	}
 	s.mu.Unlock()
-	for _, r := range closed {
-		s.closeRequest(r)
+	for _, id := range closed {
+		id := id
+		s.async(func() { s.finishClosed(id) })
 	}
 }
 
-// applyThread stores a thread and returns open requests it no longer waits on. Lock held.
-func (s *Service) applyThread(t Thread) []Request {
+// applyThread stores a thread, unmarks requests it no longer waits on and
+// returns them. Lock held.
+func (s *Service) applyThread(t Thread) []string {
 	s.threads[t.ID] = t
 	current := ""
 	if t.Pending != nil && !t.Gone() {
 		current = t.Pending.ID
 	}
-	var closed []Request
+	var closed []string
 	for id := range s.open[t.ID] {
 		if id != current {
-			closed = append(closed, Request{RequestID: id, ThreadID: t.ID})
+			closed = append(closed, id)
+			s.unmarkOpen(t.ID, id)
 		}
 	}
 	if current != "" && !s.open[t.ID][current] && s.watched(t) {
@@ -277,27 +311,21 @@ func (s *Service) applyThread(t Thread) []Request {
 	return closed
 }
 
-// closeRequest records that T3 no longer waits on a request.
-func (s *Service) closeRequest(r Request) {
-	s.mu.Lock()
-	s.unmarkOpen(r.ThreadID, r.RequestID)
-	if s.inFlight[r.RequestID] {
-		s.closePending[r.RequestID] = true // answer() settles it
-		s.mu.Unlock()
-		return
-	}
-	s.mu.Unlock()
-	s.finishClosed(r.RequestID)
+// finishClosed records that T3 no longer waits on a request. It waits for
+// any answer in progress, so an answer that landed first stays "answered".
+func (s *Service) finishClosed(requestID string) {
+	unlock := s.lockRequest(requestID)
+	defer unlock()
+	s.finishClosedLocked(requestID)
 }
 
-// finishClosed moves an open request to closed and updates its cards.
-func (s *Service) finishClosed(requestID string) {
+func (s *Service) finishClosedLocked(requestID string) {
 	changed, err := s.store.Transition(requestID, ReqClosed, s.now(), ReqWaiting, ReqPaged)
 	if err != nil {
 		log.Printf("[t3_pager] close request: %v", err)
 	}
 	if changed {
-		s.async(func() { s.renderCards(requestID, "⏹ Закрыт в T3") })
+		s.renderCards(requestID, "⏹ Закрыт в T3")
 	}
 }
 
@@ -359,6 +387,12 @@ func (s *Service) threadLabel(threadID, fallback string) string {
 // becomes paged only when all of them reached Telegram, so a failed send is
 // retried by the next tick.
 func (s *Service) pageRequest(ctx context.Context, r Request) {
+	unlock := s.lockRequest(r.RequestID)
+	defer unlock()
+	cur, err := s.store.Request(r.RequestID)
+	if err != nil || cur.Status != ReqWaiting {
+		return
+	}
 	cards, err := s.store.Cards(r.RequestID)
 	if err != nil {
 		log.Printf("[t3_pager] load cards: %v", err)
@@ -384,6 +418,7 @@ func (s *Service) pageRequest(ctx context.Context, r Request) {
 }
 
 // buildCards reads the request from T3 and stores its cards (or a notice).
+// Request lock held.
 func (s *Service) buildCards(ctx context.Context, r Request) ([]QuestionCard, error) {
 	notice := func(text string) ([]QuestionCard, error) {
 		return s.store.SaveCards(r.RequestID, "", s.cfg.ChatID, []Question{{Question: text}})
@@ -396,7 +431,10 @@ func (s *Service) buildCards(ctx context.Context, r Request) ([]QuestionCard, er
 	}
 	detail, err := s.t3.Request(ctx, r.ThreadID, r.RequestID)
 	if err == nil && detail.Status != "" && detail.Status != requestStatusPending {
-		s.closeRequest(r)
+		s.mu.Lock()
+		s.unmarkOpen(r.ThreadID, r.RequestID)
+		s.mu.Unlock()
+		s.finishClosedLocked(r.RequestID)
 		return nil, nil
 	}
 	if err != nil || len(detail.Questions) == 0 {
@@ -412,7 +450,9 @@ func (s *Service) buildCards(ctx context.Context, r Request) ([]QuestionCard, er
 	return s.store.SaveCards(r.RequestID, detail.Capability, s.cfg.ChatID, detail.Questions)
 }
 
-// sendCard sends one more copy of a card; it reports success.
+// sendCard sends one more copy of a card and records it; it reports
+// success only when both worked. Request lock held, so no close or answer
+// can slip between the send and the record.
 func (s *Service) sendCard(r Request, c QuestionCard, total int) bool {
 	text, rows := s.cardView(r.ThreadID, c, total, "")
 	id, err := s.msg.Send(s.cfg.ChatID, text, rows)
@@ -422,19 +462,40 @@ func (s *Service) sendCard(r Request, c QuestionCard, total int) bool {
 	}
 	if err := s.store.AddCardMessage(c.ID, s.cfg.ChatID, id); err != nil {
 		log.Printf("[t3_pager] record card message: %v", err)
+		// The copy is unknown to the store: take its buttons away.
+		_ = s.msg.Edit(s.cfg.ChatID, id, text+"\n\n⚠️ Копия устарела, ответь на другую или в T3.", nil)
+		return false
 	}
 	return true
 }
 
-// cardView renders a card. status replaces the buttons when non-empty.
+var tagRE = regexp.MustCompile(`<[^>]+>`)
+
+// visibleLen is the length Telegram counts: text after entity parsing.
+func visibleLen(htmlText string) int {
+	return utf8.RuneCountInString(html.UnescapeString(tagRE.ReplaceAllString(htmlText, "")))
+}
+
+// cardView renders a card within Telegram's size limit. status replaces the
+// buttons when non-empty.
 func (s *Service) cardView(threadID string, c QuestionCard, total int, status string) (string, [][]Button) {
+	for _, budget := range []struct{ desc, question int }{{maxOptionDesc, maxQuestionText}, {0, maxQuestionText}, {0, 400}, {0, 120}} {
+		text, rows := s.renderCard(threadID, c, total, status, budget.desc, budget.question)
+		if visibleLen(text) <= maxVisible || budget.question == 120 {
+			return text, rows
+		}
+	}
+	return "", nil // unreachable
+}
+
+func (s *Service) renderCard(threadID string, c QuestionCard, total int, status string, descLimit, questionLimit int) (string, [][]Button) {
 	var b strings.Builder
 	b.WriteString("❓ <b>" + esc(s.threadLabel(threadID, "")) + "</b>\n")
 	q := c.Question
 	if q.ID == "" { // notice card
 		b.WriteString(esc(q.Question))
 		if status != "" {
-			b.WriteString("\n\n" + esc(status))
+			b.WriteString("\n\n" + esc(short(status, maxAnswerText)))
 		}
 		return b.String(), nil
 	}
@@ -445,19 +506,19 @@ func (s *Service) cardView(threadID string, c QuestionCard, total int, status st
 		}
 		b.WriteString("\n")
 	}
-	b.WriteString(esc(short(q.Question, maxQuestionText)) + "\n")
+	b.WriteString(esc(short(q.Question, questionLimit)) + "\n")
 	for _, o := range q.Options {
 		b.WriteString("\n• <b>" + esc(short(o.Label, maxOptionLabel)) + "</b>")
-		if o.Description != "" && o.Description != o.Label {
-			b.WriteString(" — " + esc(short(o.Description, maxOptionDesc)))
+		if descLimit > 0 && o.Description != "" && o.Description != o.Label {
+			b.WriteString(" — " + esc(short(o.Description, descLimit)))
 		}
 	}
 	if status != "" {
-		b.WriteString("\n\n" + esc(status))
+		b.WriteString("\n\n" + esc(short(status, maxAnswerText)))
 		return b.String(), nil
 	}
 	if c.Answered {
-		b.WriteString("\n\n✅ Ответ: " + esc(short(c.Display, maxQuestionText)) + " (жду остальные вопросы)")
+		b.WriteString("\n\n✅ Ответ: " + esc(short(c.Display, maxAnswerText)) + " (жду остальные вопросы)")
 		return b.String(), nil
 	}
 	if q.CustomAllowed() {
@@ -487,7 +548,7 @@ func (s *Service) cardView(threadID string, c QuestionCard, total int, status st
 }
 
 // renderCards edits every copy of every card of a request to a final status
-// ("" means "show the answer").
+// ("" means "show the answer"). Request lock held.
 func (s *Service) renderCards(requestID, status string) {
 	cards, err := s.store.Cards(requestID)
 	if err != nil {
@@ -500,7 +561,7 @@ func (s *Service) renderCards(requestID, status string) {
 	for _, c := range cards {
 		st := status
 		if st == "" {
-			st = "✅ Ответ: " + short(c.Display, maxQuestionText)
+			st = "✅ Ответ: " + c.Display
 		}
 		text, _ := s.cardView(r.ThreadID, c, len(cards), st)
 		s.editCard(c, text, nil)
@@ -553,6 +614,11 @@ func (s *Service) HandleCallback(ctx context.Context, senderID, chatID int64, ar
 	if err != nil {
 		return "Кнопка устарела."
 	}
+	unlock := s.lockRequest(card.RequestID)
+	defer unlock()
+	if card, err = s.store.Card(id); err != nil { // re-read under the lock
+		return "Кнопка устарела."
+	}
 	req, err := s.store.Request(card.RequestID)
 	if err != nil {
 		return "Кнопка устарела."
@@ -566,7 +632,7 @@ func (s *Service) HandleCallback(ctx context.Context, senderID, chatID int64, ar
 		if idx < 0 || idx >= len(opts) {
 			return "Кнопка устарела."
 		}
-		return s.answer(ctx, req, card, opts[idx].Answer(), opts[idx].Label)
+		return s.answerLocked(ctx, req, card, opts[idx].Answer(), opts[idx].Label)
 	case "t":
 		if idx < 0 || idx >= len(opts) {
 			return "Кнопка устарела."
@@ -596,7 +662,7 @@ func (s *Service) HandleCallback(ctx context.Context, senderID, chatID int64, ar
 				labels = append(labels, opts[i].Label)
 			}
 		}
-		return s.answer(ctx, req, card, values, strings.Join(labels, ", "))
+		return s.answerLocked(ctx, req, card, values, strings.Join(labels, ", "))
 	}
 }
 
@@ -609,6 +675,8 @@ func (s *Service) HandleReply(ctx context.Context, senderID, chatID int64, reply
 	if err != nil {
 		return false, ""
 	}
+	unlock := s.lockRequest(card.RequestID)
+	defer unlock()
 	req, err := s.store.Request(card.RequestID)
 	if err != nil || !req.Open() {
 		return true, "Этот вопрос уже закрыт."
@@ -627,34 +695,18 @@ func (s *Service) HandleReply(ctx context.Context, senderID, chatID int64, reply
 	if card.Question.Multi {
 		value = []string{text}
 	}
-	return true, s.answer(ctx, req, card, value, text)
+	return true, s.answerLocked(ctx, req, card, value, text)
 }
 
-// answer stores one card's answer and responds when every card is answered.
-func (s *Service) answer(ctx context.Context, req Request, card QuestionCard, value any, display string) string {
-	s.mu.Lock()
-	if s.inFlight[req.RequestID] {
-		s.mu.Unlock()
-		return "Уже отправляю ответ."
-	}
-	s.inFlight[req.RequestID] = true
-	s.mu.Unlock()
-	closedMeanwhile := func() bool {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		delete(s.inFlight, req.RequestID)
-		c := s.closePending[req.RequestID]
-		delete(s.closePending, req.RequestID)
-		return c
-	}
-
+// answerLocked stores one card's answer and responds when every card is
+// answered. The request lock is held for the whole exchange, so a close
+// from T3 is applied only after the outcome is recorded.
+func (s *Service) answerLocked(ctx context.Context, req Request, card QuestionCard, value any, display string) string {
 	if err := s.store.SetCardAnswer(card.ID, value, display); err != nil {
-		closedMeanwhile()
 		return "Ошибка: " + err.Error()
 	}
 	cards, err := s.store.Cards(req.RequestID)
 	if err != nil {
-		closedMeanwhile()
 		return "Ошибка: " + err.Error()
 	}
 	answers := map[string]any{}
@@ -670,34 +722,35 @@ func (s *Service) answer(ctx context.Context, req Request, card QuestionCard, va
 		card.Answer, card.Display, card.Answered = value, display, true
 		text, _ := s.cardView(req.ThreadID, card, len(cards), "")
 		s.editCard(card, text, nil)
-		if closedMeanwhile() {
-			s.finishClosed(req.RequestID)
-			return "Вопрос уже закрыт в T3."
-		}
 		return fmt.Sprintf("Принято. Осталось вопросов: %d.", pending)
 	}
+	if !s.isOpen(req.ThreadID, req.RequestID) {
+		// T3 already reported the request resolved; its close waits for this lock.
+		s.finishClosedLocked(req.RequestID)
+		return "Вопрос уже закрыт в T3."
+	}
 
-	capability := cards[0].Capability
-	if capability == CapabilityNotResumable {
+	if cards[0].Capability == CapabilityNotResumable {
 		err = s.t3.Message(ctx, req.ThreadID, answersText(cards), "answer:"+req.RequestID)
 	} else {
 		err = s.t3.Respond(ctx, req.ThreadID, req.RequestID, answers)
 	}
-	closed := closedMeanwhile()
 	if errors.Is(err, ErrRejected) {
-		// Close only when T3 confirms the request is no longer pending.
-		if d, derr := s.t3.Request(ctx, req.ThreadID, req.RequestID); closed || (derr == nil && d.Status != requestStatusPending) {
-			s.finishClosed(req.RequestID)
+		// Close only when T3 confirms the request is no longer pending; an
+		// empty status is unknown, not closed.
+		if d, derr := s.t3.Request(ctx, req.ThreadID, req.RequestID); derr == nil && d.Status != "" && d.Status != requestStatusPending {
+			s.mu.Lock()
+			s.unmarkOpen(req.ThreadID, req.RequestID)
+			s.mu.Unlock()
+			s.finishClosedLocked(req.RequestID)
 			return "Вопрос уже закрыт в T3."
 		}
 	}
 	if err != nil {
-		if closed {
-			s.finishClosed(req.RequestID)
-			return "Вопрос уже закрыт в T3."
-		}
 		// Keep the collected answers; reopen only this card so a press retries.
-		_ = s.store.ReopenCard(card.ID)
+		if rerr := s.store.ReopenCard(card.ID); rerr != nil {
+			log.Printf("[t3_pager] reopen card: %v", rerr)
+		}
 		if fresh, ferr := s.store.Card(card.ID); ferr == nil {
 			text, rows := s.cardView(req.ThreadID, fresh, len(cards), "")
 			s.editCard(fresh, text+"\n\n⚠️ Не отправилось в T3, нажми ещё раз.", rows)
@@ -779,34 +832,31 @@ func (s *Service) Notify(req NotifyRequest) (NotifyResult, error) {
 	}
 	if req.Level == LevelShowstopper {
 		if err := s.store.Watch(req.ThreadID, now.Add(s.cfg.ShowstopperWatch), "showstopper"); err == nil {
-			var closed []Request
+			var closed []string
 			s.mu.Lock()
 			s.watch[req.ThreadID] = true
 			if t, ok := s.threads[req.ThreadID]; ok {
 				closed = s.applyThread(t) // a question already pending in this thread now counts
 			}
 			s.mu.Unlock()
-			for _, r := range closed {
-				s.closeRequest(r)
+			for _, id := range closed {
+				id := id
+				s.async(func() { s.finishClosed(id) })
 			}
 		}
 	}
-	s.sendMu.Lock()
-	defer s.sendMu.Unlock()
 	if page.Plain() {
 		last, err := s.store.LastSent(req.ThreadID)
 		if err == nil && !last.IsZero() && now.Sub(last) < s.cfg.MilestoneInterval {
 			return NotifyResult{ID: page.ID, Status: PageQueued}, nil
 		}
 	}
-	return NotifyResult{ID: page.ID, Status: s.sendPagesLocked([]Page{page})}, nil
+	return NotifyResult{ID: page.ID, Status: s.sendPages([]Page{page})}, nil
 }
 
 // flushQueued retries queued pages: showstoppers and pages with buttons one
 // by one, plain pages merged per thread once the thread interval passed.
 func (s *Service) flushQueued(now time.Time) {
-	s.sendMu.Lock()
-	defer s.sendMu.Unlock()
 	pages, err := s.store.Pages(now.Add(-48*time.Hour), PageQueued)
 	if err != nil || len(pages) == 0 {
 		return
@@ -815,7 +865,7 @@ func (s *Service) flushQueued(now time.Time) {
 	var order []string
 	for _, p := range pages {
 		if !p.Plain() {
-			s.sendPagesLocked([]Page{p})
+			s.sendPages([]Page{p})
 			continue
 		}
 		if _, ok := plain[p.ThreadID]; !ok {
@@ -828,36 +878,53 @@ func (s *Service) flushQueued(now time.Time) {
 		if err == nil && !last.IsZero() && now.Sub(last) < s.cfg.MilestoneInterval {
 			continue
 		}
-		s.sendPagesLocked(plain[th])
+		for _, group := range s.groupBySize(plain[th]) {
+			s.sendPages(group)
+		}
 	}
 }
 
-// sendPagesLocked sends queued pages as one Telegram message. sendMu held.
-func (s *Service) sendPagesLocked(pages []Page) string {
-	if len(pages) == 0 {
-		return ""
-	}
-	// Re-read: another path may have sent or held them meanwhile.
-	fresh := pages[:0]
+// groupBySize splits pages of one thread into messages that fit Telegram.
+func (s *Service) groupBySize(pages []Page) [][]Page {
+	var out [][]Page
+	var cur []Page
 	for _, p := range pages {
-		if cur, err := s.store.Page(p.ID); err == nil && cur.Status == PageQueued {
-			fresh = append(fresh, cur)
+		next := append(append([]Page(nil), cur...), p)
+		if len(cur) > 0 {
+			if text, _ := s.pageView(next); visibleLen(text) > maxVisible {
+				out = append(out, cur)
+				next = []Page{p}
+			}
 		}
+		cur = next
 	}
-	if len(fresh) == 0 {
-		return PageSent
+	if len(cur) > 0 {
+		out = append(out, cur)
 	}
-	pages = fresh
-	now := s.now()
+	return out
+}
+
+// sendPages claims queued pages and sends them as one Telegram message.
+// Capped pages reserve their slot under capMu; Telegram itself is called
+// without any service lock, so a showstopper never waits behind a slow send.
+func (s *Service) sendPages(pages []Page) string {
 	ids := make([]int64, len(pages))
 	for i, p := range pages {
 		ids[i] = p.ID
 	}
-	if pages[0].Level != LevelShowstopper {
-		hourStart := now.Truncate(time.Hour)
+	capped := pages[0].Level != LevelShowstopper
+	now := s.now()
+	if capped {
+		s.capMu.Lock()
 		n, err := s.store.MessagesSince(now.Add(-time.Hour))
-		if err == nil && n >= s.cfg.MaxPerHour {
-			_ = s.store.HoldPages(ids)
+		if err == nil && n+s.capInFlight >= s.cfg.MaxPerHour {
+			claimed, _ := s.store.ClaimPages(ids)
+			s.capMu.Unlock()
+			if len(claimed) == 0 {
+				return PageSent
+			}
+			_ = s.store.HoldPages(pageIDs(claimed))
+			hourStart := now.Truncate(time.Hour)
 			s.mu.Lock()
 			report := !s.overflow.Equal(hourStart)
 			s.overflow = hourStart
@@ -867,15 +934,43 @@ func (s *Service) sendPagesLocked(pages []Page) string {
 			}
 			return PageHeld
 		}
+		claimed, err := s.store.ClaimPages(ids)
+		if err != nil || len(claimed) == 0 {
+			s.capMu.Unlock()
+			return PageSent // another sender has them
+		}
+		s.capInFlight++
+		s.capMu.Unlock()
+		defer func() {
+			s.capMu.Lock()
+			s.capInFlight--
+			s.capMu.Unlock()
+		}()
+		pages = claimed
+	} else {
+		claimed, err := s.store.ClaimPages(ids)
+		if err != nil || len(claimed) == 0 {
+			return PageSent
+		}
+		pages = claimed
 	}
 	text, rows := s.pageView(pages)
 	msgID, err := s.msg.Send(s.cfg.ChatID, text, rows)
 	if err != nil {
 		log.Printf("[t3_pager] send page: %v", err)
+		_ = s.store.ReleasePages(pageIDs(pages))
 		return PageQueued // retried by the next tick
 	}
-	_ = s.store.MarkPagesSent(ids, msgID, now)
+	_ = s.store.MarkPagesSent(pageIDs(pages), msgID, now)
 	return PageSent
+}
+
+func pageIDs(pages []Page) []int64 {
+	ids := make([]int64, len(pages))
+	for i, p := range pages {
+		ids[i] = p.ID
+	}
+	return ids
 }
 
 var levelIcon = map[string]string{LevelShowstopper: "🚨 Showstopper", LevelMilestone: "📍 Веха", LevelArtifact: "📦 Готово"}
@@ -907,25 +1002,16 @@ func (s *Service) pageView(pages []Page) (string, [][]Button) {
 	return b.String(), [][]Button{row}
 }
 
-// pressAction records the first pressed action and relays it into the
-// page's thread. The relay key is fixed per page and action, so a retry
-// after a lost receipt re-sends the same command and never a different one.
+// pressAction records a pressed action and relays it into the page's
+// thread. While the outcome of a relay is unknown (pending), every press and
+// the tick retry that same command; after T3 rejected it, a new press picks
+// an action again with a new command ID.
 func (s *Service) pressAction(ctx context.Context, pageID int64, idx int) string {
+	unlock := s.lockRequest(fmt.Sprintf("page:%d", pageID))
+	defer unlock()
 	p, err := s.store.Page(pageID)
 	if err != nil || idx < 0 || idx >= len(p.Actions) {
 		return "Кнопка устарела."
-	}
-	if p.Chosen == "" {
-		ok, err := s.store.ChooseAction(p.ID, p.Actions[idx])
-		if err != nil {
-			return "Ошибка: " + err.Error()
-		}
-		if p, err = s.store.Page(pageID); err != nil {
-			return "Ошибка: " + err.Error()
-		}
-		if !ok && p.ActionState == ActionDelivered {
-			return "Уже отправлено: «" + p.Chosen + "»."
-		}
 	}
 	switch p.ActionState {
 	case ActionDelivered:
@@ -937,20 +1023,35 @@ func (s *Service) pressAction(ctx context.Context, pageID int64, idx int) string
 			}
 			return "Отправлено ранее выбранное «" + p.Chosen + "»."
 		}
+	default: // nothing chosen yet, or rejected
+		if _, err := s.store.ChooseAction(p.ID, p.Actions[idx]); err != nil {
+			return "Ошибка: " + err.Error()
+		}
+		if p, err = s.store.Page(pageID); err != nil {
+			return "Ошибка: " + err.Error()
+		}
 	}
 	if err := s.deliverAction(ctx, p); err != nil {
+		if errors.Is(err, ErrRejected) {
+			return "T3 отклонил «" + p.Chosen + "», нажми кнопку ещё раз позже."
+		}
 		return "Не отправилось в T3, повторю."
 	}
 	return "Отправлено в thread."
 }
 
+// deliverAction relays the chosen action. Page lock held (or tick).
 func (s *Service) deliverAction(ctx context.Context, p Page) error {
 	msg := fmt.Sprintf("Владелец нажал «%s» в Telegram (пейджер) на сообщение:\n%s", p.Chosen, p.Text)
-	if err := s.t3.Message(ctx, p.ThreadID, msg, fmt.Sprintf("page:%d:action:%s", p.ID, p.Chosen)); err != nil {
+	key := fmt.Sprintf("page:%d:action:%s:%d", p.ID, p.Chosen, p.Attempt)
+	if err := s.t3.Message(ctx, p.ThreadID, msg, key); err != nil {
 		log.Printf("[t3_pager] relay action: %v", err)
+		if errors.Is(err, ErrRejected) {
+			_ = s.store.SetActionState(p.ID, ActionRejected)
+		}
 		return err
 	}
-	if err := s.store.ActionDelivered(p.ID); err != nil {
+	if err := s.store.SetActionState(p.ID, ActionDelivered); err != nil {
 		log.Printf("[t3_pager] mark action delivered: %v", err)
 	}
 	text, _ := s.pageView([]Page{p})
@@ -960,15 +1061,18 @@ func (s *Service) deliverAction(ctx context.Context, p Page) error {
 	return nil
 }
 
-// retryActions re-sends chosen actions whose relay was not confirmed (after
-// a timeout or a restart).
+// retryActions re-sends chosen actions whose relay outcome is unknown.
 func (s *Service) retryActions(ctx context.Context) {
 	pages, err := s.store.PendingActions()
 	if err != nil {
 		return
 	}
 	for _, p := range pages {
-		_ = s.deliverAction(ctx, p)
+		unlock := s.lockRequest(fmt.Sprintf("page:%d", p.ID))
+		if cur, err := s.store.Page(p.ID); err == nil && cur.ActionState == ActionPending {
+			_ = s.deliverAction(ctx, cur)
+		}
+		unlock()
 	}
 }
 
@@ -1024,7 +1128,7 @@ func (s *Service) SendSummary(ctx context.Context) error {
 	for _, line := range problems {
 		lines = append(lines, "• "+esc(line))
 	}
-	for _, chunk := range splitLines(lines, 3800) {
+	for _, chunk := range splitLines(lines, maxVisible) {
 		if _, err := s.msg.Send(s.cfg.ChatID, chunk, nil); err != nil {
 			return err
 		}
@@ -1035,17 +1139,27 @@ func (s *Service) SendSummary(ctx context.Context) error {
 			s.pageRequest(ctx, r)
 			continue
 		}
-		cards, err := s.store.Cards(r.RequestID)
-		if err != nil {
-			continue
-		}
-		for _, c := range cards {
-			if !c.Answered {
-				s.sendCard(r, c, len(cards))
-			}
-		}
+		s.resendCards(r)
 	}
 	return nil
+}
+
+func (s *Service) resendCards(r Request) {
+	unlock := s.lockRequest(r.RequestID)
+	defer unlock()
+	cur, err := s.store.Request(r.RequestID)
+	if err != nil || !cur.Open() {
+		return
+	}
+	cards, err := s.store.Cards(r.RequestID)
+	if err != nil {
+		return
+	}
+	for _, c := range cards {
+		if !c.Answered {
+			s.sendCard(r, c, len(cards))
+		}
+	}
 }
 
 // limitProblems groups threads that hit usage limits or provider errors in the last 24 hours.
@@ -1130,13 +1244,13 @@ func short(s string, n int) string {
 	return string(r[:n-1]) + "…"
 }
 
-// splitLines joins complete lines into messages of at most n bytes, so HTML
-// tags (which never span lines here) stay balanced.
+// splitLines joins complete lines into messages of at most n visible
+// characters, so HTML tags (which never span lines here) stay balanced.
 func splitLines(lines []string, n int) []string {
 	var out []string
 	var cur strings.Builder
 	for _, l := range lines {
-		if cur.Len() > 0 && cur.Len()+1+len(l) > n {
+		if cur.Len() > 0 && visibleLen(cur.String())+1+visibleLen(l) > n {
 			out = append(out, cur.String())
 			cur.Reset()
 		}

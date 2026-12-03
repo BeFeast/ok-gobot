@@ -50,7 +50,7 @@ curl -fsS -X POST "$PAGER_URL/t3pager/notify" \
 |---|---|
 | `thread_id` | The agent's T3 thread (T3 exports it as `T3CODE_THREAD_ID`). |
 | `level` | `showstopper`, `milestone` or `artifact`. |
-| `text` | Message text (plain text, up to 3000 characters). |
+| `text` | Message text (plain text; longer than 2500 characters is cut). The shown text is exactly what an action relays. |
 | `link` | Optional URL shown under the text. |
 | `actions` | Optional button labels (up to 4, 32 characters each). |
 | `key` | Optional idempotency key: a repeated key for the same thread is not sent again. |
@@ -61,8 +61,9 @@ The response is `{"id": N, "status": "sent" | "queued" | "held" | "duplicate"}`.
 
 - The T3 URL must be `https` unless it is loopback: the token can dispatch commands.
 - The page endpoint listens on loopback unless `notify_tls_cert_file`/`notify_tls_key_file` are
-  set. Agents on another host reach a loopback endpoint through SSH: `scripts/t3-page` opens a
-  short-lived tunnel when `PAGER_SSH` names the bot host.
+  set. Agents on another host reach a loopback endpoint through SSH: `scripts/t3-page` forwards a
+  Unix socket in a fresh private directory when `PAGER_SSH` names the bot host. Without
+  `PAGER_SSH` it requires an https (or loopback) URL and never follows redirects or proxies.
 - The endpoint requires `Authorization: Bearer <token>`; buttons and replies are accepted only
   from `chat_id` in its private chat.
 

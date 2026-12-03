@@ -221,7 +221,8 @@ func TestQuestionPagedAfterDelayAndAnsweredByButton(t *testing.T) {
 func TestOptionValueIsSentInsteadOfLabel(t *testing.T) {
 	h := newHarness(t)
 	q := question("q", false)
-	q.Options = []Option{{Label: "Yes, merge", Value: "merge"}}
+	merge, empty := "merge", ""
+	q.Options = []Option{{Label: "Yes, merge", Value: &merge}, {Label: "Explicit empty", Value: &empty}}
 	h.t3.details["r1"] = live(q)
 	h.snapshot(thread("assistant", "Ассистент", pending("r1", h.now)))
 	h.advance(4 * time.Minute)
@@ -505,7 +506,7 @@ func TestActionRelayIsSingleAndRetriesSameAction(t *testing.T) {
 	if msg := h.press(row[1].Args); !strings.Contains(msg, "Уже отправлено") {
 		t.Fatalf("third press %q", msg)
 	}
-	if len(h.t3.messages) != 1 || !strings.Contains(h.t3.messages[0], "|page:1:action:Merge|") || !strings.Contains(h.t3.messages[0], "«Merge»") {
+	if len(h.t3.messages) != 1 || !strings.Contains(h.t3.messages[0], "|page:1:action:Merge:1|") || !strings.Contains(h.t3.messages[0], "«Merge»") {
 		t.Fatalf("relay %v", h.t3.messages)
 	}
 	if e := h.tg.edits[h.tg.sent[0].ID]; !strings.Contains(e.Text, "В thread отправлено: «Merge»") {
@@ -708,5 +709,98 @@ func TestConfigResolve(t *testing.T) {
 	}
 	if s.Delay != DefaultDelay || s.URL != "https://x" || s.SummarySpec() != "CRON_TZ=Asia/Jerusalem 0 0 8 * * *" {
 		t.Fatalf("defaults %+v %s", s, s.SummarySpec())
+	}
+}
+
+func TestRejectedActionRetriesWithNewCommand(t *testing.T) {
+	h := newHarness(t)
+	h.svc.Notify(NotifyRequest{ThreadID: "m1", Level: "milestone", Text: "PR", Actions: []string{"Merge", "Позже"}})
+	row := h.tg.sent[0].Rows[0]
+	h.t3.messageErr = ErrRejected
+	if msg := h.press(row[0].Args); !strings.Contains(msg, "отклонил") {
+		t.Fatalf("rejected toast %q", msg)
+	}
+	h.advance(10 * time.Second) // a rejected relay is not retried by the tick
+	h.t3.messageErr = nil
+	if msg := h.press(row[1].Args); msg != "Отправлено в thread." {
+		t.Fatalf("new choice after rejection: %q", msg)
+	}
+	if len(h.t3.messages) != 1 || !strings.Contains(h.t3.messages[0], "|page:1:action:Позже:2|") {
+		t.Fatalf("relay %v", h.t3.messages)
+	}
+}
+
+func TestMergedPagesAreSplitBySize(t *testing.T) {
+	h := newHarness(t)
+	h.svc.Notify(NotifyRequest{ThreadID: "m1", Level: "milestone", Text: "first"})
+	for i := 0; i < 3; i++ {
+		h.svc.Notify(NotifyRequest{ThreadID: "m1", Level: "milestone", Text: strings.Repeat("x", 2400)})
+	}
+	h.advance(11 * time.Minute)
+	if len(h.tg.sent) != 4 {
+		t.Fatalf("want 1 + 3 messages, got %d", len(h.tg.sent))
+	}
+	for _, m := range h.tg.sent {
+		if visibleLen(m.Text) > maxVisible {
+			t.Fatalf("message over the limit: %d", visibleLen(m.Text))
+		}
+	}
+	if pages, _ := h.store.Pages(time.Time{}, PageQueued); len(pages) != 0 {
+		t.Fatalf("pages left queued: %d", len(pages))
+	}
+}
+
+func TestLongCardFitsTelegram(t *testing.T) {
+	h := newHarness(t)
+	q := Question{ID: "q", Header: "H", Question: strings.Repeat("вопрос ", 300)}
+	for i := 0; i < 12; i++ {
+		q.Options = append(q.Options, Option{Label: strings.Repeat("L", 90) + strconv.Itoa(i), Description: strings.Repeat("d", 300)})
+	}
+	h.t3.details["r1"] = live(q)
+	h.snapshot(thread("assistant", "Ассистент", pending("r1", h.now)))
+	h.advance(4 * time.Minute)
+	if len(h.tg.sent) != 1 || visibleLen(h.tg.sent[0].Text) > maxVisible || len(h.tg.sent[0].Rows) != 12 {
+		t.Fatalf("card %d chars, %d rows", visibleLen(h.tg.sent[0].Text), len(h.tg.sent[0].Rows))
+	}
+	handled, _ := h.svc.HandleReply(context.Background(), owner, owner, h.tg.sent[0].ID, strings.Repeat("ответ ", 1000))
+	if !handled || visibleLen(h.tg.edits[h.tg.sent[0].ID].Text) > maxVisible {
+		t.Fatalf("answered card over the limit")
+	}
+}
+
+func TestStoreMigratesEarlierSchema(t *testing.T) {
+	db, err := sql.Open("sqlite3", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	for _, stmt := range []string{
+		`CREATE TABLE t3pager_questions (id INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT NOT NULL, idx INTEGER NOT NULL,
+			question_json TEXT NOT NULL, selected_json TEXT NOT NULL DEFAULT '[]', answer TEXT NOT NULL DEFAULT '',
+			answered INTEGER NOT NULL DEFAULT 0, chat_id INTEGER NOT NULL DEFAULT 0, message_id INTEGER NOT NULL DEFAULT 0,
+			capability TEXT NOT NULL DEFAULT '', UNIQUE(request_id, idx))`,
+		`INSERT INTO t3pager_questions(request_id, idx, question_json, chat_id, message_id) VALUES('r1', 0, '{"id":"q"}', 7, 99)`,
+		`CREATE TABLE t3pager_pages (id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL, thread_title TEXT NOT NULL DEFAULT '',
+			level TEXT NOT NULL, text TEXT NOT NULL, link TEXT NOT NULL DEFAULT '', actions_json TEXT NOT NULL DEFAULT '[]',
+			idem_key TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'queued', chosen TEXT NOT NULL DEFAULT '',
+			chat_id INTEGER NOT NULL DEFAULT 0, message_id INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL DEFAULT 0,
+			sent_at INTEGER NOT NULL DEFAULT 0)`,
+		`INSERT INTO t3pager_pages(thread_id, level, text, status) VALUES('t', 'milestone', 'x', 'sent')`,
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	st, err := NewStore(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := st.CardByMessage(7, 99)
+	if err != nil || !c.Delivered {
+		t.Fatalf("old card message not migrated: %+v %v", c, err)
+	}
+	if p, err := st.Page(1); err != nil || p.ActionState != "" {
+		t.Fatalf("old page unreadable: %+v %v", p, err)
 	}
 }

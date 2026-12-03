@@ -95,14 +95,15 @@ func (q Question) CustomAllowed() bool { return q.AllowCustom == nil || *q.Allow
 type Option struct {
 	Label       string `json:"label"`
 	Description string `json:"description"`
-	// Value, when set, is what the provider expects back instead of the label.
-	Value string `json:"value,omitempty"`
+	// Value, when present (even empty), is what the provider expects back
+	// instead of the label.
+	Value *string `json:"value,omitempty"`
 }
 
 // Answer is the value sent back to T3 for this option.
 func (o Option) Answer() string {
-	if o.Value != "" {
-		return o.Value
+	if o.Value != nil {
+		return *o.Value
 	}
 	return o.Label
 }
