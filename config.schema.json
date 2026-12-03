@@ -1112,6 +1112,11 @@
           "description": "Skill to run for audio attachments. When set, voice notes, audio messages and audio/* documents are uploaded to Scribe and the finished transcript id is handed to an agent turn with this skill pre-selected. Empty keeps the default per-kind handling.",
           "type": "string"
         },
+        "handoff_chat": {
+          "default": "",
+          "description": "With vault_notes false: contacts alias or numeric chat ID that receives a plain-text '#scribe transcript \u003cid\u003e' message for each finished video. Empty sends nothing.",
+          "type": "string"
+        },
         "notes_dir": {
           "default": "Clippings/Videos",
           "description": "Vault-relative folder (under obsidian.vault_dir) for video summaries. Files go to \u003cnotes_dir\u003e/YYYY/MM/DD/, full transcripts to its @transcripts/ subfolder. Must stay inside the vault.",
@@ -1132,10 +1137,20 @@
           "description": "Optional Scribe summary prompt override sent with the job.",
           "type": "string"
         },
+        "summary_skill": {
+          "default": "",
+          "description": "With vault_notes false: skill to run for the finished video transcript (for example one that publishes a summary page). Empty replies with the Scribe link only.",
+          "type": "string"
+        },
         "timeout": {
           "default": "2h",
           "description": "Maximum end-to-end Scribe job duration.",
           "type": "string"
+        },
+        "vault_notes": {
+          "default": true,
+          "description": "Write the video summary and transcript into the Obsidian vault. False leaves the vault untouched: the bot submits the link to Scribe, replies with the result and hands the transcript off to handoff_chat.",
+          "type": "boolean"
         }
       },
       "type": "object"

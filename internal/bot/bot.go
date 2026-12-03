@@ -65,6 +65,7 @@ type Bot struct {
 	rolesPath             string // directory of role manifests; set via SetRolesPath
 	artifactRoots         []string
 	videoSummaryConfig    config.VideoSummaryConfig
+	contacts              map[string]int64 // alias -> chat ID, shared with the message tool
 	youtubeKaraokeConfig  config.YouTubeKaraokeConfig
 	activeMemory          *agent.ActiveMemory
 	memoryStatus          MemoryStatusProvider
@@ -239,6 +240,7 @@ func New(token string, store *storage.Store, aiClient ai.Client, aiCfg AIConfig,
 		memoryStatus:          memoryStatus,
 		memoryExtraPathLabels: memoryExtraPathLabels,
 		videoSummaryConfig:    videoSummaryCfg,
+		contacts:              contacts,
 		youtubeKaraokeConfig:  youtubeKaraokeCfg,
 	}
 
