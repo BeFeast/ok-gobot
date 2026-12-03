@@ -21,6 +21,19 @@ type Thread struct {
 	UsageLimitResetAt *string         `json:"usageLimitResetAt"`
 	UpdatedAt         string          `json:"updatedAt"`
 	Pending           *PendingRequest `json:"pendingRuntimeRequest"`
+
+	// Run state, used by the stall watchdog.
+	LatestRunID          string            `json:"latestRunId"`
+	LatestRunCompletedAt *string           `json:"latestRunCompletedAt"`
+	ActiveRunID          *string           `json:"activeRunId"`
+	ActivityRunStatus    *string           `json:"activityRunStatus"`
+	BlockedOnThreadWait  bool              `json:"blockedOnThreadWait"`
+	BackgroundTasks      []json.RawMessage `json:"pendingBackgroundTasks"`
+	SettledAt            *string           `json:"settledAt"`
+	SnoozedUntil         *string           `json:"snoozedUntil"`
+	// LatestUserAuthoredAt is the last message the owner typed himself
+	// (messages sent by agents or the pager do not count).
+	LatestUserAuthoredAt *string `json:"latestUserAuthoredMessageAt"`
 }
 
 // Lineage tells top-level threads from delegated children.
@@ -46,6 +59,39 @@ type PendingRequest struct {
 // Child reports whether the thread was started by another thread.
 func (t Thread) Child() bool {
 	return t.Lineage.ParentThreadID != nil && *t.Lineage.ParentThreadID != ""
+}
+
+// Settled reports threads the owner (or T3) settled.
+func (t Thread) Settled() bool { return t.SettledAt != nil && *t.SettledAt != "" }
+
+// RunActive reports a run in progress or a runtime request waiting.
+func (t Thread) RunActive() bool {
+	return (t.ActiveRunID != nil && *t.ActiveRunID != "") || t.Pending != nil || t.Status == "running"
+}
+
+// Busy reports any sign of work still going on: a run, a waiting request,
+// background tasks (delegated agents), a tracked background wait or a wait
+// on another thread.
+func (t Thread) Busy() bool {
+	return t.RunActive() || len(t.BackgroundTasks) > 0 || t.BlockedOnThreadWait ||
+		(t.ActivityRunStatus != nil && *t.ActivityRunStatus == "running")
+}
+
+// RunCompletedAt is the completion time of the latest run (zero when unknown).
+func (t Thread) RunCompletedAt() time.Time { return parseTime(t.LatestRunCompletedAt) }
+
+// UserAuthoredAt is the time of the owner's last own message (zero when unknown).
+func (t Thread) UserAuthoredAt() time.Time { return parseTime(t.LatestUserAuthoredAt) }
+
+func parseTime(v *string) time.Time {
+	if v == nil || *v == "" {
+		return time.Time{}
+	}
+	t, err := time.Parse(time.RFC3339Nano, *v)
+	if err != nil {
+		return time.Time{}
+	}
+	return t
 }
 
 // Gone reports archived or deleted threads.
@@ -147,6 +193,38 @@ type boundedSnapshot struct {
 			Questions []Question `json:"questions"`
 		} `json:"turnItems"`
 	} `json:"projection"`
+}
+
+// runSnapshot is the part of a bounded thread snapshot the watchdog reads.
+type runSnapshot struct {
+	Projection struct {
+		Thread struct {
+			ID string `json:"id"`
+		} `json:"thread"`
+		Messages []struct {
+			Role  string `json:"role"`
+			RunID string `json:"runId"`
+			Text  string `json:"text"`
+		} `json:"messages"`
+	} `json:"projection"`
+}
+
+// parseRunMessages returns the assistant messages of one run, oldest first.
+func parseRunMessages(data []byte, threadID, runID string) ([]string, error) {
+	var snap runSnapshot
+	if err := json.Unmarshal(data, &snap); err != nil {
+		return nil, fmt.Errorf("decode thread snapshot: %w", err)
+	}
+	if snap.Projection.Thread.ID != threadID {
+		return nil, fmt.Errorf("T3 returned a snapshot for another thread")
+	}
+	var out []string
+	for _, m := range snap.Projection.Messages {
+		if m.Role == "assistant" && m.RunID == runID && m.Text != "" {
+			out = append(out, m.Text)
+		}
+	}
+	return out, nil
 }
 
 // parseRequestDetail extracts one request from a bounded thread snapshot.

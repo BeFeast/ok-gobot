@@ -47,6 +47,8 @@ type T3 interface {
 	// Message queues a message into a thread (it never interrupts a run).
 	// key makes retries idempotent.
 	Message(ctx context.Context, threadID, text, key string) error
+	// RunMessages returns the assistant messages of one run, oldest first.
+	RunMessages(ctx context.Context, threadID, runID string) ([]string, error)
 }
 
 // Client talks to a T3 server over HTTP and its WebSocket RPC.
@@ -103,6 +105,15 @@ func (c *Client) Request(ctx context.Context, threadID, requestID string) (Reque
 		return RequestDetail{}, err
 	}
 	return parseRequestDetail(data, threadID, requestID)
+}
+
+// RunMessages implements T3.
+func (c *Client) RunMessages(ctx context.Context, threadID, runID string) ([]string, error) {
+	data, err := c.get(ctx, "/api/orchestration/threads/"+url.PathEscape(threadID)+"/bounded")
+	if err != nil {
+		return nil, err
+	}
+	return parseRunMessages(data, threadID, runID)
 }
 
 func (c *Client) wsURL() (string, error) {

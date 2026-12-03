@@ -1010,6 +1010,16 @@
           "description": "Go duration a thread stays watched after it paged a showstopper.",
           "type": "string"
         },
+        "stall_after": {
+          "default": "15m",
+          "description": "Go duration a thread that promised more work may stay idle (no run, background task or wait) before it is nudged, and again after a nudge before the owner is paged. At least 1m.",
+          "type": "string"
+        },
+        "thread_link": {
+          "default": "",
+          "description": "https URL template of a thread link in watchdog pages; {thread} is replaced by the escaped thread ID. Empty shows no link.",
+          "type": "string"
+        },
         "threads": {
           "default": [],
           "description": "T3 thread IDs whose questions are always paged.",
@@ -1043,6 +1053,36 @@
         "url": {
           "default": "",
           "description": "T3 server base URL; https is required unless the host is loopback, because the bearer token travels with every request.",
+          "type": "string"
+        },
+        "watch_all_top_level": {
+          "default": false,
+          "description": "Page formal questions of every top-level thread, not only threads and title_patterns; delegated children still need threads or a showstopper page.",
+          "type": "boolean"
+        },
+        "watchdog": {
+          "default": false,
+          "description": "Stall watchdog: when a top-level thread's turn ends, classify its last assistant message; a prose request to the owner is paged, a promise of more work followed by an idle thread gets a nudge into the thread and, if it stays idle, a page.",
+          "type": "boolean"
+        },
+        "watchdog_backfill": {
+          "default": "2h",
+          "description": "At startup, turn endings older than this are not checked.",
+          "type": "string"
+        },
+        "watchdog_exclude": {
+          "default": [],
+          "description": "Thread IDs the watchdog never reads or nudges.",
+          "items": {
+            "default": "",
+            "description": "Thread ID",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "watchdog_model": {
+          "default": "",
+          "description": "Model that classifies turn endings on the bot's AI endpoint; empty uses ai.interaction_model, then ai.model. Without a model or API key a keyword fallback is used.",
           "type": "string"
         }
       },

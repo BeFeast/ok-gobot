@@ -67,6 +67,12 @@ type Service struct {
 	reqLocks    map[string]*reqLock // serializes everything done to one request
 	overflow    time.Time           // start of the hour whose cap overflow was already reported
 
+	// Stall watchdog.
+	complete Completer            // classifies turn endings; nil uses the keyword fallback
+	started  time.Time            // service start: older turn endings are not backfilled
+	lastBusy map[string]time.Time // thread -> last time it was seen busy
+	wdMu     sync.Mutex           // one watchdog pass at a time
+
 	// cappedMu runs capped sends (everything but showstoppers) one at a
 	// time, so the hourly cap and the per-thread interval hold exactly.
 	cappedMu sync.Mutex
@@ -86,7 +92,9 @@ func New(cfg *Settings, store *Store, t3 T3, msg Messenger) (*Service, error) {
 		cfg: cfg, store: store, t3: t3, msg: msg, now: time.Now, async: func(f func()) { f() },
 		threads: map[string]Thread{}, projects: map[string]string{}, open: map[string]map[string]bool{},
 		watch: map[string]bool{}, reqLocks: map[string]*reqLock{}, fullPending: true,
+		lastBusy: map[string]time.Time{},
 	}
+	s.started = s.now()
 	reqs, err := store.OpenRequests()
 	if err != nil {
 		return nil, err
@@ -101,7 +109,10 @@ func New(cfg *Settings, store *Store, t3 T3, msg Messenger) (*Service, error) {
 }
 
 // SetClock replaces the clock (tests).
-func (s *Service) SetClock(now func() time.Time) { s.now = now }
+func (s *Service) SetClock(now func() time.Time) {
+	s.now = now
+	s.started = now()
+}
 
 func (s *Service) markOpen(threadID, requestID string) {
 	m := s.open[threadID]
@@ -223,6 +234,9 @@ func (s *Service) watched(t Thread) bool {
 	}
 	if t.Child() || strings.HasPrefix(t.ID, "thread:") {
 		return false // delegated and child threads: only when listed or watched
+	}
+	if s.cfg.WatchAllTopLevel {
+		return true
 	}
 	for _, re := range s.cfg.TitlePatterns {
 		if re.MatchString(t.Title) {
@@ -380,6 +394,9 @@ func (s *Service) Tick(ctx context.Context) {
 	}
 	s.retryActions(ctx)
 	s.flushQueued(now)
+	if ready {
+		s.watchdogTick(ctx)
+	}
 }
 
 // knownClosed reports a request the live stream no longer lists as pending.
@@ -718,7 +735,7 @@ func (s *Service) HandleReply(ctx context.Context, senderID, chatID int64, reply
 	}
 	card, err := s.store.CardByMessage(chatID, replyTo)
 	if err != nil {
-		return false, ""
+		return s.replyToPage(ctx, chatID, replyTo, text)
 	}
 	unlock := s.lockRequest(card.RequestID)
 	defer unlock()
@@ -938,7 +955,7 @@ func (s *Service) flushQueued(now time.Time) {
 		return
 	}
 	for _, p := range pages {
-		if p.Level == LevelShowstopper {
+		if uncapped(p.Level) {
 			s.sendPages([]Page{p})
 		}
 	}
@@ -947,7 +964,7 @@ func (s *Service) flushQueued(now time.Time) {
 	plain := map[string][]Page{}
 	var order []string
 	for _, p := range pages {
-		if p.Level == LevelShowstopper {
+		if uncapped(p.Level) {
 			continue
 		}
 		if !p.Plain() {
@@ -1053,7 +1070,10 @@ func pageIDs(pages []Page) []int64 {
 	return ids
 }
 
-var levelIcon = map[string]string{LevelShowstopper: "🚨 Showstopper", LevelMilestone: "📍 Веха", LevelArtifact: "📦 Готово"}
+var levelIcon = map[string]string{
+	LevelShowstopper: "🚨 Showstopper", LevelMilestone: "📍 Веха", LevelArtifact: "📦 Готово",
+	LevelAsk: "🙋 Нужен ты", LevelStall: "⏸ Стоит",
+}
 
 func (s *Service) pageView(pages []Page) (string, [][]Button) {
 	p := pages[0]
@@ -1070,6 +1090,9 @@ func (s *Service) pageView(pages []Page) (string, [][]Button) {
 		if pg.Link != "" {
 			b.WriteString("\n" + esc(pg.Link))
 		}
+	}
+	if len(pages) == 1 && (p.Level == LevelAsk || p.Level == LevelStall) {
+		b.WriteString("\n\n<i>Ответ на это сообщение уйдёт текстом в thread.</i>")
 	}
 	if len(pages) != 1 || len(p.Actions) == 0 {
 		return b.String(), nil

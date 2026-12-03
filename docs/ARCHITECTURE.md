@@ -1243,6 +1243,46 @@ single source of truth for configuration keys, types, defaults, and descriptions
           "type": "string",
           "default": "",
           "description": "TLS key of the page endpoint."
+        },
+        "watch_all_top_level": {
+          "type": "boolean",
+          "default": false,
+          "description": "Page formal questions of every top-level thread, not only threads and title_patterns; delegated children still need threads or a showstopper page."
+        },
+        "watchdog": {
+          "type": "boolean",
+          "default": false,
+          "description": "Stall watchdog: when a top-level thread's turn ends, classify its last assistant message; a prose request to the owner is paged, a promise of more work followed by an idle thread gets a nudge into the thread and, if it stays idle, a page."
+        },
+        "watchdog_model": {
+          "type": "string",
+          "default": "",
+          "description": "Model that classifies turn endings on the bot's AI endpoint; empty uses ai.interaction_model, then ai.model. Without a model or API key a keyword fallback is used."
+        },
+        "stall_after": {
+          "type": "string",
+          "default": "15m",
+          "description": "Go duration a thread that promised more work may stay idle (no run, background task or wait) before it is nudged, and again after a nudge before the owner is paged. At least 1m."
+        },
+        "watchdog_backfill": {
+          "type": "string",
+          "default": "2h",
+          "description": "At startup, turn endings older than this are not checked."
+        },
+        "watchdog_exclude": {
+          "type": "array",
+          "default": [],
+          "description": "Thread IDs the watchdog never reads or nudges.",
+          "items": {
+            "type": "string",
+            "default": "",
+            "description": "Thread ID"
+          }
+        },
+        "thread_link": {
+          "type": "string",
+          "default": "",
+          "description": "https URL template of a thread link in watchdog pages; {thread} is replaced by the escaped thread ID. Empty shows no link."
         }
       }
     },

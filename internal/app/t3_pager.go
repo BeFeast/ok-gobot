@@ -6,8 +6,10 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"strings"
 	"time"
 
+	"ok-gobot/internal/ai"
 	"ok-gobot/internal/bot"
 	"ok-gobot/internal/t3pager"
 )
@@ -40,6 +42,13 @@ func (a *App) setupT3Pager(ctx context.Context, b *bot.Bot) {
 		log.Printf("⚠️ [t3_pager] %v; pager disabled", err)
 		return
 	}
+	watchdogModel := "keywords"
+	if settings.Watchdog {
+		if complete, model := a.t3PagerCompleter(settings); complete != nil {
+			svc.SetCompleter(complete)
+			watchdogModel = model
+		}
+	}
 	b.SetT3Pager(svc)
 	go svc.Run(ctx)
 
@@ -64,8 +73,46 @@ func (a *App) setupT3Pager(ctx context.Context, b *bot.Bot) {
 			a.startT3PagerEndpoint(ctx, settings, svc.Handler(notifyToken))
 		}
 	}
-	log.Printf("📟 T3 pager: delay=%s watched_ids=%d title_patterns=%d summary=%v notify=%v",
-		settings.Delay, len(settings.Threads), len(settings.TitlePatterns), settings.SummaryEnabled, settings.NotifyListen != "")
+	log.Printf("📟 T3 pager: delay=%s watched_ids=%d title_patterns=%d all_top_level=%v summary=%v notify=%v",
+		settings.Delay, len(settings.Threads), len(settings.TitlePatterns), settings.WatchAllTopLevel, settings.SummaryEnabled, settings.NotifyListen != "")
+	if settings.Watchdog {
+		log.Printf("📟 T3 pager watchdog: stall_after=%s backfill=%s classifier=%s excluded=%d",
+			settings.StallAfter, settings.WatchdogBackfill, watchdogModel, len(settings.WatchdogExclude))
+	}
+}
+
+// t3PagerCompleter builds the cheap model call that classifies turn endings,
+// on the bot's own AI endpoint. Without a usable model the watchdog falls
+// back to keywords.
+func (a *App) t3PagerCompleter(settings *t3pager.Settings) (t3pager.Completer, string) {
+	model := settings.WatchdogModel
+	if model == "" {
+		model = strings.TrimSpace(a.config.AI.InteractionModel)
+	}
+	if model == "" {
+		model = strings.TrimSpace(a.config.AI.Model)
+	}
+	if model == "" || strings.TrimSpace(a.config.AI.APIKey) == "" {
+		log.Printf("⚠️ [t3_pager] watchdog: no model or API key; using the keyword fallback")
+		return nil, ""
+	}
+	client, err := ai.NewClient(ai.ProviderConfig{
+		Name:               a.config.AI.Provider,
+		APIKey:             strings.TrimSpace(a.config.AI.APIKey),
+		BaseURL:            a.config.AI.BaseURL,
+		Model:              model,
+		ThinkLevel:         "low",
+		ChatGPTAuthFile:    a.config.AI.ChatGPT.AuthFile,
+		ChatGPTCodexHome:   a.config.AI.ChatGPT.CodexHome,
+		ChatGPTCodexBinary: a.config.AI.ChatGPT.BinaryPath,
+	})
+	if err != nil {
+		log.Printf("⚠️ [t3_pager] watchdog classifier: %v; using the keyword fallback", err)
+		return nil, ""
+	}
+	return func(ctx context.Context, system, user string) (string, error) {
+		return client.Complete(ctx, []ai.Message{{Role: "system", Content: system}, {Role: "user", Content: user}})
+	}, model
 }
 
 func (a *App) startT3PagerEndpoint(ctx context.Context, settings *t3pager.Settings, h http.Handler) {

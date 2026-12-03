@@ -36,7 +36,40 @@ const (
 	LevelShowstopper = "showstopper"
 	LevelMilestone   = "milestone"
 	LevelArtifact    = "artifact"
+	// LevelAsk and LevelStall come from the stall watchdog, not from agents.
+	LevelAsk   = "ask"   // a turn ended with a prose request to the owner
+	LevelStall = "stall" // a thread stays idle after promising work and a nudge
 )
+
+// uncapped levels are sent at once, never merged and never held.
+func uncapped(level string) bool {
+	return level == LevelShowstopper || level == LevelAsk || level == LevelStall
+}
+
+// Stop states of the watchdog.
+const (
+	StopNew       = "new"       // turn ended; not yet read
+	StopOld       = "old"       // ended before the backfill window at startup: ignored
+	StopAsked     = "asked"     // the turn asks the owner for something; paged
+	StopPromised  = "promised"  // the turn promised more work; watched for a stall
+	StopNudged    = "nudged"    // stalled; the thread was nudged
+	StopEscalated = "escalated" // still stalled after a nudge; the owner was paged
+	StopDone      = "done"      // nothing to do
+	StopStale     = "stale"     // the thread moved on before the check
+)
+
+// Stop is one turn ending of a top-level thread.
+type Stop struct {
+	ThreadID    string
+	RunID       string
+	CompletedAt time.Time
+	State       string
+	Ask         string
+	Note        string
+	Attempts    int
+	NudgedAt    time.Time
+	PageID      int64
+}
 
 // Request is one paged (or about to be paged) runtime request.
 type Request struct {
@@ -89,7 +122,7 @@ type Page struct {
 }
 
 // Plain reports pages that may be merged with others of the same thread.
-func (p Page) Plain() bool { return p.Level != LevelShowstopper && len(p.Actions) == 0 }
+func (p Page) Plain() bool { return !uncapped(p.Level) && len(p.Actions) == 0 }
 
 // Store keeps pager state in the bot database.
 type Store struct {
@@ -160,6 +193,20 @@ func NewStore(db *sql.DB) (*Store, error) {
 			until INTEGER NOT NULL,
 			reason TEXT NOT NULL DEFAULT ''
 		);`,
+		`CREATE TABLE IF NOT EXISTS t3pager_stops (
+			thread_id TEXT NOT NULL,
+			run_id TEXT NOT NULL,
+			completed_at INTEGER NOT NULL DEFAULT 0,
+			state TEXT NOT NULL DEFAULT 'new',
+			ask TEXT NOT NULL DEFAULT '',
+			note TEXT NOT NULL DEFAULT '',
+			attempts INTEGER NOT NULL DEFAULT 0,
+			nudged_at INTEGER NOT NULL DEFAULT 0,
+			page_id INTEGER NOT NULL DEFAULT 0,
+			updated_at INTEGER NOT NULL DEFAULT 0,
+			PRIMARY KEY(thread_id, run_id)
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_t3pager_stops_thread ON t3pager_stops(thread_id, completed_at);`,
 	}
 	for _, s := range stmts {
 		if _, err := db.Exec(s); err != nil {
@@ -486,17 +533,19 @@ func (s *Store) PendingActions() ([]Page, error) {
 // LastSent returns the time of the latest sent mergeable page of a thread.
 func (s *Store) LastSent(threadID string) (time.Time, error) {
 	var v sql.NullInt64
-	err := s.db.QueryRow(`SELECT MAX(sent_at) FROM t3pager_pages WHERE thread_id = ? AND status = ? AND level != ?`, threadID, PageSent, LevelShowstopper).Scan(&v)
+	err := s.db.QueryRow(`SELECT MAX(sent_at) FROM t3pager_pages WHERE thread_id = ? AND status = ? AND level NOT IN (?, ?, ?)`,
+		threadID, PageSent, LevelShowstopper, LevelAsk, LevelStall).Scan(&v)
 	if err != nil || !v.Valid {
 		return time.Time{}, err
 	}
 	return fromUnix(v.Int64), nil
 }
 
-// MessagesSince counts capped Telegram messages (showstoppers excluded) sent at or after since.
+// MessagesSince counts capped Telegram messages (uncapped levels excluded) sent at or after since.
 func (s *Store) MessagesSince(since time.Time) (int, error) {
 	var n int
-	err := s.db.QueryRow(`SELECT COUNT(DISTINCT message_id) FROM t3pager_pages WHERE status = ? AND sent_at >= ? AND level != ?`, PageSent, unix(since), LevelShowstopper).Scan(&n)
+	err := s.db.QueryRow(`SELECT COUNT(DISTINCT message_id) FROM t3pager_pages WHERE status = ? AND sent_at >= ? AND level NOT IN (?, ?, ?)`,
+		PageSent, unix(since), LevelShowstopper, LevelAsk, LevelStall).Scan(&n)
 	return n, err
 }
 
@@ -621,6 +670,81 @@ func (s *Store) Watched(now time.Time) (map[string]bool, error) {
 		out[id] = true
 	}
 	return out, rows.Err()
+}
+
+// PageByMessage finds the page shown in a Telegram message.
+func (s *Store) PageByMessage(chatID int64, messageID int) (Page, error) {
+	return s.pageWhere(`chat_id = ? AND message_id = ? ORDER BY id LIMIT 1`, chatID, messageID)
+}
+
+const stopCols = `thread_id, run_id, completed_at, state, ask, note, attempts, nudged_at, page_id`
+
+func scanStop(row scanner) (Stop, error) {
+	var st Stop
+	var completed, nudged int64
+	if err := row.Scan(&st.ThreadID, &st.RunID, &completed, &st.State, &st.Ask, &st.Note, &st.Attempts, &nudged, &st.PageID); err != nil {
+		return Stop{}, err
+	}
+	st.CompletedAt, st.NudgedAt = fromUnix(completed), fromUnix(nudged)
+	return st, nil
+}
+
+// SeeStop records a turn ending once (with the given initial state) and
+// returns the stored row.
+func (s *Store) SeeStop(threadID, runID string, completedAt time.Time, state string, now time.Time) (Stop, error) {
+	if _, err := s.db.Exec(`INSERT OR IGNORE INTO t3pager_stops(thread_id, run_id, completed_at, state, updated_at) VALUES(?,?,?,?,?)`,
+		threadID, runID, unix(completedAt), state, unix(now)); err != nil {
+		return Stop{}, err
+	}
+	return scanStop(s.db.QueryRow(`SELECT `+stopCols+` FROM t3pager_stops WHERE thread_id = ? AND run_id = ?`, threadID, runID))
+}
+
+// SetStop moves a stop from state `from` to st.State and stores its fields;
+// it reports whether the row changed.
+func (s *Store) SetStop(st Stop, from string, now time.Time) (bool, error) {
+	res, err := s.db.Exec(`UPDATE t3pager_stops SET state = ?, ask = ?, note = ?, nudged_at = ?, page_id = ?, updated_at = ?
+		WHERE thread_id = ? AND run_id = ? AND state = ?`,
+		st.State, st.Ask, st.Note, unix(st.NudgedAt), st.PageID, unix(now), st.ThreadID, st.RunID, from)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n == 1, nil
+}
+
+// BumpStopAttempts counts a failed check of a stop.
+func (s *Store) BumpStopAttempts(threadID, runID string) (int, error) {
+	if _, err := s.db.Exec(`UPDATE t3pager_stops SET attempts = attempts + 1 WHERE thread_id = ? AND run_id = ?`, threadID, runID); err != nil {
+		return 0, err
+	}
+	var n int
+	err := s.db.QueryRow(`SELECT attempts FROM t3pager_stops WHERE thread_id = ? AND run_id = ?`, threadID, runID).Scan(&n)
+	return n, err
+}
+
+// PrevStop returns the latest stop of a thread that ended before the given
+// one (sql.ErrNoRows when there is none).
+func (s *Store) PrevStop(threadID, runID string, completedAt time.Time) (Stop, error) {
+	return scanStop(s.db.QueryRow(`SELECT `+stopCols+` FROM t3pager_stops
+		WHERE thread_id = ? AND run_id != ? AND completed_at <= ? AND state NOT IN (?, ?)
+		ORDER BY completed_at DESC LIMIT 1`, threadID, runID, unix(completedAt), StopOld, StopStale))
+}
+
+// LastAsk returns the latest paged ask of a thread since the given time.
+func (s *Store) LastAsk(threadID string, since time.Time) (string, error) {
+	var ask string
+	err := s.db.QueryRow(`SELECT ask FROM t3pager_stops WHERE thread_id = ? AND state = ? AND completed_at >= ? AND ask != ''
+		ORDER BY completed_at DESC LIMIT 1`, threadID, StopAsked, unix(since)).Scan(&ask)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return ask, err
+}
+
+// PruneStops forgets stops that ended before cutoff.
+func (s *Store) PruneStops(cutoff time.Time) error {
+	_, err := s.db.Exec(`DELETE FROM t3pager_stops WHERE completed_at < ?`, unix(cutoff))
+	return err
 }
 
 func boolInt(b bool) int {
