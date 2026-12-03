@@ -362,8 +362,10 @@ func (s *Service) Tick(ctx context.Context) {
 		for _, r := range reqs {
 			if !s.isOpen(r.ThreadID, r.RequestID) {
 				// T3 no longer waits on it but the close was not recorded
-				// (for example a dropped worker job): record it now.
-				s.finishClosed(r.RequestID)
+				// (for example a dropped worker job): record it on the worker,
+				// so a request busy with a callback does not hold up the tick.
+				id := r.RequestID
+				s.async(func() { s.finishClosed(id) })
 				continue
 			}
 			if r.Status != ReqWaiting || now.Sub(r.CreatedAt) < s.cfg.Delay || !s.stillPending(r) {
@@ -372,7 +374,8 @@ func (s *Service) Tick(ctx context.Context) {
 			s.pageRequest(ctx, r)
 		}
 	}
-	if err := s.store.RequeueStale(now.Add(-5 * time.Minute)); err != nil {
+	// Long enough to outlast Telegram flood waits of a running send.
+	if err := s.store.RequeueStale(now.Add(-30 * time.Minute)); err != nil {
 		log.Printf("[t3_pager] requeue stale pages: %v", err)
 	}
 	s.retryActions(ctx)
@@ -511,15 +514,16 @@ func visibleLen(htmlText string) int {
 // buttons when non-empty.
 func (s *Service) cardView(threadID string, c QuestionCard, total int, status string) (string, [][]Button) {
 	for _, budget := range []struct{ desc, question int }{{maxOptionDesc, maxQuestionText}, {0, maxQuestionText}, {0, 400}, {0, 120}} {
-		text, rows := s.renderCard(threadID, c, total, status, budget.desc, budget.question)
-		if visibleLen(text) <= maxVisible || budget.question == 120 {
+		text, rows := s.renderCard(threadID, c, total, status, budget.desc, budget.question, false)
+		if visibleLen(text) <= maxVisible {
 			return text, rows
 		}
 	}
-	return "", nil // unreachable
+	// Only a very long option list gets here: list as many as fit.
+	return s.renderCard(threadID, c, total, status, 0, 120, true)
 }
 
-func (s *Service) renderCard(threadID string, c QuestionCard, total int, status string, descLimit, questionLimit int) (string, [][]Button) {
+func (s *Service) renderCard(threadID string, c QuestionCard, total int, status string, descLimit, questionLimit int, cutOptions bool) (string, [][]Button) {
 	var b strings.Builder
 	b.WriteString("❓ <b>" + esc(s.threadLabel(threadID, "")) + "</b>\n")
 	q := c.Question
@@ -544,7 +548,7 @@ func (s *Service) renderCard(threadID string, c QuestionCard, total int, status 
 			line += " — " + esc(short(o.Description, descLimit))
 		}
 		// Keep room for the closing lines (≤ ~700 visible characters).
-		if visibleLen(b.String())+visibleLen(line) > maxVisible-700 {
+		if cutOptions && visibleLen(b.String())+visibleLen(line) > maxVisible-700 {
 			fmt.Fprintf(&b, "\n… ещё вариантов: %d (все — на кнопках)", len(q.Options)-i)
 			break
 		}
@@ -778,14 +782,19 @@ func (s *Service) answerLocked(ctx context.Context, req Request, card QuestionCa
 	if cards[0].Capability == CapabilityNotResumable {
 		// A plain message has no T3-side precondition: re-check right before
 		// sending that T3 still waits (a small window remains).
-		if d, derr := s.t3.Request(ctx, req.ThreadID, req.RequestID); derr == nil && d.Status != "" && d.Status != requestStatusPending {
+		d, derr := s.t3.Request(ctx, req.ThreadID, req.RequestID)
+		if (derr == nil && d.Status != "" && d.Status != requestStatusPending) || !s.isOpen(req.ThreadID, req.RequestID) {
 			s.mu.Lock()
 			s.unmarkOpen(req.ThreadID, req.RequestID)
 			s.mu.Unlock()
 			s.finishClosedLocked(req.RequestID)
 			return "Вопрос уже закрыт в T3."
 		}
-		err = s.t3.Message(ctx, req.ThreadID, answersText(cards), "answer:"+req.RequestID)
+		if derr != nil {
+			err = derr // unknown state: do not send blind, let the owner retry
+		} else {
+			err = s.t3.Message(ctx, req.ThreadID, answersText(cards), "answer:"+req.RequestID)
+		}
 	} else {
 		err = s.t3.Respond(ctx, req.ThreadID, req.RequestID, answers)
 	}
@@ -902,7 +911,11 @@ func (s *Service) Notify(req NotifyRequest) (NotifyResult, error) {
 	if page.Level == LevelShowstopper {
 		return NotifyResult{ID: page.ID, Status: s.sendPages([]Page{page})}, nil
 	}
-	s.cappedMu.Lock()
+	// Never make the agent wait behind a slow capped send: the tick flushes
+	// the page instead.
+	if !s.cappedMu.TryLock() {
+		return NotifyResult{ID: page.ID, Status: PageQueued}, nil
+	}
 	defer s.cappedMu.Unlock()
 	if page.Plain() {
 		last, err := s.store.LastSent(req.ThreadID)
@@ -910,7 +923,11 @@ func (s *Service) Notify(req NotifyRequest) (NotifyResult, error) {
 			return NotifyResult{ID: page.ID, Status: PageQueued}, nil
 		}
 	}
-	return NotifyResult{ID: page.ID, Status: s.sendPagesCapped([]Page{page})}, nil
+	status := s.sendPagesCapped([]Page{page})
+	if cur, err := s.store.Page(page.ID); err == nil && cur.Status == PageSent {
+		status = PageSent
+	}
+	return NotifyResult{ID: page.ID, Status: status}, nil
 }
 
 // flushQueued retries queued pages: showstoppers and pages with buttons one

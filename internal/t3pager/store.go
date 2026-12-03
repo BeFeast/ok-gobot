@@ -554,9 +554,22 @@ func (s *Store) ReleasePages(ids []int64) error { return s.setPages(ids, PageQue
 // HoldPages moves claimed pages to held (over the hourly cap).
 func (s *Store) HoldPages(ids []int64) error { return s.setPages(ids, PageHeld, 0, time.Time{}) }
 
-// MarkPagesSent records the Telegram message of claimed pages.
+// MarkPagesSent records the Telegram message of sent pages. It also covers
+// pages that RequeueStale returned to the queue while the send was still
+// running, so they are not sent a second time.
 func (s *Store) MarkPagesSent(ids []int64, messageID int, now time.Time) error {
-	return s.setPages(ids, PageSent, messageID, now)
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, id := range ids {
+		if _, err := tx.Exec(`UPDATE t3pager_pages SET status = ?, message_id = ?, sent_at = ? WHERE id = ? AND status IN (?, ?)`,
+			PageSent, messageID, unix(now), id, PageSending, PageQueued); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // RequeueStale returns pages stuck in "sending" since before cutoff (a

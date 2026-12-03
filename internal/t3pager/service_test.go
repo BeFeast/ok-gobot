@@ -828,7 +828,11 @@ func TestStuckSendingPagesAreRequeued(t *testing.T) {
 	if len(h.tg.sent) != 0 {
 		t.Fatal("fresh claim re-sent")
 	}
-	h.advance(6 * time.Minute)
+	h.advance(20 * time.Minute)
+	if len(h.tg.sent) != 0 {
+		t.Fatal("claim requeued while a flood wait could still be running")
+	}
+	h.advance(11 * time.Minute)
 	if len(h.tg.sent) != 1 {
 		t.Fatalf("stuck page not re-sent: %d", len(h.tg.sent))
 	}
