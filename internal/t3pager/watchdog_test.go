@@ -55,7 +55,7 @@ func (v *verdicts) complete(_ context.Context, _, user string) (string, error) {
 
 func TestWatchdogPagesProseAskOnce(t *testing.T) {
 	h := newHarness(t)
-	v := &verdicts{replies: []string{`{"kind":"ask","ask":"Сыграй на пресетах LAT и напиши три точки, где слышна задержка."}`}}
+	v := &verdicts{replies: []string{`{"kind":"ask","ask_type":"action","ask":"Сыграй на пресетах LAT и напиши три точки, где слышна задержка."}`}}
 	h.watchdogService(t, v.complete)
 	h.t3.runs["mcp:asgard|run3"] = []string{"Пресеты готовы.", "Что от тебя: играй на LAT +0…+22 и напиши три точки."}
 	h.snapshot(idleThread("mcp:asgard", "Тест задержки", "run3", h.now))
@@ -70,7 +70,7 @@ func TestWatchdogPagesProseAskOnce(t *testing.T) {
 	}
 	page := h.tg.sent[0]
 	if !strings.Contains(page.Text, "Нужен ты") || !strings.Contains(page.Text, "Сыграй на пресетах") ||
-		!strings.Contains(page.Text, "https://t3.test/env/mcp:asgard") || len(page.Rows) != 1 {
+		!strings.Contains(page.Text, "https://t3.test/env/mcp:asgard") || len(page.Rows) != 1 || len(page.Rows[0]) != 2 || page.Rows[0][0].Text != "Сделал" {
 		t.Fatalf("page: %q rows=%d", page.Text, len(page.Rows))
 	}
 	if !strings.Contains(v.prompts[0], "Что от тебя: играй") {
@@ -286,6 +286,14 @@ func TestWatchdogSelfAskNudgesThreadNotOwner(t *testing.T) {
 	if len(h.t3.messages) != 1 || len(h.tg.sent) != 1 || !strings.Contains(h.tg.sent[0].Text, "Нужен ты") {
 		t.Fatalf("insisting self ask: msgs=%d sent=%+v", len(h.t3.messages), h.tg.sent)
 	}
+	// A third time, owner still silent: no new nudge, and the same ask is not paged again.
+	v.replies = []string{`{"kind":"self","ask":"Закрой Katana Air Studio (⌘Q).","same_as_previous":true}`}
+	h.t3.runs["mcp:k|r3"] = []string{"Всё ещё жду, закрой приложение."}
+	h.update(idleThread("mcp:k", "Katana", "r3", h.now))
+	h.advance(4 * time.Minute)
+	if len(h.t3.messages) != 1 || len(h.tg.sent) != 1 {
+		t.Fatalf("third self ask: msgs=%d sent=%d", len(h.t3.messages), len(h.tg.sent))
+	}
 }
 
 func TestWatchdogStoppedWithoutBlockerNudgesAtOnce(t *testing.T) {
@@ -307,7 +315,33 @@ func TestWatchdogStoppedWithoutBlockerNudgesAtOnce(t *testing.T) {
 	if len(h.t3.messages) != 1 || len(h.tg.sent) != 1 || !strings.Contains(h.tg.sent[0].Text, "Стоит") {
 		t.Fatalf("stopped again: msgs=%d sent=%+v", len(h.t3.messages), h.tg.sent)
 	}
+	if v := keywordVerdict("Все задачи выполнены, ничего не запущено."); v.Kind != "done" {
+		t.Fatalf("finished report taken as a stop: %+v", v)
+	}
 	if v := keywordVerdict("На ночь больше ничего не запущено, продолжу утром."); v.Kind != "stopped" {
 		t.Fatalf("keyword stopped: %+v", v)
+	}
+}
+
+func TestWatchdogDecisionAskGetsYesNoButtons(t *testing.T) {
+	h := newHarness(t)
+	v := &verdicts{replies: []string{`{"kind":"ask","ask_type":"decision","ask":"Влить PR #3500 — DoH-фолбэк для updater? Review пройден."}`}}
+	h.watchdogService(t, v.complete)
+	h.t3.runs["mcp:o|r1"] = []string{"PR #3500 готов. Поставь OLEG-OK a667a854, чтобы влить."}
+	h.snapshot(idleThread("mcp:o", "Okilum manager", "r1", h.now))
+	h.advance(4 * time.Minute)
+	if len(h.tg.sent) != 1 {
+		t.Fatalf("want one page, got %d", len(h.tg.sent))
+	}
+	row := h.tg.sent[0].Rows[0]
+	if len(row) != 3 || row[0].Text != "Да" || row[1].Text != "Нет" || row[2].Text != "Позже" {
+		t.Fatalf("buttons: %+v", row)
+	}
+	if toast := h.press(row[0].Args); toast != "Отправлено в thread." || len(h.t3.messages) != 1 ||
+		!strings.Contains(h.t3.messages[0], "«Да»") || !strings.Contains(h.t3.messages[0], "Влить PR #3500") {
+		t.Fatalf("press: %q %v", toast, h.t3.messages)
+	}
+	if !strings.Contains(v.prompts[0], "OLEG-OK") {
+		t.Fatalf("prompt lacks the message")
 	}
 }

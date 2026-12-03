@@ -48,6 +48,7 @@ func (s *Service) SetCompleter(c Completer) { s.complete = c }
 type Verdict struct {
 	Kind       string `json:"kind"` // ask, promise, done
 	Ask        string `json:"ask"`
+	AskType    string `json:"ask_type"` // decision (yes/no) or action (something to do)
 	WaitingFor string `json:"waiting_for"`
 	Same       bool   `json:"same_as_previous"`
 }
@@ -210,7 +211,8 @@ func (s *Service) checkStop(ctx context.Context, t Thread, st Stop) {
 		// owner has not written since, the owner hears about it instead.
 		st.Ask = short(oneLine(v.Ask), maxAskText)
 		st.Note = short(oneLine(v.WaitingFor), maxNoteText)
-		if s.prevNudged(t, st) {
+		if when, ok := s.prevNudged(t, st); ok {
+			st.NudgedAt = when // keep the chain: later stops escalate, not nudge
 			if v.Kind == "self" {
 				v.Ask = "Агент просит тебя: " + st.Ask + " (после пинка «сделай сам» снова просит)"
 				s.pageAsk(t, cur, st, prevAsk, v, texts)
@@ -244,7 +246,7 @@ func (s *Service) pageAsk(t, cur Thread, st Stop, prevAsk string, v Verdict, tex
 	}
 	page, dup, err := s.store.AddPage(Page{
 		ThreadID: t.ID, ThreadTitle: short(cur.Title, maxTitleText), Level: LevelAsk, Text: st.Ask,
-		Link: s.threadLink(t.ID), Actions: []string{"Сделал"}, Key: "ask:" + st.RunID,
+		Link: s.threadLink(t.ID), Actions: askActions(v.AskType), Key: "ask:" + st.RunID,
 		Status: PageQueued, ChatID: s.cfg.ChatID, CreatedAt: s.now(),
 	})
 	if err != nil {
@@ -257,17 +259,28 @@ func (s *Service) pageAsk(t, cur Thread, st Stop, prevAsk string, v Verdict, tex
 	}
 }
 
-// prevNudged reports whether the thread's previous stop was nudged after the
-// owner's last own message: then another nudge would only loop.
-func (s *Service) prevNudged(t Thread, st Stop) bool {
+// askActions are the buttons of an ask page; a press is relayed into the
+// thread and the agent acts on it with its own rights.
+func askActions(askType string) []string {
+	if askType == "decision" {
+		return []string{"Да", "Нет", "Позже"}
+	}
+	return []string{"Сделал", "Позже"}
+}
+
+// prevNudged reports whether the thread's previous stop was nudged (or is a
+// page that followed a nudge) after the owner's last own message: then
+// another nudge would only loop. It returns the time of that nudge.
+func (s *Service) prevNudged(t Thread, st Stop) (time.Time, bool) {
 	prev, err := s.store.PrevStop(t.ID, st.RunID, st.CompletedAt)
 	if err != nil {
 		if !errors.Is(err, sql.ErrNoRows) {
 			log.Printf("[t3_pager] watchdog prev stop: %v", err)
 		}
-		return false
+		return time.Time{}, false
 	}
-	return (prev.State == StopNudged || prev.State == StopEscalated) && prev.NudgedAt.After(t.UserAuthoredAt())
+	chained := prev.State == StopNudged || prev.State == StopEscalated || (prev.State == StopAsked && !prev.NudgedAt.IsZero())
+	return prev.NudgedAt, chained && prev.NudgedAt.After(t.UserAuthoredAt())
 }
 
 const nudgeRules = "Олега будить можно только для настоящего блокера: физическое действие руками, sudo, трата денег, продуктовое решение, restart T3 или CLIProxy, вход/2FA. " +
@@ -312,9 +325,9 @@ func (s *Service) nudge(ctx context.Context, t Thread, st Stop, from, msg string
 // owner when the previous stop of the thread was already nudged and the owner
 // has not written since.
 func (s *Service) handleStall(ctx context.Context, t Thread, st Stop, now time.Time) {
-	if s.prevNudged(t, st) {
-		prev, _ := s.store.PrevStop(t.ID, st.RunID, st.CompletedAt)
-		s.escalate(t, st, StopPromised, fmt.Sprintf("Пнул его в %s, он поработал и снова стоит.", prev.NudgedAt.In(s.cfg.Location).Format("15:04")))
+	if when, ok := s.prevNudged(t, st); ok {
+		st.NudgedAt = when
+		s.escalate(t, st, StopPromised, fmt.Sprintf("Пнул его в %s, он поработал и снова стоит.", when.In(s.cfg.Location).Format("15:04")))
 		return
 	}
 	s.nudge(ctx, t, st, StopPromised, nudgeText("promise", st, int(now.Sub(st.CompletedAt).Minutes())))
@@ -384,7 +397,7 @@ func (s *Service) replyToPage(ctx context.Context, chatID int64, replyTo int, te
 
 const classifySystem = `You watch AI agents that work for their owner, Oleg, in T3 Code threads. Agents have a shell, SSH to his hosts, T3 tools (they can message other threads, including threads on his Mac that drive apps), CI and deploy access. A thread's turn has just ended and the agent is now idle. You get the last assistant message(s) of that turn. Classify the ending:
 
-- "ask": the message needs Oleg himself, for a genuine blocker only an owner can clear: a physical action with his hands or body (play the guitar, plug in a cable, press a device's power button, listen and judge), sudo, spending money, a product decision, a restart of T3 or CLIProxy, a login/2FA or secret, or an answer only he knows. Asks are often plain prose, e.g. "Что от тебя: …", "нужно твоё решение", "сыграй и напиши".
+- "ask": the message needs Oleg himself, for a genuine blocker only an owner can clear: a decision (approve a merge, a release, a purchase, a product choice), a physical action with his hands or body (play the guitar, plug in a cable, press a device's power button, listen and judge), sudo, spending money, a restart of T3 or CLIProxy, a login/2FA or secret, or an answer only he knows. Asks are often plain prose, e.g. "Что от тебя: …", "нужно твоё решение", "сыграй и напиши".
 - "self": the message asks or waits for Oleg to do something an agent can do itself: close, quit or restart an app, click in a UI an agent can drive, run a command, merge, deploy, check a log or a status, free a busy resource.
 - "stopped": the agent stopped working without a genuine blocker and nothing is running: "на ночь больше ничего не запущено", "отложено до утра", "остальное потом", "жду scheduled task", "ресурс занят", "жду CI", "продолжу, когда …" with no tracked wait.
 - "promise": the agent says more work is in progress or will happen soon on its own (an agent is working, a build or merge is running, it will report back), and nothing is needed from Oleg.
@@ -392,8 +405,10 @@ const classifySystem = `You watch AI agents that work for their owner, Oleg, in 
 
 If the message asks Oleg for a genuine blocker, answer "ask" even if it also promises work. "От тебя ничего не нужно" is not an ask.
 
+How to write "ask" (it is sent to Oleg's phone as is): one short self-contained Russian line, addressing him as «ты» without his name, about what HE decides or physically does, in plain words, with a few words of context (what it is and the state). Never pass on the agent's mechanical step: no commands, labels, tokens, codes, IDs, file paths or tool names (not «поставь OLEG-OK a667a854», «напиши /approve», «добавь label»); the agent performs those itself after his answer. Set "ask_type": "decision" when the ask is a yes/no decision, written as a question («Влить PR #3500 — DoH-фолбэк для updater? Review пройден.»), or "action" when he must do something («Нажми кнопку питания на Beam Mini и напиши, загорелся ли индикатор.»).
+
 Reply with JSON only:
-{"kind":"ask|self|stopped|promise|done","ask":"<for ask and self: one short self-contained sentence in Russian, imperative, addressing Oleg as «ты» without his name, saying exactly what to do and with what; no references like 'выше' or 'см. сообщение'>","waiting_for":"<for promise and stopped: in a few Russian words, what the agent said happens next or why it stopped>","same_as_previous":<true only if previous_ask is given and the new ask requests the same thing>}`
+{"kind":"ask|self|stopped|promise|done","ask":"<for ask and self, as above>","ask_type":"decision|action","waiting_for":"<for promise and stopped: in a few Russian words, what the agent said happens next or why it stopped>","same_as_previous":<true only if previous_ask is given and the new ask requests the same thing>}`
 
 // classify asks the model; without a model it uses keywords.
 func (s *Service) classify(ctx context.Context, label, prevAsk, text string) (Verdict, error) {
@@ -434,10 +449,11 @@ func parseVerdict(out string) (Verdict, error) {
 }
 
 var (
-	noAskRE   = regexp.MustCompile(`(?i)от тебя ничего|ничего не нужно|ничего делать не нужно`)
-	askRE     = regexp.MustCompile(`(?i)(что от тебя|от тебя нужно|нужно от тебя|нужн[оа] тво[её]|тво[её] решени|жду теб|жду твоего|жду, пока ты|подтверди|нажми|сыграй|поиграй|напиши мне)`)
-	stoppedRE = regexp.MustCompile(`(?i)(до утра|на ночь|остальное потом|отложен|ничего не запущено|ресурс занят)`)
-	promiseRE = regexp.MustCompile(`(?i)(сейчас идёт|сейчас иду|в работе|добивает|продолжаю|вернусь|пришлю|слежу|запущен|дальше я|что дальше)`)
+	noAskRE    = regexp.MustCompile(`(?i)от тебя ничего|ничего не нужно|ничего делать не нужно`)
+	askRE      = regexp.MustCompile(`(?i)(что от тебя|от тебя нужно|нужно от тебя|нужн[оа] тво[её]|тво[её] решени|жду теб|жду твоего|жду, пока ты|подтверди|нажми|сыграй|поиграй|напиши мне)`)
+	finishedRE = regexp.MustCompile(`(?i)(все задачи (выполнены|сделаны|закрыты)|всё (сделано|готово|выполнено)|работа (закончена|завершена))`)
+	stoppedRE  = regexp.MustCompile(`(?i)(до утра|на ночь|остальное потом|отложен|ничего не запущено|ресурс занят)`)
+	promiseRE  = regexp.MustCompile(`(?i)(сейчас идёт|сейчас иду|в работе|добивает|продолжаю|вернусь|пришлю|слежу|запущен|дальше я|что дальше)`)
 )
 
 // keywordVerdict is the fallback when no model is available.
@@ -446,6 +462,9 @@ func keywordVerdict(text string) Verdict {
 		if loc := askRE.FindStringIndex(text); loc != nil {
 			return Verdict{Kind: "ask", Ask: short(oneLine(text[loc[0]:]), maxAskText)}
 		}
+	}
+	if finishedRE.MatchString(text) {
+		return Verdict{Kind: "done"}
 	}
 	if loc := stoppedRE.FindStringIndex(text); loc != nil {
 		return Verdict{Kind: "stopped", WaitingFor: short(oneLine(text[loc[0]:]), maxNoteText)}
