@@ -768,39 +768,68 @@ func TestLongCardFitsTelegram(t *testing.T) {
 	}
 }
 
-func TestStoreMigratesEarlierSchema(t *testing.T) {
-	db, err := sql.Open("sqlite3", ":memory:")
-	if err != nil {
-		t.Fatal(err)
+func TestLostCloseIsReconciledByTick(t *testing.T) {
+	h := newHarness(t)
+	h.t3.details["r1"] = live(question("q", true, "A", "B"))
+	h.snapshot(thread("assistant", "Ассистент", pending("r1", h.now)))
+	h.advance(4 * time.Minute)
+	card := h.tg.sent[0]
+	// Simulate a dropped worker job: the stream unmarks, the close never runs.
+	h.svc.async = func(func()) {}
+	h.update(thread("assistant", "Ассистент", nil))
+	if msg := h.press(card.Rows[0][0].Args); msg != "Вопрос уже закрыт." {
+		t.Fatalf("stale toggle accepted: %q", msg)
 	}
-	defer db.Close()
-	db.SetMaxOpenConns(1)
-	for _, stmt := range []string{
-		`CREATE TABLE t3pager_questions (id INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT NOT NULL, idx INTEGER NOT NULL,
-			question_json TEXT NOT NULL, selected_json TEXT NOT NULL DEFAULT '[]', answer TEXT NOT NULL DEFAULT '',
-			answered INTEGER NOT NULL DEFAULT 0, chat_id INTEGER NOT NULL DEFAULT 0, message_id INTEGER NOT NULL DEFAULT 0,
-			capability TEXT NOT NULL DEFAULT '', UNIQUE(request_id, idx))`,
-		`INSERT INTO t3pager_questions(request_id, idx, question_json, chat_id, message_id) VALUES('r1', 0, '{"id":"q"}', 7, 99)`,
-		`CREATE TABLE t3pager_pages (id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL, thread_title TEXT NOT NULL DEFAULT '',
-			level TEXT NOT NULL, text TEXT NOT NULL, link TEXT NOT NULL DEFAULT '', actions_json TEXT NOT NULL DEFAULT '[]',
-			idem_key TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'queued', chosen TEXT NOT NULL DEFAULT '',
-			chat_id INTEGER NOT NULL DEFAULT 0, message_id INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL DEFAULT 0,
-			sent_at INTEGER NOT NULL DEFAULT 0)`,
-		`INSERT INTO t3pager_pages(thread_id, level, text, status) VALUES('t', 'milestone', 'x', 'sent')`,
-	} {
-		if _, err := db.Exec(stmt); err != nil {
-			t.Fatal(err)
-		}
+	h.svc.async = func(f func()) { f() }
+	if r, _ := h.store.Request("r1"); r.Status != ReqClosed {
+		t.Fatalf("callback did not record the close: %s", r.Status)
 	}
-	st, err := NewStore(db)
-	if err != nil {
-		t.Fatal(err)
+	h2 := newHarness(t)
+	h2.t3.details["r1"] = live(question("q", false, "A"))
+	h2.snapshot(thread("assistant", "Ассистент", pending("r1", h2.now)))
+	h2.advance(4 * time.Minute)
+	h2.svc.async = func(func()) {}
+	h2.update(thread("assistant", "Ассистент", nil))
+	h2.svc.async = func(f func()) { f() }
+	h2.advance(10 * time.Second)
+	if r, _ := h2.store.Request("r1"); r.Status != ReqClosed {
+		t.Fatalf("tick did not reconcile: %s", r.Status)
 	}
-	c, err := st.CardByMessage(7, 99)
-	if err != nil || !c.Delivered {
-		t.Fatalf("old card message not migrated: %+v %v", c, err)
+}
+
+func TestCardWithManyOptionsFits(t *testing.T) {
+	h := newHarness(t)
+	q := Question{ID: "q", Header: "H", Question: "pick"}
+	for i := 0; i < 50; i++ {
+		q.Options = append(q.Options, Option{Label: strings.Repeat("o", 98) + strconv.Itoa(i)})
 	}
-	if p, err := st.Page(1); err != nil || p.ActionState != "" {
-		t.Fatalf("old page unreadable: %+v %v", p, err)
+	h.t3.details["r1"] = live(q)
+	h.snapshot(thread("assistant", "Ассистент", pending("r1", h.now)))
+	h.advance(4 * time.Minute)
+	if len(h.tg.sent) != 1 || visibleLen(h.tg.sent[0].Text) > maxVisible || len(h.tg.sent[0].Rows) != 50 || !strings.Contains(h.tg.sent[0].Text, "ещё вариантов") {
+		t.Fatalf("card %d chars, %d rows", visibleLen(h.tg.sent[0].Text), len(h.tg.sent[0].Rows))
+	}
+	h.press(h.tg.sent[0].Rows[49][0].Args)
+	if visibleLen(h.tg.edits[h.tg.sent[0].ID].Text) > maxVisible {
+		t.Fatal("answered card over the limit")
+	}
+	if len(h.svc.reqLocks) != 0 {
+		t.Fatalf("request locks leak: %d", len(h.svc.reqLocks))
+	}
+}
+
+func TestStuckSendingPagesAreRequeued(t *testing.T) {
+	h := newHarness(t)
+	p, _, _ := h.store.AddPage(Page{ThreadID: "m1", Level: LevelMilestone, Text: "x", Status: PageQueued, CreatedAt: h.now})
+	if claimed, err := h.store.ClaimPages([]int64{p.ID}, h.now); err != nil || len(claimed) != 1 {
+		t.Fatalf("claim %v %v", claimed, err)
+	}
+	h.advance(10 * time.Second)
+	if len(h.tg.sent) != 0 {
+		t.Fatal("fresh claim re-sent")
+	}
+	h.advance(6 * time.Minute)
+	if len(h.tg.sent) != 1 {
+		t.Fatalf("stuck page not re-sent: %d", len(h.tg.sent))
 	}
 }

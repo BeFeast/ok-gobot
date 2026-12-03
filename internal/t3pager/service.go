@@ -64,11 +64,17 @@ type Service struct {
 	projects    map[string]string
 	open        map[string]map[string]bool // thread -> open request IDs (T3 still waits)
 	watch       map[string]bool
-	reqLocks    map[string]*sync.Mutex // serializes everything done to one request
-	overflow    time.Time              // start of the hour whose cap overflow was already reported
+	reqLocks    map[string]*reqLock // serializes everything done to one request
+	overflow    time.Time           // start of the hour whose cap overflow was already reported
 
-	capMu       sync.Mutex // cap check and claim of capped pages
-	capInFlight int        // capped messages claimed but not yet recorded as sent
+	// cappedMu runs capped sends (everything but showstoppers) one at a
+	// time, so the hourly cap and the per-thread interval hold exactly.
+	cappedMu sync.Mutex
+}
+
+type reqLock struct {
+	mu   sync.Mutex
+	refs int
 }
 
 // New builds a pager service.
@@ -79,7 +85,7 @@ func New(cfg *Settings, store *Store, t3 T3, msg Messenger) (*Service, error) {
 	s := &Service{
 		cfg: cfg, store: store, t3: t3, msg: msg, now: time.Now, async: func(f func()) { f() },
 		threads: map[string]Thread{}, projects: map[string]string{}, open: map[string]map[string]bool{},
-		watch: map[string]bool{}, reqLocks: map[string]*sync.Mutex{}, fullPending: true,
+		watch: map[string]bool{}, reqLocks: map[string]*reqLock{}, fullPending: true,
 	}
 	reqs, err := store.OpenRequests()
 	if err != nil {
@@ -127,12 +133,20 @@ func (s *Service) lockRequest(id string) func() {
 	s.mu.Lock()
 	l := s.reqLocks[id]
 	if l == nil {
-		l = &sync.Mutex{}
+		l = &reqLock{}
 		s.reqLocks[id] = l
 	}
+	l.refs++
 	s.mu.Unlock()
-	l.Lock()
-	return l.Unlock
+	l.mu.Lock()
+	return func() {
+		l.mu.Unlock()
+		s.mu.Lock()
+		if l.refs--; l.refs == 0 {
+			delete(s.reqLocks, id)
+		}
+		s.mu.Unlock()
+	}
 }
 
 // Run follows the T3 shell stream and pages due questions until ctx ends.
@@ -346,14 +360,31 @@ func (s *Service) Tick(ctx context.Context) {
 			log.Printf("[t3_pager] list requests: %v", err)
 		}
 		for _, r := range reqs {
+			if !s.isOpen(r.ThreadID, r.RequestID) {
+				// T3 no longer waits on it but the close was not recorded
+				// (for example a dropped worker job): record it now.
+				s.finishClosed(r.RequestID)
+				continue
+			}
 			if r.Status != ReqWaiting || now.Sub(r.CreatedAt) < s.cfg.Delay || !s.stillPending(r) {
 				continue
 			}
 			s.pageRequest(ctx, r)
 		}
 	}
+	if err := s.store.RequeueStale(now.Add(-5 * time.Minute)); err != nil {
+		log.Printf("[t3_pager] requeue stale pages: %v", err)
+	}
 	s.retryActions(ctx)
 	s.flushQueued(now)
+}
+
+// knownClosed reports a request the live stream no longer lists as pending.
+// Before the first snapshot nothing is known, so nothing counts as closed.
+func (s *Service) knownClosed(r Request) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ready && !s.open[r.ThreadID][r.RequestID]
 }
 
 func (s *Service) stillPending(r Request) bool {
@@ -507,11 +538,17 @@ func (s *Service) renderCard(threadID string, c QuestionCard, total int, status 
 		b.WriteString("\n")
 	}
 	b.WriteString(esc(short(q.Question, questionLimit)) + "\n")
-	for _, o := range q.Options {
-		b.WriteString("\n• <b>" + esc(short(o.Label, maxOptionLabel)) + "</b>")
+	for i, o := range q.Options {
+		line := "\n• <b>" + esc(short(o.Label, maxOptionLabel)) + "</b>"
 		if descLimit > 0 && o.Description != "" && o.Description != o.Label {
-			b.WriteString(" — " + esc(short(o.Description, descLimit)))
+			line += " — " + esc(short(o.Description, descLimit))
 		}
+		// Keep room for the closing lines (≤ ~700 visible characters).
+		if visibleLen(b.String())+visibleLen(line) > maxVisible-700 {
+			fmt.Fprintf(&b, "\n… ещё вариантов: %d (все — на кнопках)", len(q.Options)-i)
+			break
+		}
+		b.WriteString(line)
 	}
 	if status != "" {
 		b.WriteString("\n\n" + esc(short(status, maxAnswerText)))
@@ -626,6 +663,10 @@ func (s *Service) HandleCallback(ctx context.Context, senderID, chatID int64, ar
 	if !req.Open() {
 		return "Вопрос уже закрыт."
 	}
+	if s.knownClosed(req) {
+		s.finishClosedLocked(req.RequestID)
+		return "Вопрос уже закрыт."
+	}
 	opts := card.Question.Options
 	switch args[0] {
 	case "a":
@@ -681,6 +722,10 @@ func (s *Service) HandleReply(ctx context.Context, senderID, chatID int64, reply
 	if err != nil || !req.Open() {
 		return true, "Этот вопрос уже закрыт."
 	}
+	if s.knownClosed(req) {
+		s.finishClosedLocked(req.RequestID)
+		return true, "Этот вопрос уже закрыт."
+	}
 	if card.Question.ID == "" {
 		return true, "На этот запрос можно ответить только в T3."
 	}
@@ -731,6 +776,15 @@ func (s *Service) answerLocked(ctx context.Context, req Request, card QuestionCa
 	}
 
 	if cards[0].Capability == CapabilityNotResumable {
+		// A plain message has no T3-side precondition: re-check right before
+		// sending that T3 still waits (a small window remains).
+		if d, derr := s.t3.Request(ctx, req.ThreadID, req.RequestID); derr == nil && d.Status != "" && d.Status != requestStatusPending {
+			s.mu.Lock()
+			s.unmarkOpen(req.ThreadID, req.RequestID)
+			s.mu.Unlock()
+			s.finishClosedLocked(req.RequestID)
+			return "Вопрос уже закрыт в T3."
+		}
 		err = s.t3.Message(ctx, req.ThreadID, answersText(cards), "answer:"+req.RequestID)
 	} else {
 		err = s.t3.Respond(ctx, req.ThreadID, req.RequestID, answers)
@@ -845,13 +899,18 @@ func (s *Service) Notify(req NotifyRequest) (NotifyResult, error) {
 			}
 		}
 	}
+	if page.Level == LevelShowstopper {
+		return NotifyResult{ID: page.ID, Status: s.sendPages([]Page{page})}, nil
+	}
+	s.cappedMu.Lock()
+	defer s.cappedMu.Unlock()
 	if page.Plain() {
 		last, err := s.store.LastSent(req.ThreadID)
 		if err == nil && !last.IsZero() && now.Sub(last) < s.cfg.MilestoneInterval {
 			return NotifyResult{ID: page.ID, Status: PageQueued}, nil
 		}
 	}
-	return NotifyResult{ID: page.ID, Status: s.sendPages([]Page{page})}, nil
+	return NotifyResult{ID: page.ID, Status: s.sendPagesCapped([]Page{page})}, nil
 }
 
 // flushQueued retries queued pages: showstoppers and pages with buttons one
@@ -861,11 +920,21 @@ func (s *Service) flushQueued(now time.Time) {
 	if err != nil || len(pages) == 0 {
 		return
 	}
+	for _, p := range pages {
+		if p.Level == LevelShowstopper {
+			s.sendPages([]Page{p})
+		}
+	}
+	s.cappedMu.Lock()
+	defer s.cappedMu.Unlock()
 	plain := map[string][]Page{}
 	var order []string
 	for _, p := range pages {
+		if p.Level == LevelShowstopper {
+			continue
+		}
 		if !p.Plain() {
-			s.sendPages([]Page{p})
+			s.sendPagesCapped([]Page{p})
 			continue
 		}
 		if _, ok := plain[p.ThreadID]; !ok {
@@ -879,7 +948,7 @@ func (s *Service) flushQueued(now time.Time) {
 			continue
 		}
 		for _, group := range s.groupBySize(plain[th]) {
-			s.sendPages(group)
+			s.sendPagesCapped(group)
 		}
 	}
 }
@@ -904,64 +973,58 @@ func (s *Service) groupBySize(pages []Page) [][]Page {
 	return out
 }
 
-// sendPages claims queued pages and sends them as one Telegram message.
-// Capped pages reserve their slot under capMu; Telegram itself is called
-// without any service lock, so a showstopper never waits behind a slow send.
-func (s *Service) sendPages(pages []Page) string {
-	ids := make([]int64, len(pages))
-	for i, p := range pages {
-		ids[i] = p.ID
-	}
-	capped := pages[0].Level != LevelShowstopper
+// sendPagesCapped sends milestone, artifact and action pages within the
+// hourly cap. cappedMu held, so counts and claims cannot race.
+func (s *Service) sendPagesCapped(pages []Page) string {
 	now := s.now()
-	if capped {
-		s.capMu.Lock()
-		n, err := s.store.MessagesSince(now.Add(-time.Hour))
-		if err == nil && n+s.capInFlight >= s.cfg.MaxPerHour {
-			claimed, _ := s.store.ClaimPages(ids)
-			s.capMu.Unlock()
-			if len(claimed) == 0 {
-				return PageSent
-			}
-			_ = s.store.HoldPages(pageIDs(claimed))
-			hourStart := now.Truncate(time.Hour)
-			s.mu.Lock()
-			report := !s.overflow.Equal(hourStart)
-			s.overflow = hourStart
-			s.mu.Unlock()
-			if report {
-				_, _ = s.msg.Send(s.cfg.ChatID, "📟 Слишком много вех за час: остальные покажу в ежедневной сводке.", nil)
-			}
-			return PageHeld
-		}
-		claimed, err := s.store.ClaimPages(ids)
+	n, err := s.store.MessagesSince(now.Add(-time.Hour))
+	if err == nil && n >= s.cfg.MaxPerHour {
+		claimed, err := s.store.ClaimPages(pageIDs(pages), now)
 		if err != nil || len(claimed) == 0 {
-			s.capMu.Unlock()
-			return PageSent // another sender has them
+			return PageQueued
 		}
-		s.capInFlight++
-		s.capMu.Unlock()
-		defer func() {
-			s.capMu.Lock()
-			s.capInFlight--
-			s.capMu.Unlock()
-		}()
-		pages = claimed
-	} else {
-		claimed, err := s.store.ClaimPages(ids)
-		if err != nil || len(claimed) == 0 {
-			return PageSent
+		if err := s.store.HoldPages(pageIDs(claimed)); err != nil {
+			log.Printf("[t3_pager] hold pages: %v", err)
 		}
-		pages = claimed
+		hourStart := now.Truncate(time.Hour)
+		s.mu.Lock()
+		report := !s.overflow.Equal(hourStart)
+		s.overflow = hourStart
+		s.mu.Unlock()
+		if report {
+			_, _ = s.msg.Send(s.cfg.ChatID, "📟 Слишком много вех за час: остальные покажу в ежедневной сводке.", nil)
+		}
+		return PageHeld
 	}
-	text, rows := s.pageView(pages)
+	return s.sendPages(pages)
+}
+
+// sendPages claims queued pages and sends them as one Telegram message.
+// Showstoppers call it directly, without any service lock.
+func (s *Service) sendPages(pages []Page) string {
+	now := s.now()
+	claimed, err := s.store.ClaimPages(pageIDs(pages), now)
+	if err != nil {
+		log.Printf("[t3_pager] claim pages: %v", err)
+		return PageQueued
+	}
+	if len(claimed) == 0 {
+		return PageSent // another sender has them
+	}
+	text, rows := s.pageView(claimed)
 	msgID, err := s.msg.Send(s.cfg.ChatID, text, rows)
 	if err != nil {
 		log.Printf("[t3_pager] send page: %v", err)
-		_ = s.store.ReleasePages(pageIDs(pages))
-		return PageQueued // retried by the next tick
+		if rerr := s.store.ReleasePages(pageIDs(claimed)); rerr != nil {
+			log.Printf("[t3_pager] release pages: %v", rerr) // RequeueStale picks them up
+		}
+		return PageQueued
 	}
-	_ = s.store.MarkPagesSent(pageIDs(pages), msgID, now)
+	if err := s.store.MarkPagesSent(pageIDs(claimed), msgID, now); err != nil {
+		if err = s.store.MarkPagesSent(pageIDs(claimed), msgID, now); err != nil {
+			log.Printf("[t3_pager] record sent pages: %v", err)
+		}
+	}
 	return PageSent
 }
 
@@ -1023,13 +1086,19 @@ func (s *Service) pressAction(ctx context.Context, pageID int64, idx int) string
 			}
 			return "Отправлено ранее выбранное «" + p.Chosen + "»."
 		}
-	default: // nothing chosen yet, or rejected
-		if _, err := s.store.ChooseAction(p.ID, p.Actions[idx]); err != nil {
+	case "", ActionRejected:
+		ok, err := s.store.ChooseAction(p.ID, p.Actions[idx])
+		if err != nil {
 			return "Ошибка: " + err.Error()
+		}
+		if !ok {
+			return "Кнопка устарела."
 		}
 		if p, err = s.store.Page(pageID); err != nil {
 			return "Ошибка: " + err.Error()
 		}
+	default:
+		return "Кнопка устарела."
 	}
 	if err := s.deliverAction(ctx, p); err != nil {
 		if errors.Is(err, ErrRejected) {

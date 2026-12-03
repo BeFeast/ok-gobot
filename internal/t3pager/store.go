@@ -166,68 +166,11 @@ func NewStore(db *sql.DB) (*Store, error) {
 			return nil, err
 		}
 	}
-	st := &Store{db: db}
-	if err := st.migrate(); err != nil {
-		return nil, err
-	}
-	// A crash between claiming and sending leaves pages in "sending".
+	// A crash between claiming and recording leaves pages in "sending".
 	if _, err := db.Exec(`UPDATE t3pager_pages SET status = ? WHERE status = ?`, PageQueued, PageSending); err != nil {
 		return nil, err
 	}
-	return st, nil
-}
-
-// migrate adds columns that tables created by earlier builds lack.
-func (s *Store) migrate() error {
-	add := []struct{ table, column, def string }{
-		{"t3pager_questions", "answer_json", "TEXT NOT NULL DEFAULT ''"},
-		{"t3pager_questions", "answer_display", "TEXT NOT NULL DEFAULT ''"},
-		{"t3pager_questions", "delivered", "INTEGER NOT NULL DEFAULT 0"},
-		{"t3pager_pages", "action_state", "TEXT NOT NULL DEFAULT ''"},
-		{"t3pager_pages", "action_attempt", "INTEGER NOT NULL DEFAULT 0"},
-	}
-	for _, a := range add {
-		has, err := s.hasColumn(a.table, a.column)
-		if err != nil {
-			return err
-		}
-		if !has {
-			if _, err := s.db.Exec(`ALTER TABLE ` + a.table + ` ADD COLUMN ` + a.column + ` ` + a.def); err != nil {
-				return err
-			}
-		}
-	}
-	// Earlier builds kept one message per card in t3pager_questions.message_id.
-	if has, err := s.hasColumn("t3pager_questions", "message_id"); err != nil {
-		return err
-	} else if has {
-		if _, err := s.db.Exec(`INSERT OR IGNORE INTO t3pager_card_messages(card_id, chat_id, message_id)
-			SELECT id, chat_id, message_id FROM t3pager_questions WHERE message_id != 0`); err != nil {
-			return err
-		}
-		if _, err := s.db.Exec(`UPDATE t3pager_questions SET delivered = 1 WHERE message_id != 0`); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (s *Store) hasColumn(table, column string) (bool, error) {
-	rows, err := s.db.Query(`SELECT name FROM pragma_table_info(?)`, table)
-	if err != nil {
-		return false, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
-			return false, err
-		}
-		if name == column {
-			return true, nil
-		}
-	}
-	return false, rows.Err()
+	return &Store{db: db}, nil
 }
 
 func unix(t time.Time) int64 {
@@ -557,54 +500,70 @@ func (s *Store) MessagesSince(since time.Time) (int, error) {
 	return n, err
 }
 
-// ClaimPages moves queued pages to sending and returns the claimed ones, so
-// two senders never send the same page.
-func (s *Store) ClaimPages(ids []int64) ([]Page, error) {
-	var out []Page
+// ClaimPages atomically moves queued pages to sending and returns the
+// claimed ones, so two senders never send the same page.
+func (s *Store) ClaimPages(ids []int64, now time.Time) ([]Page, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	var claimed []int64
 	for _, id := range ids {
-		res, err := s.db.Exec(`UPDATE t3pager_pages SET status = ? WHERE id = ? AND status = ?`, PageSending, id, PageQueued)
+		res, err := tx.Exec(`UPDATE t3pager_pages SET status = ?, sent_at = ? WHERE id = ? AND status = ?`, PageSending, unix(now), id, PageQueued)
+		if err != nil {
+			return nil, err
+		}
+		if n, _ := res.RowsAffected(); n == 1 {
+			claimed = append(claimed, id)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	out := make([]Page, 0, len(claimed))
+	for _, id := range claimed {
+		p, err := s.Page(id)
 		if err != nil {
 			return out, err
 		}
-		if n, _ := res.RowsAffected(); n == 1 {
-			p, err := s.Page(id)
-			if err != nil {
-				return out, err
-			}
-			out = append(out, p)
-		}
+		out = append(out, p)
 	}
 	return out, nil
 }
 
+// setPages moves claimed pages to a final status atomically.
+func (s *Store) setPages(ids []int64, status string, messageID int, now time.Time) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, id := range ids {
+		if _, err := tx.Exec(`UPDATE t3pager_pages SET status = ?, message_id = ?, sent_at = ? WHERE id = ? AND status = ?`,
+			status, messageID, unix(now), id, PageSending); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
 // ReleasePages returns claimed pages to the queue after a failed send.
-func (s *Store) ReleasePages(ids []int64) error {
-	for _, id := range ids {
-		if _, err := s.db.Exec(`UPDATE t3pager_pages SET status = ? WHERE id = ? AND status = ?`, PageQueued, id, PageSending); err != nil {
-			return err
-		}
-	}
-	return nil
-}
+func (s *Store) ReleasePages(ids []int64) error { return s.setPages(ids, PageQueued, 0, time.Time{}) }
 
-// MarkPagesSent records the Telegram message of one or more claimed pages.
+// HoldPages moves claimed pages to held (over the hourly cap).
+func (s *Store) HoldPages(ids []int64) error { return s.setPages(ids, PageHeld, 0, time.Time{}) }
+
+// MarkPagesSent records the Telegram message of claimed pages.
 func (s *Store) MarkPagesSent(ids []int64, messageID int, now time.Time) error {
-	for _, id := range ids {
-		if _, err := s.db.Exec(`UPDATE t3pager_pages SET status = ?, message_id = ?, sent_at = ? WHERE id = ?`, PageSent, messageID, unix(now), id); err != nil {
-			return err
-		}
-	}
-	return nil
+	return s.setPages(ids, PageSent, messageID, now)
 }
 
-// HoldPages moves claimed pages to held.
-func (s *Store) HoldPages(ids []int64) error {
-	for _, id := range ids {
-		if _, err := s.db.Exec(`UPDATE t3pager_pages SET status = ? WHERE id = ? AND status = ?`, PageHeld, id, PageSending); err != nil {
-			return err
-		}
-	}
-	return nil
+// RequeueStale returns pages stuck in "sending" since before cutoff (a
+// failed status write) to the queue.
+func (s *Store) RequeueStale(cutoff time.Time) error {
+	_, err := s.db.Exec(`UPDATE t3pager_pages SET status = ? WHERE status = ? AND sent_at < ?`, PageQueued, PageSending, unix(cutoff))
+	return err
 }
 
 // ChooseAction records the pressed action (state pending) when nothing is

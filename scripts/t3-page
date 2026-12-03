@@ -66,9 +66,10 @@ class UnixHTTPConnection(http.client.HTTPConnection):
 
 
 def post(conn, path, body, token):
+    # http.client sets Host from the connection (the PAGER_URL host, or
+    # "localhost" for the Unix-socket tunnel).
     conn.request("POST", path, body=body, headers={
-        "Authorization": "Bearer " + token, "Content-Type": "application/json",
-        "Host": "localhost"})
+        "Authorization": "Bearer " + token, "Content-Type": "application/json"})
     resp = conn.getresponse()
     data = resp.read().decode(errors="replace")
     if resp.status != 200:  # redirects included: never followed
@@ -79,10 +80,11 @@ def post(conn, path, body, token):
 def via_ssh(parts, ssh_host, body, token):
     """Forward a Unix socket in a fresh 0700 directory to the bot's loopback port."""
     tmp = tempfile.mkdtemp(prefix="t3-page-")
+    target = f"[{parts.hostname}]" if ":" in parts.hostname else parts.hostname
     sock_path = os.path.join(tmp, "pager.sock")
     proc = subprocess.Popen(
         ["ssh", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes", "-o", "StreamLocalBindUnlink=yes",
-         "-N", "-L", f"{sock_path}:{parts.hostname}:{parts.port or 80}", ssh_host],
+         "-N", "-L", f"{sock_path}:{target}:{parts.port or 80}", ssh_host],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     try:
         deadline = time.monotonic() + 10
