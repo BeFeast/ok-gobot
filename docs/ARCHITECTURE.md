@@ -1149,6 +1149,103 @@ single source of truth for configuration keys, types, defaults, and descriptions
         }
       }
     },
+    "t3_pager": {
+      "type": "object",
+      "default": {},
+      "description": "T3 pager: blocking questions of watched T3 threads reach the owner's Telegram chat with answer buttons; agents page milestones and artifacts over POST /t3pager/notify; a daily summary lists open questions, recent pages and model or limit problems. The bot only relays: answers go back into the asking thread and action buttons become messages there.",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable the T3 pager."
+        },
+        "url": {
+          "type": "string",
+          "default": "",
+          "description": "T3 server base URL; https is required unless the host is loopback, because the bearer token travels with every request."
+        },
+        "token_file": {
+          "type": "string",
+          "default": "",
+          "description": "File with the T3 bearer token (one line); it needs orchestration read and dispatch access."
+        },
+        "chat_id": {
+          "type": "integer",
+          "default": 0,
+          "description": "Telegram private chat that receives pages and owns the buttons."
+        },
+        "delay": {
+          "type": "string",
+          "default": "3m",
+          "description": "Go duration a question waits before it is paged, so questions answered at the desk never reach the phone."
+        },
+        "threads": {
+          "type": "array",
+          "default": [],
+          "description": "T3 thread IDs whose questions are always paged.",
+          "items": {
+            "type": "string",
+            "default": "",
+            "description": "Thread ID"
+          }
+        },
+        "title_patterns": {
+          "type": "array",
+          "default": [],
+          "description": "Regular expressions on thread titles; matching top-level threads are watched. Delegated and child threads match only through threads or a showstopper page.",
+          "items": {
+            "type": "string",
+            "default": "",
+            "description": "Regular expression"
+          }
+        },
+        "showstopper_watch": {
+          "type": "string",
+          "default": "72h",
+          "description": "Go duration a thread stays watched after it paged a showstopper."
+        },
+        "milestone_interval": {
+          "type": "string",
+          "default": "10m",
+          "description": "Minimum gap between milestone or artifact pages of one thread; pages inside the gap are merged."
+        },
+        "max_per_hour": {
+          "type": "integer",
+          "default": 30,
+          "description": "Cap on milestone and artifact pages per hour; questions and showstoppers are never capped, the excess appears in the daily summary."
+        },
+        "daily_summary": {
+          "type": "string",
+          "default": "",
+          "description": "Local time (HH:MM) of the daily summary; empty disables it."
+        },
+        "timezone": {
+          "type": "string",
+          "default": "Asia/Jerusalem",
+          "description": "IANA timezone of daily_summary."
+        },
+        "notify_listen": {
+          "type": "string",
+          "default": "",
+          "description": "Listen address of POST /t3pager/notify; empty disables the endpoint. Must be loopback unless notify_tls_cert_file is set (remote agents use an SSH tunnel)."
+        },
+        "notify_token_file": {
+          "type": "string",
+          "default": "",
+          "description": "File with the bearer token agents send to the page endpoint; required with notify_listen."
+        },
+        "notify_tls_cert_file": {
+          "type": "string",
+          "default": "",
+          "description": "TLS certificate of the page endpoint; with notify_tls_key_file it allows a non-loopback notify_listen."
+        },
+        "notify_tls_key_file": {
+          "type": "string",
+          "default": "",
+          "description": "TLS key of the page endpoint."
+        }
+      }
+    },
     "gmail_triage": {
       "type": "object",
       "default": {},

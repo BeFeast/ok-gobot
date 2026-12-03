@@ -138,6 +138,21 @@ youtube_karaoke:
 #                send happen only after the user presses the digest button
 # schedule/days are defaults; the user can change them from chat and pause or
 # resume digests. Those overrides live in the database.
+# T3 pager: questions from watched T3 threads reach your Telegram chat with
+# answer buttons; agents page milestones over POST /t3pager/notify.
+t3_pager:
+  enabled: false
+  url: "https://t3.example.lan"   # https unless loopback
+  token_file: "~/.ok-gobot/t3-token"
+  chat_id: 0
+  delay: "3m"
+  threads: []
+  title_patterns: ["(?i)manager"]
+  daily_summary: "08:00"
+  timezone: "Asia/Jerusalem"
+  notify_listen: ""   # e.g. "127.0.0.1:24180"; agents on other hosts use an SSH tunnel
+  notify_token_file: "~/.ok-gobot/t3-pager-notify-token"
+
 gmail_triage:
   enabled: false
   gog_binary: "gog"

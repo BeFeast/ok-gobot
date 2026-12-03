@@ -950,6 +950,104 @@
       "description": "SQLite database file path.",
       "type": "string"
     },
+    "t3_pager": {
+      "additionalProperties": false,
+      "default": {},
+      "description": "T3 pager: blocking questions of watched T3 threads reach the owner's Telegram chat with answer buttons; agents page milestones and artifacts over POST /t3pager/notify; a daily summary lists open questions, recent pages and model or limit problems. The bot only relays: answers go back into the asking thread and action buttons become messages there.",
+      "properties": {
+        "chat_id": {
+          "default": 0,
+          "description": "Telegram private chat that receives pages and owns the buttons.",
+          "type": "integer"
+        },
+        "daily_summary": {
+          "default": "",
+          "description": "Local time (HH:MM) of the daily summary; empty disables it.",
+          "type": "string"
+        },
+        "delay": {
+          "default": "3m",
+          "description": "Go duration a question waits before it is paged, so questions answered at the desk never reach the phone.",
+          "type": "string"
+        },
+        "enabled": {
+          "default": false,
+          "description": "Enable the T3 pager.",
+          "type": "boolean"
+        },
+        "max_per_hour": {
+          "default": 30,
+          "description": "Cap on milestone and artifact pages per hour; questions and showstoppers are never capped, the excess appears in the daily summary.",
+          "type": "integer"
+        },
+        "milestone_interval": {
+          "default": "10m",
+          "description": "Minimum gap between milestone or artifact pages of one thread; pages inside the gap are merged.",
+          "type": "string"
+        },
+        "notify_listen": {
+          "default": "",
+          "description": "Listen address of POST /t3pager/notify; empty disables the endpoint. Must be loopback unless notify_tls_cert_file is set (remote agents use an SSH tunnel).",
+          "type": "string"
+        },
+        "notify_tls_cert_file": {
+          "default": "",
+          "description": "TLS certificate of the page endpoint; with notify_tls_key_file it allows a non-loopback notify_listen.",
+          "type": "string"
+        },
+        "notify_tls_key_file": {
+          "default": "",
+          "description": "TLS key of the page endpoint.",
+          "type": "string"
+        },
+        "notify_token_file": {
+          "default": "",
+          "description": "File with the bearer token agents send to the page endpoint; required with notify_listen.",
+          "type": "string"
+        },
+        "showstopper_watch": {
+          "default": "72h",
+          "description": "Go duration a thread stays watched after it paged a showstopper.",
+          "type": "string"
+        },
+        "threads": {
+          "default": [],
+          "description": "T3 thread IDs whose questions are always paged.",
+          "items": {
+            "default": "",
+            "description": "Thread ID",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "timezone": {
+          "default": "Asia/Jerusalem",
+          "description": "IANA timezone of daily_summary.",
+          "type": "string"
+        },
+        "title_patterns": {
+          "default": [],
+          "description": "Regular expressions on thread titles; matching top-level threads are watched. Delegated and child threads match only through threads or a showstopper page.",
+          "items": {
+            "default": "",
+            "description": "Regular expression",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "token_file": {
+          "default": "",
+          "description": "File with the T3 bearer token (one line); it needs orchestration read and dispatch access.",
+          "type": "string"
+        },
+        "url": {
+          "default": "",
+          "description": "T3 server base URL; https is required unless the host is loopback, because the bearer token travels with every request.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
     "telegram": {
       "additionalProperties": false,
       "default": {},

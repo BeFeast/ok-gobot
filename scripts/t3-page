@@ -1,0 +1,147 @@
+#!/usr/bin/env python3
+"""Page the owner's Telegram chat through the ok-gobot T3 pager.
+
+  t3-page milestone "PR #12 is green" [--link URL] [--action Merge --action Later] [--key K]
+  t3-page showstopper "Cause found: ..."
+  t3-page artifact "Build 1.4.2 is on the test laptop" --link https://...
+
+The thread is taken from T3CODE_THREAD_ID (set by T3 for every agent) or --thread.
+Endpoint and token: ~/.config/t3-pager/notify.env (PAGER_URL, PAGER_TOKEN). With
+PAGER_SSH=<ssh host> the URL is the bot's loopback address on that host, reached
+through an SSH-forwarded Unix socket in a private directory, so the token never
+crosses the network in clear. Without PAGER_SSH the URL must be https (or loopback).
+Redirects and proxies are never followed.
+Exit codes: 0 sent/queued/held/duplicate, 1 rejected or unreachable, 2 usage.
+"""
+import argparse
+import http.client
+import json
+import os
+import shutil
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+from pathlib import Path
+
+ENV = Path("~/.config/t3-pager/notify.env").expanduser()
+LOOPBACK = {"127.0.0.1", "::1", "localhost"}
+
+
+def load_env():
+    values = {}
+    if ENV.exists():
+        for line in ENV.read_text().splitlines():
+            key, sep, value = line.strip().partition("=")
+            if sep and key in {"PAGER_URL", "PAGER_TOKEN", "PAGER_SSH"}:
+                values[key] = value.strip().strip("'\"")
+    get = lambda k: os.environ.get(k) or values.get(k, "")
+    url, token, ssh_host = get("PAGER_URL"), get("PAGER_TOKEN"), get("PAGER_SSH")
+    if not url or not token:
+        sys.exit(f"t3-page: configure PAGER_URL and PAGER_TOKEN in {ENV}")
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme not in {"http", "https"} or not parts.hostname or parts.username or parts.query:
+        sys.exit("t3-page: PAGER_URL must be a plain http(s) URL")
+    if ssh_host:
+        if parts.scheme != "http" or parts.hostname not in LOOPBACK:
+            sys.exit("t3-page: with PAGER_SSH, PAGER_URL must be the bot's http://127.0.0.1:<port>")
+    elif parts.scheme != "https" and parts.hostname not in LOOPBACK:
+        sys.exit("t3-page: PAGER_URL must be https unless it is loopback (or use PAGER_SSH)")
+    return parts, token, ssh_host
+
+
+class UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, path, timeout):
+        super().__init__("localhost", timeout=timeout)
+        self.unix_path = path
+
+    def connect(self):
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        sock.connect(self.unix_path)
+        self.sock = sock
+
+
+def post(conn, path, body, token):
+    # http.client sets Host from the connection (the PAGER_URL host, or
+    # "localhost" for the Unix-socket tunnel).
+    conn.request("POST", path, body=body, headers={
+        "Authorization": "Bearer " + token, "Content-Type": "application/json"})
+    resp = conn.getresponse()
+    data = resp.read().decode(errors="replace")
+    if resp.status != 200:  # redirects included: never followed
+        sys.exit(f"t3-page: HTTP {resp.status}: {data[:300]}")
+    print(data)
+
+
+def via_ssh(parts, ssh_host, body, token):
+    """Forward a Unix socket in a fresh 0700 directory to the bot's loopback port."""
+    tmp = tempfile.mkdtemp(prefix="t3-page-")
+    target = f"[{parts.hostname}]" if ":" in parts.hostname else parts.hostname
+    sock_path = os.path.join(tmp, "pager.sock")
+    proc = subprocess.Popen(
+        ["ssh", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes", "-o", "StreamLocalBindUnlink=yes",
+         "-N", "-L", f"{sock_path}:{target}:{parts.port or 80}", ssh_host],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    try:
+        deadline = time.monotonic() + 10
+        while not os.path.exists(sock_path):
+            if proc.poll() is not None:
+                err = proc.stderr.read().decode(errors="replace").strip()[:200]
+                sys.exit(f"t3-page: SSH tunnel to {ssh_host} failed: {err}")
+            if time.monotonic() > deadline:
+                sys.exit(f"t3-page: SSH tunnel to {ssh_host} did not open")
+            time.sleep(0.1)
+        # Only this ssh process can have created a socket in our private directory.
+        try:
+            post(UnixHTTPConnection(sock_path, 15), parts.path.rstrip("/") + "/t3pager/notify", body, token)
+        except OSError as e:
+            sys.exit(f"t3-page: pager unreachable through {ssh_host}: {e.__class__.__name__}")
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def direct(parts, body, token):
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    if parts.scheme == "https":
+        conn = http.client.HTTPSConnection(parts.hostname, port, timeout=15, context=ssl.create_default_context())
+    else:
+        conn = http.client.HTTPConnection(parts.hostname, port, timeout=15)
+    try:
+        post(conn, parts.path.rstrip("/") + "/t3pager/notify", body, token)
+    except OSError as e:
+        sys.exit(f"t3-page: pager unreachable: {e.__class__.__name__}")
+
+
+def main():
+    p = argparse.ArgumentParser(prog="t3-page", description=__doc__.split("\n\n")[0])
+    p.add_argument("level", choices=["showstopper", "milestone", "artifact"])
+    p.add_argument("text")
+    p.add_argument("--link", default="")
+    p.add_argument("--action", action="append", default=[], help="button label (repeat, up to 4)")
+    p.add_argument("--key", default="", help="idempotency key: the same key is not sent twice")
+    p.add_argument("--thread", default=os.environ.get("T3CODE_THREAD_ID", ""))
+    p.add_argument("--title", default="", help="thread title if the pager does not know the thread")
+    args = p.parse_args()
+    if not args.thread:
+        p.error("no thread: run inside a T3 agent (T3CODE_THREAD_ID) or pass --thread")
+    parts, token, ssh_host = load_env()
+    body = json.dumps({"thread_id": args.thread, "thread_title": args.title, "level": args.level,
+                       "text": args.text, "link": args.link, "actions": args.action,
+                       "key": args.key}).encode()
+    if ssh_host:
+        via_ssh(parts, ssh_host, body, token)
+    else:
+        direct(parts, body, token)
+
+
+if __name__ == "__main__":
+    main()

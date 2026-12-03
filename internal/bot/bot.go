@@ -21,6 +21,7 @@ import (
 	"ok-gobot/internal/runtime"
 	"ok-gobot/internal/storage"
 	"ok-gobot/internal/supervisor"
+	"ok-gobot/internal/t3pager"
 	"ok-gobot/internal/tessera"
 	"ok-gobot/internal/tools"
 )
@@ -81,6 +82,7 @@ type Bot struct {
 	deepThink             *deepThinkTrigger       // optional: trigger-phrase promotion of a chat turn
 	gmailTriage           *gmailtriage.Service    // optional: Gmail digest (SetGmailTriage)
 	gmailTriageEdits      *gmailTriageEdits       // pending draft edits of digest cards
+	t3Pager               *t3pager.Service        // optional: T3 pager buttons and replies (SetT3Pager)
 }
 
 // SetWorkerSelector wires cost-tier resolution for delegated jobs (background
@@ -452,6 +454,7 @@ func (b *Bot) Start(ctx context.Context) error {
 	b.registerExtraHandlers()
 	b.registerTesseraHandlers(ctx)
 	b.registerGmailTriageHandlers()
+	b.registerT3PagerHandlers()
 
 	// Register media handlers (photo, voice, sticker, document)
 	b.registerMediaHandlers(ctx)
@@ -608,6 +611,11 @@ func (b *Bot) handleMessage(ctx context.Context, c telebot.Context) error {
 
 	// Replies to email digest cards are corrections or draft edits, not chat.
 	if handled, err := b.handleGmailTriageReply(ctx, c); handled {
+		return err
+	}
+
+	// Replies to pager question cards are free-form answers for the asking T3 thread.
+	if handled, err := b.handleT3PagerReply(ctx, c); handled {
 		return err
 	}
 

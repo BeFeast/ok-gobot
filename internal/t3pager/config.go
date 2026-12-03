@@ -1,0 +1,221 @@
+// Package t3pager turns a T3 Code server into a Telegram pager: blocking
+// questions of watched T3 threads reach the owner's chat with answer buttons,
+// agents can page milestones and artifacts through a small HTTP endpoint, and
+// a daily summary lists what still waits. The bot only relays: answers go back
+// into the asking thread, and action buttons become messages that the agent
+// in that thread acts on with its own permissions.
+package t3pager
+
+import (
+	"errors"
+	"fmt"
+	"net"
+	"net/url"
+	"os"
+	"regexp"
+	"strings"
+	"time"
+)
+
+// Defaults for optional settings.
+const (
+	DefaultDelay             = 3 * time.Minute
+	DefaultShowstopperWatch  = 72 * time.Hour
+	DefaultMilestoneInterval = 10 * time.Minute
+	DefaultMaxPerHour        = 30
+	DefaultTimezone          = "Asia/Jerusalem"
+)
+
+// Config is the t3_pager section of config.yaml.
+type Config struct {
+	Enabled bool `json:"enabled" mapstructure:"enabled" yaml:"enabled"`
+	// URL is the T3 server base URL. It must be https unless the host is
+	// loopback: the bearer token travels with every request.
+	URL string `json:"url" mapstructure:"url" yaml:"url"`
+	// TokenFile holds the T3 bearer token (one line). The token needs read
+	// access to orchestration and permission to dispatch commands.
+	TokenFile string `json:"token_file" mapstructure:"token_file" yaml:"token_file"`
+	// ChatID is the Telegram private chat that receives pages and owns the buttons.
+	ChatID int64 `json:"chat_id" mapstructure:"chat_id" yaml:"chat_id"`
+	// Delay before a pending question is paged, so a question answered at the
+	// desk never reaches the phone. Go duration, default 3m.
+	Delay string `json:"delay" mapstructure:"delay" yaml:"delay"`
+	// Threads lists T3 thread IDs whose questions are always paged.
+	Threads []string `json:"threads" mapstructure:"threads" yaml:"threads"`
+	// TitlePatterns are regular expressions on thread titles (for example
+	// "(?i)manager"). Matching top-level threads are watched; delegated child
+	// threads never match, only the explicit Threads list covers them.
+	TitlePatterns []string `json:"title_patterns" mapstructure:"title_patterns" yaml:"title_patterns"`
+	// ShowstopperWatch is how long a thread stays watched after it paged a
+	// showstopper milestone. Go duration, default 72h.
+	ShowstopperWatch string `json:"showstopper_watch" mapstructure:"showstopper_watch" yaml:"showstopper_watch"`
+	// MilestoneInterval is the minimum gap between milestone or artifact
+	// pages of one thread; pages inside the gap are merged. Default 10m.
+	MilestoneInterval string `json:"milestone_interval" mapstructure:"milestone_interval" yaml:"milestone_interval"`
+	// MaxPerHour caps milestone and artifact pages per hour; the excess is
+	// reported once and stays in the daily summary. Questions and
+	// showstopper pages are never capped. Default 30.
+	MaxPerHour int `json:"max_per_hour" mapstructure:"max_per_hour" yaml:"max_per_hour"`
+	// DailySummary is the local time (HH:MM) of the daily summary; empty disables it.
+	DailySummary string `json:"daily_summary" mapstructure:"daily_summary" yaml:"daily_summary"`
+	// Timezone of DailySummary, default Asia/Jerusalem.
+	Timezone string `json:"timezone" mapstructure:"timezone" yaml:"timezone"`
+	// NotifyListen is the address of the page endpoint (POST /t3pager/notify);
+	// empty disables it. It must be a loopback address unless TLS files are
+	// set: remote agents reach a loopback endpoint through an SSH tunnel.
+	NotifyListen string `json:"notify_listen" mapstructure:"notify_listen" yaml:"notify_listen"`
+	// NotifyTokenFile holds the bearer token that agents send to the page endpoint.
+	NotifyTokenFile string `json:"notify_token_file" mapstructure:"notify_token_file" yaml:"notify_token_file"`
+	// NotifyTLSCertFile and NotifyTLSKeyFile serve the page endpoint over
+	// TLS, which allows a non-loopback NotifyListen.
+	NotifyTLSCertFile string `json:"notify_tls_cert_file" mapstructure:"notify_tls_cert_file" yaml:"notify_tls_cert_file"`
+	NotifyTLSKeyFile  string `json:"notify_tls_key_file" mapstructure:"notify_tls_key_file" yaml:"notify_tls_key_file"`
+}
+
+// Settings is a validated Config.
+type Settings struct {
+	URL               string
+	TokenFile         string
+	ChatID            int64
+	Delay             time.Duration
+	Threads           map[string]bool
+	TitlePatterns     []*regexp.Regexp
+	ShowstopperWatch  time.Duration
+	MilestoneInterval time.Duration
+	MaxPerHour        int
+	SummaryHour       int
+	SummaryMinute     int
+	SummaryEnabled    bool
+	Location          *time.Location
+	NotifyListen      string
+	NotifyTokenFile   string
+	NotifyTLSCertFile string
+	NotifyTLSKeyFile  string
+}
+
+// Resolve validates the section. A disabled section resolves to nil settings.
+func (c Config) Resolve() (*Settings, error) {
+	if !c.Enabled {
+		return nil, nil
+	}
+	s := &Settings{
+		URL:               strings.TrimRight(strings.TrimSpace(c.URL), "/"),
+		TokenFile:         strings.TrimSpace(c.TokenFile),
+		ChatID:            c.ChatID,
+		Threads:           map[string]bool{},
+		MaxPerHour:        c.MaxPerHour,
+		NotifyListen:      strings.TrimSpace(c.NotifyListen),
+		NotifyTokenFile:   strings.TrimSpace(c.NotifyTokenFile),
+		NotifyTLSCertFile: strings.TrimSpace(c.NotifyTLSCertFile),
+		NotifyTLSKeyFile:  strings.TrimSpace(c.NotifyTLSKeyFile),
+	}
+	u, err := url.Parse(s.URL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.RawQuery != "" {
+		return nil, errors.New("t3_pager.url must be a plain http(s) URL")
+	}
+	if u.Scheme == "http" && !loopbackHost(u.Hostname()) {
+		return nil, errors.New("t3_pager.url must use https for a non-loopback host")
+	}
+	if s.TokenFile == "" {
+		return nil, errors.New("t3_pager.token_file is required")
+	}
+	if s.ChatID == 0 {
+		return nil, errors.New("t3_pager.chat_id is required")
+	}
+	if s.Delay, err = duration(c.Delay, DefaultDelay, "delay"); err != nil {
+		return nil, err
+	}
+	if s.ShowstopperWatch, err = duration(c.ShowstopperWatch, DefaultShowstopperWatch, "showstopper_watch"); err != nil {
+		return nil, err
+	}
+	if s.MilestoneInterval, err = duration(c.MilestoneInterval, DefaultMilestoneInterval, "milestone_interval"); err != nil {
+		return nil, err
+	}
+	if s.MaxPerHour <= 0 {
+		s.MaxPerHour = DefaultMaxPerHour
+	}
+	for _, id := range c.Threads {
+		if id = strings.TrimSpace(id); id != "" {
+			s.Threads[id] = true
+		}
+	}
+	for _, p := range c.TitlePatterns {
+		if strings.TrimSpace(p) == "" {
+			continue
+		}
+		re, err := regexp.Compile(p)
+		if err != nil {
+			return nil, fmt.Errorf("t3_pager.title_patterns %q: %w", p, err)
+		}
+		s.TitlePatterns = append(s.TitlePatterns, re)
+	}
+	tz := strings.TrimSpace(c.Timezone)
+	if tz == "" {
+		tz = DefaultTimezone
+	}
+	if s.Location, err = time.LoadLocation(tz); err != nil {
+		return nil, fmt.Errorf("t3_pager.timezone %q: %w", tz, err)
+	}
+	if hm := strings.TrimSpace(c.DailySummary); hm != "" {
+		t, err := time.Parse("15:04", hm)
+		if err != nil {
+			return nil, fmt.Errorf("t3_pager.daily_summary %q: want HH:MM", hm)
+		}
+		s.SummaryEnabled, s.SummaryHour, s.SummaryMinute = true, t.Hour(), t.Minute()
+	}
+	if s.NotifyListen != "" {
+		if s.NotifyTokenFile == "" {
+			return nil, errors.New("t3_pager.notify_token_file is required when notify_listen is set")
+		}
+		if (s.NotifyTLSCertFile == "") != (s.NotifyTLSKeyFile == "") {
+			return nil, errors.New("t3_pager.notify_tls_cert_file and notify_tls_key_file go together")
+		}
+		host, _, err := net.SplitHostPort(s.NotifyListen)
+		if err != nil {
+			return nil, fmt.Errorf("t3_pager.notify_listen %q: want host:port", s.NotifyListen)
+		}
+		if s.NotifyTLSCertFile == "" && !loopbackHost(host) {
+			return nil, errors.New("t3_pager.notify_listen must be a loopback address unless notify_tls_cert_file is set")
+		}
+	}
+	return s, nil
+}
+
+// loopbackHost reports literal loopback hosts (and localhost).
+func loopbackHost(h string) bool {
+	if strings.EqualFold(h, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
+}
+
+// SummarySpec is the native cron spec of the daily summary.
+func (s *Settings) SummarySpec() string {
+	return fmt.Sprintf("CRON_TZ=%s 0 %d %d * * *", s.Location.String(), s.SummaryMinute, s.SummaryHour)
+}
+
+func duration(v string, def time.Duration, name string) (time.Duration, error) {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return def, nil
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d < 0 {
+		return 0, fmt.Errorf("t3_pager.%s %q: want a Go duration such as 3m", name, v)
+	}
+	return d, nil
+}
+
+// ReadSecretFile reads a one-line token file.
+func ReadSecretFile(path string) (string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	token := strings.TrimSpace(string(data))
+	if token == "" || strings.ContainsAny(token, "\r\n") {
+		return "", fmt.Errorf("%s: expected one non-empty line", path)
+	}
+	return token, nil
+}
