@@ -202,31 +202,24 @@ func (s *Service) checkStop(ctx context.Context, t Thread, st Stop) {
 	}
 	switch v.Kind {
 	case "ask":
+		s.pageAsk(t, cur, st, prevAsk, v, texts)
+	case "self", "stopped":
+		// An ask an agent can do itself, or a stop without a real blocker
+		// («до утра», «жду CI», «ресурс занят»): nudge now, not after
+		// stall_after. If the previous stop was already nudged and the
+		// owner has not written since, the owner hears about it instead.
 		st.Ask = short(oneLine(v.Ask), maxAskText)
-		if st.Ask == "" {
-			st.Ask = short(oneLine(texts[len(texts)-1]), maxAskText)
-		}
-		if prevAsk != "" && strings.EqualFold(oneLine(st.Ask), oneLine(prevAsk)) {
-			v.Same = true // the keyword path cannot compare asks itself
-		}
-		if v.Same && prevAsk != "" {
-			st.Ask = prevAsk
-			s.setStopFields(st, StopNew, StopAsked)
+		st.Note = short(oneLine(v.WaitingFor), maxNoteText)
+		if s.prevNudged(t, st) {
+			if v.Kind == "self" {
+				v.Ask = "Агент просит тебя: " + st.Ask + " (после пинка «сделай сам» снова просит)"
+				s.pageAsk(t, cur, st, prevAsk, v, texts)
+				return
+			}
+			s.escalate(t, st, StopNew, "После пинка снова остановился без настоящего блокера: "+orDefault(st.Note, "работа отложена"))
 			return
 		}
-		page, dup, err := s.store.AddPage(Page{
-			ThreadID: t.ID, ThreadTitle: short(cur.Title, maxTitleText), Level: LevelAsk, Text: st.Ask,
-			Link: s.threadLink(t.ID), Actions: []string{"Сделал"}, Key: "ask:" + st.RunID,
-			Status: PageQueued, ChatID: s.cfg.ChatID, CreatedAt: s.now(),
-		})
-		if err != nil {
-			log.Printf("[t3_pager] watchdog page: %v", err)
-			return
-		}
-		st.PageID = page.ID
-		if s.setStopFields(st, StopNew, StopAsked) && !dup {
-			s.sendPages([]Page{page}) // a failed send stays queued for the tick
-		}
+		s.nudge(ctx, t, st, StopNew, nudgeText(v.Kind, st, 0))
 	case "promise":
 		st.Note = short(oneLine(v.WaitingFor), maxNoteText)
 		s.setStopFields(st, StopNew, StopPromised)
@@ -235,45 +228,102 @@ func (s *Service) checkStop(ctx context.Context, t Thread, st Stop) {
 	}
 }
 
-// handleStall nudges a thread that promised work and went idle, or pages the
-// owner when the previous stop of the thread was already nudged and the owner
-// has not written since.
-func (s *Service) handleStall(ctx context.Context, t Thread, st Stop, now time.Time) {
+// pageAsk pages a prose ask once (repeats of the same ask are not paged).
+func (s *Service) pageAsk(t, cur Thread, st Stop, prevAsk string, v Verdict, texts []string) {
+	st.Ask = short(oneLine(v.Ask), maxAskText)
+	if st.Ask == "" {
+		st.Ask = short(oneLine(texts[len(texts)-1]), maxAskText)
+	}
+	if prevAsk != "" && strings.EqualFold(oneLine(st.Ask), oneLine(prevAsk)) {
+		v.Same = true // the keyword path cannot compare asks itself
+	}
+	if v.Same && prevAsk != "" {
+		st.Ask = prevAsk
+		s.setStopFields(st, StopNew, StopAsked)
+		return
+	}
+	page, dup, err := s.store.AddPage(Page{
+		ThreadID: t.ID, ThreadTitle: short(cur.Title, maxTitleText), Level: LevelAsk, Text: st.Ask,
+		Link: s.threadLink(t.ID), Actions: []string{"Сделал"}, Key: "ask:" + st.RunID,
+		Status: PageQueued, ChatID: s.cfg.ChatID, CreatedAt: s.now(),
+	})
+	if err != nil {
+		log.Printf("[t3_pager] watchdog page: %v", err)
+		return
+	}
+	st.PageID = page.ID
+	if s.setStopFields(st, StopNew, StopAsked) && !dup {
+		s.sendPages([]Page{page}) // a failed send stays queued for the tick
+	}
+}
+
+// prevNudged reports whether the thread's previous stop was nudged after the
+// owner's last own message: then another nudge would only loop.
+func (s *Service) prevNudged(t Thread, st Stop) bool {
 	prev, err := s.store.PrevStop(t.ID, st.RunID, st.CompletedAt)
-	if err == nil && (prev.State == StopNudged || prev.State == StopEscalated) && prev.NudgedAt.After(t.UserAuthoredAt()) {
-		s.escalate(t, st, StopPromised, fmt.Sprintf("Пнул его в %s, он поработал и снова стоит.", prev.NudgedAt.In(s.cfg.Location).Format("15:04")))
-		return
+	if err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			log.Printf("[t3_pager] watchdog prev stop: %v", err)
+		}
+		return false
 	}
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		log.Printf("[t3_pager] watchdog prev stop: %v", err)
-		return
+	return (prev.State == StopNudged || prev.State == StopEscalated) && prev.NudgedAt.After(t.UserAuthoredAt())
+}
+
+const nudgeRules = "Олега будить можно только для настоящего блокера: физическое действие руками, sudo, трата денег, продуктовое решение, restart T3 или CLIProxy, вход/2FA. " +
+	"Всё остальное делай сам: закрыть или перезапустить приложение, освободить занятый ресурс, кликнуть в UI, который ты можешь вести, дождаться CI tracked-ожиданием (background task, t3_background_wait или schedule_task). " +
+	"Если для шага нужно решение Олега, возьми обратимый recommended default или отложи этот пункт и делай остальное. " +
+	"Если без Олега дальше никак, одной строкой напиши, что именно он должен сделать: пейджер перешлёт это в Telegram. Если всё уже сделано, подтверди одной строкой."
+
+func nudgeText(kind string, st Stop, idleMin int) string {
+	switch kind {
+	case "self":
+		return fmt.Sprintf("⏰ Пейджер: ты остановился и просишь Олега: «%s». Это может сделать агент — сделай сам, прямо сейчас, и продолжай работу.\n\n%s", orDefault(st.Ask, "действие"), nudgeRules)
+	case "stopped":
+		return fmt.Sprintf("⏰ Пейджер: ты остановил работу («%s»), но это не настоящий блокер: «до утра», «жду CI», «ресурс занят» и «жду scheduled task» не причина стоять, а Олег сейчас не смотрит. Продолжай прямо сейчас.\n\n%s", orDefault(st.Note, "работа отложена"), nudgeRules)
+	default:
+		return fmt.Sprintf("⏰ Пейджер: твой turn закончился %d мин назад обещанием продолжить («%s»), но thread стоит: нет активного run, фоновых задач и вопросов, а Олег сейчас не смотрит. Продолжай сам, прямо сейчас.\n\n%s", idleMin, orDefault(st.Note, "продолжить работу"), nudgeRules)
 	}
-	idleMin := int(now.Sub(st.CompletedAt).Minutes())
-	note := st.Note
-	if note == "" {
-		note = "продолжить работу"
+}
+
+func orDefault(v, def string) string {
+	if v == "" {
+		return def
 	}
-	msg := fmt.Sprintf("⏰ Пейджер: твой turn закончился %d мин назад обещанием продолжить («%s»), но thread стоит: нет активного run, фоновых задач и вопросов, а Олег сейчас не смотрит.\n\n"+
-		"Продолжай сам, прямо сейчас. Если для шага нужен Олег, возьми обратимый recommended default или отложи этот пункт и делай остальное. "+
-		"Если ждёшь внешнего события, поставь tracked-ожидание (background task, t3_background_wait или schedule_task) и одной строкой напиши, чего ждёшь. "+
-		"Если без Олега дальше никак (физическое действие, вход, оплата), одной строкой напиши, что именно он должен сделать: пейджер перешлёт это в Telegram. "+
-		"Если всё уже сделано, подтверди одной строкой.", idleMin, note)
+	return v
+}
+
+// nudge sends a nudge into the thread and records it.
+func (s *Service) nudge(ctx context.Context, t Thread, st Stop, from, msg string) {
+	now := s.now()
 	if err := s.t3.Message(ctx, t.ID, msg, "nudge:"+st.RunID); err != nil {
 		log.Printf("[t3_pager] watchdog nudge %s: %v", t.ID, err)
 		if errors.Is(err, ErrRejected) {
-			s.escalate(t, st, StopPromised, "Пнуть не получилось: T3 отклонил сообщение.")
+			s.escalate(t, st, from, "Пнуть не получилось: T3 отклонил сообщение.")
 		}
 		return
 	}
 	st.NudgedAt = now
-	s.setStopFields(st, StopPromised, StopNudged)
-	log.Printf("[t3_pager] watchdog nudged %s (%s idle)", t.ID, now.Sub(st.CompletedAt).Round(time.Minute))
+	s.setStopFields(st, from, StopNudged)
+	log.Printf("[t3_pager] watchdog nudged %s (%s after the turn)", t.ID, now.Sub(st.CompletedAt).Round(time.Minute))
+}
+
+// handleStall nudges a thread that promised work and went idle, or pages the
+// owner when the previous stop of the thread was already nudged and the owner
+// has not written since.
+func (s *Service) handleStall(ctx context.Context, t Thread, st Stop, now time.Time) {
+	if s.prevNudged(t, st) {
+		prev, _ := s.store.PrevStop(t.ID, st.RunID, st.CompletedAt)
+		s.escalate(t, st, StopPromised, fmt.Sprintf("Пнул его в %s, он поработал и снова стоит.", prev.NudgedAt.In(s.cfg.Location).Format("15:04")))
+		return
+	}
+	s.nudge(ctx, t, st, StopPromised, nudgeText("promise", st, int(now.Sub(st.CompletedAt).Minutes())))
 }
 
 // escalate pages the owner about a thread that stays idle.
 func (s *Service) escalate(t Thread, st Stop, from, why string) {
 	text := why
-	if st.Note != "" {
+	if st.Note != "" && !strings.Contains(why, st.Note) {
 		text = "Обещал: " + st.Note + "\n" + why
 	}
 	page, dup, err := s.store.AddPage(Page{
@@ -332,16 +382,18 @@ func (s *Service) replyToPage(ctx context.Context, chatID int64, replyTo int, te
 	return true, "Отправлено в thread."
 }
 
-const classifySystem = `You watch AI agents that work for their owner, Oleg, in T3 Code threads. A thread's turn has just ended and the agent is now idle. You get the last assistant message(s) of that turn. Classify the ending:
+const classifySystem = `You watch AI agents that work for their owner, Oleg, in T3 Code threads. Agents have a shell, SSH to his hosts, T3 tools (they can message other threads, including threads on his Mac that drive apps), CI and deploy access. A thread's turn has just ended and the agent is now idle. You get the last assistant message(s) of that turn. Classify the ending:
 
-- "ask": the message needs Oleg to do something before the work can go on or be finished: answer, decide, choose, approve, confirm, review and reply, log in, pay, provide data, or a physical action (play, press, plug in, close or open an app, test on a device). Asks are often plain prose, e.g. "Что от тебя: …", "нужно твоё решение", "проверь и напиши", "жду, пока ты …".
-- "promise": the agent says more work will happen or is in progress, and nothing is needed from Oleg, e.g. "Что дальше, от тебя ничего не нужно: агент добивает …", "сейчас идёт merge", "вернусь с итогом", "слежу за сборкой".
+- "ask": the message needs Oleg himself, for a genuine blocker only an owner can clear: a physical action with his hands or body (play the guitar, plug in a cable, press a device's power button, listen and judge), sudo, spending money, a product decision, a restart of T3 or CLIProxy, a login/2FA or secret, or an answer only he knows. Asks are often plain prose, e.g. "Что от тебя: …", "нужно твоё решение", "сыграй и напиши".
+- "self": the message asks or waits for Oleg to do something an agent can do itself: close, quit or restart an app, click in a UI an agent can drive, run a command, merge, deploy, check a log or a status, free a busy resource.
+- "stopped": the agent stopped working without a genuine blocker and nothing is running: "на ночь больше ничего не запущено", "отложено до утра", "остальное потом", "жду scheduled task", "ресурс занят", "жду CI", "продолжу, когда …" with no tracked wait.
+- "promise": the agent says more work is in progress or will happen soon on its own (an agent is working, a build or merge is running, it will report back), and nothing is needed from Oleg.
 - "done": a finished answer or report, nothing pending, or purely informational.
 
-If the message both asks Oleg and promises work, answer "ask". "От тебя ничего не нужно" means not an ask.
+If the message asks Oleg for a genuine blocker, answer "ask" even if it also promises work. "От тебя ничего не нужно" is not an ask.
 
 Reply with JSON only:
-{"kind":"ask|promise|done","ask":"<only for ask: one short self-contained sentence in Russian, imperative, addressing Oleg as «ты» without his name, telling him exactly what to do and with what; no references like 'выше' or 'см. сообщение'>","waiting_for":"<only for promise: in a few Russian words, what the agent said happens next>","same_as_previous":<true only if previous_ask is given and the new ask requests the same thing>}`
+{"kind":"ask|self|stopped|promise|done","ask":"<for ask and self: one short self-contained sentence in Russian, imperative, addressing Oleg as «ты» without his name, saying exactly what to do and with what; no references like 'выше' or 'см. сообщение'>","waiting_for":"<for promise and stopped: in a few Russian words, what the agent said happens next or why it stopped>","same_as_previous":<true only if previous_ask is given and the new ask requests the same thing>}`
 
 // classify asks the model; without a model it uses keywords.
 func (s *Service) classify(ctx context.Context, label, prevAsk, text string) (Verdict, error) {
@@ -374,7 +426,7 @@ func parseVerdict(out string) (Verdict, error) {
 	}
 	v.Kind = strings.ToLower(strings.TrimSpace(v.Kind))
 	switch v.Kind {
-	case "ask", "promise", "done":
+	case "ask", "self", "stopped", "promise", "done":
 	default:
 		return Verdict{}, fmt.Errorf("classifier kind %q", v.Kind)
 	}
@@ -384,6 +436,7 @@ func parseVerdict(out string) (Verdict, error) {
 var (
 	noAskRE   = regexp.MustCompile(`(?i)от тебя ничего|ничего не нужно|ничего делать не нужно`)
 	askRE     = regexp.MustCompile(`(?i)(что от тебя|от тебя нужно|нужно от тебя|нужн[оа] тво[её]|тво[её] решени|жду теб|жду твоего|жду, пока ты|подтверди|нажми|сыграй|поиграй|напиши мне)`)
+	stoppedRE = regexp.MustCompile(`(?i)(до утра|на ночь|остальное потом|отложен|ничего не запущено|ресурс занят)`)
 	promiseRE = regexp.MustCompile(`(?i)(сейчас идёт|сейчас иду|в работе|добивает|продолжаю|вернусь|пришлю|слежу|запущен|дальше я|что дальше)`)
 )
 
@@ -393,6 +446,9 @@ func keywordVerdict(text string) Verdict {
 		if loc := askRE.FindStringIndex(text); loc != nil {
 			return Verdict{Kind: "ask", Ask: short(oneLine(text[loc[0]:]), maxAskText)}
 		}
+	}
+	if loc := stoppedRE.FindStringIndex(text); loc != nil {
+		return Verdict{Kind: "stopped", WaitingFor: short(oneLine(text[loc[0]:]), maxNoteText)}
 	}
 	if promiseRE.MatchString(text) {
 		return Verdict{Kind: "promise"}
