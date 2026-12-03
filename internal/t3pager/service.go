@@ -600,7 +600,7 @@ func (s *Service) answer(ctx context.Context, req Request, card QuestionCard, va
 
 func answersText(cards []QuestionCard) string {
 	var b strings.Builder
-	b.WriteString("Ответ Олега из Telegram (пейджер):")
+	b.WriteString("Ответ владельца из Telegram (пейджер):")
 	for _, c := range cards {
 		b.WriteString("\n- " + c.Question.Question + " → " + c.Answer)
 	}
@@ -787,7 +787,7 @@ func (s *Service) pressAction(ctx context.Context, pageID int64, idx int) string
 	if !ok {
 		return "Уже отправлено."
 	}
-	msg := fmt.Sprintf("Олег нажал «%s» в Telegram (пейджер) на сообщение:\n%s", action, p.Text)
+	msg := fmt.Sprintf("Владелец нажал «%s» в Telegram (пейджер) на сообщение:\n%s", action, p.Text)
 	if err := s.t3.Message(ctx, p.ThreadID, msg, fmt.Sprintf("page:%d:action", p.ID)); err != nil {
 		_ = s.store.ResetAction(p.ID)
 		log.Printf("[t3_pager] relay action: %v", err)

@@ -1,0 +1,66 @@
+#!/usr/bin/env python3
+"""Page the owner's Telegram chat through the ok-gobot T3 pager.
+
+  t3-page milestone "PR #12 is green" [--link URL] [--action Merge --action Later] [--key K]
+  t3-page showstopper "Cause found: ..."
+  t3-page artifact "Build 1.4.2 on the M4" --link https://...
+
+The thread is taken from T3CODE_THREAD_ID (set by T3 for every agent) or --thread.
+Endpoint and token: ~/.config/t3-pager/notify.env (PAGER_URL, PAGER_TOKEN).
+Exit codes: 0 sent/queued/held/duplicate, 1 rejected or unreachable, 2 usage.
+"""
+import argparse
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+ENV = Path("~/.config/t3-pager/notify.env").expanduser()
+
+
+def load_env():
+    values = {}
+    if ENV.exists():
+        for line in ENV.read_text().splitlines():
+            key, sep, value = line.strip().partition("=")
+            if sep and key in {"PAGER_URL", "PAGER_TOKEN"}:
+                values[key] = value.strip().strip("'\"")
+    url = os.environ.get("PAGER_URL") or values.get("PAGER_URL", "")
+    token = os.environ.get("PAGER_TOKEN") or values.get("PAGER_TOKEN", "")
+    if not url or not token:
+        sys.exit(f"t3-page: configure PAGER_URL and PAGER_TOKEN in {ENV}")
+    return url.rstrip("/"), token
+
+
+def main():
+    p = argparse.ArgumentParser(prog="t3-page", description=__doc__.split("\n\n")[0])
+    p.add_argument("level", choices=["showstopper", "milestone", "artifact"])
+    p.add_argument("text")
+    p.add_argument("--link", default="")
+    p.add_argument("--action", action="append", default=[], help="button label (repeat, up to 4)")
+    p.add_argument("--key", default="", help="idempotency key: the same key is not sent twice")
+    p.add_argument("--thread", default=os.environ.get("T3CODE_THREAD_ID", ""))
+    p.add_argument("--title", default="", help="thread title if the pager does not know the thread")
+    args = p.parse_args()
+    if not args.thread:
+        p.error("no thread: run inside a T3 agent (T3CODE_THREAD_ID) or pass --thread")
+    url, token = load_env()
+    body = json.dumps({"thread_id": args.thread, "thread_title": args.title, "level": args.level,
+                       "text": args.text, "link": args.link, "actions": args.action,
+                       "key": args.key}).encode()
+    req = urllib.request.Request(url + "/t3pager/notify", data=body, method="POST", headers={
+        "Authorization": "Bearer " + token, "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            print(resp.read().decode())
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode(errors="replace")[:300]
+        sys.exit(f"t3-page: HTTP {e.code}: {detail}")
+    except OSError as e:
+        sys.exit(f"t3-page: pager unreachable: {e.__class__.__name__}")
+
+
+if __name__ == "__main__":
+    main()

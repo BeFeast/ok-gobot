@@ -33,6 +33,8 @@ Only the owner (`chat_id`, private chat) can press buttons or answer.
 
 ## Paging from an agent
 
+`scripts/t3-page` wraps the call: `t3-page milestone "PR #12 is green" --link URL --action Merge --action Later --key pr-12`. It reads `PAGER_URL` and `PAGER_TOKEN` from `~/.config/t3-pager/notify.env` and the thread from `T3CODE_THREAD_ID`. The raw request:
+
 ```bash
 curl -fsS -X POST "$PAGER_URL/t3pager/notify" \
   -H "Authorization: Bearer $PAGER_TOKEN" -H "Content-Type: application/json" \
