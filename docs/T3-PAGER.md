@@ -37,7 +37,10 @@ owner's answers back.
   (`watchdog_model`, on the bot's own AI endpoint; a keyword fallback without one) to classify
   the ending:
   - **ask**: one page «🙋 Нужен ты» with a one-line, self-contained ask, a link to the thread
-    (`thread_link`) and a «Сделал» button. A text reply to the page goes into the thread. The
+    (`thread_link`) and buttons. The ask says what the owner decides or physically does in plain
+    words, never the agent's mechanical step (no commands, labels or approval tokens): a yes/no
+    decision gets «Да» / «Нет» / «Позже», an action «Сделал» / «Позже»; a press is relayed into
+    the thread and the agent acts on it. A text reply to the page goes into the thread. The
     same ask repeated in later runs, with no message from the owner in between, is not paged
     again.
   - **promise**: when the thread then stays idle for `stall_after` (no run, no pending
@@ -52,7 +55,9 @@ owner's answers back.
     («сделай сам»), not the owner. If it insists after the nudge, the ask is paged.
   - **stopped**: the agent stopped without a genuine blocker («на ночь больше ничего», «до
     утра», «жду CI» or a scheduled task, «ресурс занят») and nothing runs: the thread is nudged
-    at once; a second such stop without an owner message pages «⏸ Стоит». Genuine blockers are a
+    at once; a second such stop without an owner message pages «⏸ Стоит». A page that follows a
+    nudge keeps the nudge chain, so later stops of the same chain are not nudged again until the
+    owner writes. Genuine blockers are a
     physical action by the owner, sudo, spending, a product decision, a restart of T3 or the
     model proxy, a login or a secret: those are asks.
   - **done**: nothing.
