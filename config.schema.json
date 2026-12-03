@@ -884,6 +884,11 @@
       "default": {},
       "description": "Optional Obsidian vault integration.",
       "properties": {
+        "read_only": {
+          "default": false,
+          "description": "Remove the write operation from the obsidian tool. The bot can still read, list and search the vault.",
+          "type": "boolean"
+        },
         "vault_dir": {
           "default": "",
           "description": "Explicit Obsidian vault root. Empty disables the obsidian tool. Env override: OKGOBOT_OBSIDIAN_VAULT_DIR.",

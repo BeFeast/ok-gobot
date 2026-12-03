@@ -577,6 +577,7 @@ type ToolsConfig struct {
 	BrowserProfile       string                   // user data directory for browser profiles
 	BrowserProfiles      *browser.AccountProfiles // remote CDP profiles keyed by account; nil = local Chrome
 	ObsidianVaultDir     string                   // explicit Obsidian vault root; empty disables the tool
+	ObsidianReadOnly     bool                     // obsidian tool without the write operation
 	ArtifactRoots        []string
 	CronScheduler        CronScheduler
 	MessageSender        MessageSender
@@ -677,6 +678,7 @@ func LoadFromConfigWithOptions(basePath string, cfg *ToolsConfig) (*Registry, er
 	}
 	if info, err := os.Stat(obsidianVault); err == nil && info.IsDir() {
 		obsidianTool := NewObsidianTool(obsidianVault)
+		obsidianTool.ReadOnly = cfg != nil && cfg.ObsidianReadOnly
 		// Search the retrieval index the indexer already maintains rather than
 		// re-walking the vault on every query. Scope hits to the collection
 		// that holds this vault when one is configured.

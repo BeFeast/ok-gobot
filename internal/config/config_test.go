@@ -952,3 +952,28 @@ func TestTrustWorkspaceScriptsEnvOverride(t *testing.T) {
 		t.Fatal("invalid env should fall back to config=true")
 	}
 }
+
+func TestLoadObsidianReadOnly(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	content := `telegram:
+  token: "test-token"
+ai:
+  api_key: "test-key"
+  model: "test-model"
+  provider: "openrouter"
+storage_path: "/tmp/test.db"
+obsidian:
+  vault_dir: "/srv/vault"
+  read_only: true
+`
+	if err := os.WriteFile(configPath, []byte(content), 0600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	cfg, err := LoadFrom(configPath)
+	if err != nil {
+		t.Fatalf("LoadFrom: %v", err)
+	}
+	if !cfg.Obsidian.ReadOnly {
+		t.Fatal("Obsidian.ReadOnly = false, want true")
+	}
+}

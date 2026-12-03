@@ -349,6 +349,7 @@ func newRoleRunSubmitter(cfg *config.Config, store *storage.Store) (rolejob.Agen
 		BrowserProfile:   cfg.Browser.ProfilePath,
 		BrowserProfiles:  browserProfiles,
 		ObsidianVaultDir: cfg.Obsidian.VaultDir,
+		ObsidianReadOnly: cfg.Obsidian.ReadOnly,
 		ArtifactRoots:    cfg.Artifacts.Roots,
 		ImageGen:         tools.ImageGenSettings(cfg.ImageGen),
 		PatternStore:     store,
