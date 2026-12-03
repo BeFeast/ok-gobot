@@ -548,6 +548,11 @@ single source of truth for configuration keys, types, defaults, and descriptions
           "type": "string",
           "default": "",
           "description": "Explicit Obsidian vault root. Empty disables the obsidian tool. Env override: OKGOBOT_OBSIDIAN_VAULT_DIR."
+        },
+        "read_only": {
+          "type": "boolean",
+          "default": false,
+          "description": "Remove the write operation from the obsidian tool. The bot can still read, list and search the vault."
         }
       }
     },

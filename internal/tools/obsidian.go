@@ -2,6 +2,7 @@ package tools
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,6 +14,11 @@ import (
 // ObsidianTool provides access to Obsidian vault
 type ObsidianTool struct {
 	VaultPath string
+
+	// ReadOnly removes the write operation: the schema stops offering it and
+	// WriteNote refuses. Vault writes then go through the service that owns
+	// the vault.
+	ReadOnly bool
 
 	// index is the retrieval store backing the search operation. When nil,
 	// search falls back to a term-decomposed filesystem scan.
@@ -35,8 +41,22 @@ func (o *ObsidianTool) Name() string {
 }
 
 func (o *ObsidianTool) Description() string {
+	if o.ReadOnly {
+		return "Read, list and search Obsidian vault notes (read-only: this tool cannot write)"
+	}
 	return "Read and write Obsidian vault notes"
 }
+
+// operations lists the operations this tool accepts.
+func (o *ObsidianTool) operations() []string {
+	if o.ReadOnly {
+		return []string{"read", "list", "search"}
+	}
+	return []string{"read", "write", "list", "search"}
+}
+
+// ErrObsidianReadOnly is returned for a write when the tool is read-only.
+var ErrObsidianReadOnly = errors.New("obsidian tool is read-only: this bot does not write vault notes; hand the content to the configured capture channel instead")
 
 func (o *ObsidianTool) Execute(ctx context.Context, args ...string) (string, error) {
 	if len(args) < 2 {
@@ -126,6 +146,9 @@ func (o *ObsidianTool) ReadNote(relativePath string) (string, error) {
 
 // WriteNote writes a note to the vault
 func (o *ObsidianTool) WriteNote(relativePath string, content string) error {
+	if o.ReadOnly {
+		return ErrObsidianReadOnly
+	}
 	fullPath, err := o.resolveVaultPath(relativePath)
 	if err != nil {
 		return err
@@ -219,7 +242,7 @@ func (o *ObsidianTool) GetSchema() map[string]interface{} {
 			"operation": map[string]interface{}{
 				"type":        "string",
 				"description": "What to do with the vault",
-				"enum":        []string{"read", "write", "list", "search"},
+				"enum":        o.operations(),
 			},
 			"path": map[string]interface{}{
 				"type":        "string",

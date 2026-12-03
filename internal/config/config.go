@@ -131,6 +131,9 @@ type SkillsConfig struct {
 // ObsidianConfig controls the optional Obsidian vault tool.
 type ObsidianConfig struct {
 	VaultDir string `mapstructure:"vault_dir"`
+	// ReadOnly removes the write operation from the obsidian tool. Use it when
+	// another service owns vault writes and the bot may only read and search.
+	ReadOnly bool `mapstructure:"read_only"`
 }
 
 // VideoSummaryConfig controls the native /video_summary workflow.
@@ -587,6 +590,7 @@ func Load() (*Config, error) {
 	v.SetDefault("artifacts.roots", []string{})
 	v.SetDefault("skills.trust_workspace_scripts", false)
 	v.SetDefault("obsidian.vault_dir", "")
+	v.SetDefault("obsidian.read_only", false)
 	v.SetDefault("tessera.enabled", false)
 	v.SetDefault("tessera.endpoint", "")
 	v.SetDefault("tessera.token_file", "")
@@ -773,6 +777,7 @@ func LoadFrom(configPath string) (*Config, error) {
 	v.SetDefault("artifacts.roots", []string{})
 	v.SetDefault("skills.trust_workspace_scripts", false)
 	v.SetDefault("obsidian.vault_dir", "")
+	v.SetDefault("obsidian.read_only", false)
 	v.SetDefault("tessera.enabled", false)
 	v.SetDefault("tessera.endpoint", "")
 	v.SetDefault("tessera.token_file", "")
@@ -1198,6 +1203,7 @@ func (c *Config) Save() error {
 	v.Set("artifacts.roots", c.Artifacts.Roots)
 	v.Set("skills.trust_workspace_scripts", c.Skills.TrustWorkspaceScripts)
 	v.Set("obsidian.vault_dir", c.Obsidian.VaultDir)
+	v.Set("obsidian.read_only", c.Obsidian.ReadOnly)
 	v.Set("tessera.enabled", c.Tessera.Enabled)
 	v.Set("tessera.endpoint", c.Tessera.Endpoint)
 	v.Set("tessera.token_file", c.Tessera.TokenFile)
