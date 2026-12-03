@@ -47,6 +47,14 @@ owner's answers back.
     physical step for the owner in one line. If the nudge starts no run, or the run it started
     ends idle with another promise, the owner gets one page «⏸ Стоит» with a «Пнуть ещё раз»
     button.
+  - **self**: the agent asks the owner for something an agent can do itself (close or restart
+    an app, click in a UI it can drive, merge, check a status): the thread is nudged at once
+    («сделай сам»), not the owner. If it insists after the nudge, the ask is paged.
+  - **stopped**: the agent stopped without a genuine blocker («на ночь больше ничего», «до
+    утра», «жду CI» or a scheduled task, «ресурс занят») and nothing runs: the thread is nudged
+    at once; a second such stop without an owner message pages «⏸ Стоит». Genuine blockers are a
+    physical action by the owner, sudo, spending, a product decision, a restart of T3 or the
+    model proxy, a login or a secret: those are asks.
   - **done**: nothing.
   Each stop (thread + run) is handled once (`t3pager_stops`); at startup only stops younger than
   `watchdog_backfill` are checked. Ask and stall pages are never capped or merged.

@@ -265,3 +265,49 @@ func TestThreadLinkConfig(t *testing.T) {
 		t.Fatal("accepted a tiny stall_after")
 	}
 }
+
+func TestWatchdogSelfAskNudgesThreadNotOwner(t *testing.T) {
+	h := newHarness(t)
+	v := &verdicts{replies: []string{
+		`{"kind":"self","ask":"Закрой Katana Air Studio (⌘Q)."}`,
+		`{"kind":"self","ask":"Закрой Katana Air Studio (⌘Q)."}`,
+	}}
+	h.watchdogService(t, v.complete)
+	h.t3.runs["mcp:k|r1"] = []string{"Что от тебя: закрой Katana Air Studio (⌘Q)."}
+	h.snapshot(idleThread("mcp:k", "Katana", "r1", h.now))
+	h.advance(4 * time.Minute)
+	if len(h.tg.sent) != 0 || len(h.t3.messages) != 1 || !strings.Contains(h.t3.messages[0], "сделай сам") {
+		t.Fatalf("self ask: sent=%d msgs=%v", len(h.tg.sent), h.t3.messages)
+	}
+	// The agent insists after the nudge: now the owner hears about it.
+	h.t3.runs["mcp:k|r2"] = []string{"Не могу закрыть, закрой сам."}
+	h.update(idleThread("mcp:k", "Katana", "r2", h.now))
+	h.advance(4 * time.Minute)
+	if len(h.t3.messages) != 1 || len(h.tg.sent) != 1 || !strings.Contains(h.tg.sent[0].Text, "Нужен ты") {
+		t.Fatalf("insisting self ask: msgs=%d sent=%+v", len(h.t3.messages), h.tg.sent)
+	}
+}
+
+func TestWatchdogStoppedWithoutBlockerNudgesAtOnce(t *testing.T) {
+	h := newHarness(t)
+	v := &verdicts{replies: []string{
+		`{"kind":"stopped","waiting_for":"на ночь больше ничего не запущено"}`,
+		`{"kind":"stopped","waiting_for":"жду утра"}`,
+	}}
+	h.watchdogService(t, v.complete)
+	h.t3.runs["mcp:k|r1"] = []string{"На ночь больше ничего не запущено."}
+	h.snapshot(idleThread("mcp:k", "Katana", "r1", h.now))
+	h.advance(4 * time.Minute)
+	if len(h.t3.messages) != 1 || !strings.Contains(h.t3.messages[0], "не настоящий блокер") {
+		t.Fatalf("stopped: %v", h.t3.messages)
+	}
+	h.t3.runs["mcp:k|r2"] = []string{"Жду утра."}
+	h.update(idleThread("mcp:k", "Katana", "r2", h.now))
+	h.advance(4 * time.Minute)
+	if len(h.t3.messages) != 1 || len(h.tg.sent) != 1 || !strings.Contains(h.tg.sent[0].Text, "Стоит") {
+		t.Fatalf("stopped again: msgs=%d sent=%+v", len(h.t3.messages), h.tg.sent)
+	}
+	if v := keywordVerdict("На ночь больше ничего не запущено, продолжу утром."); v.Kind != "stopped" {
+		t.Fatalf("keyword stopped: %+v", v)
+	}
+}
