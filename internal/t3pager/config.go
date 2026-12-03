@@ -24,6 +24,8 @@ const (
 	DefaultMilestoneInterval = 10 * time.Minute
 	DefaultMaxPerHour        = 30
 	DefaultTimezone          = "Asia/Jerusalem"
+	DefaultStallAfter        = 15 * time.Minute
+	DefaultWatchdogBackfill  = 2 * time.Hour
 )
 
 // Config is the t3_pager section of config.yaml.
@@ -70,6 +72,29 @@ type Config struct {
 	// TLS, which allows a non-loopback NotifyListen.
 	NotifyTLSCertFile string `json:"notify_tls_cert_file" mapstructure:"notify_tls_cert_file" yaml:"notify_tls_cert_file"`
 	NotifyTLSKeyFile  string `json:"notify_tls_key_file" mapstructure:"notify_tls_key_file" yaml:"notify_tls_key_file"`
+
+	// WatchAllTopLevel pages formal questions of every top-level thread
+	// (delegated children still need Threads or a showstopper page).
+	WatchAllTopLevel bool `json:"watch_all_top_level" mapstructure:"watch_all_top_level" yaml:"watch_all_top_level"`
+	// Watchdog reads the last message of every top-level thread whose turn
+	// ended: a prose ask to the owner is paged; a promise of more work
+	// followed by an idle thread gets a nudge into the thread, then a page.
+	Watchdog bool `json:"watchdog" mapstructure:"watchdog" yaml:"watchdog"`
+	// WatchdogModel classifies turn endings; empty uses ai.interaction_model,
+	// then ai.model.
+	WatchdogModel string `json:"watchdog_model" mapstructure:"watchdog_model" yaml:"watchdog_model"`
+	// StallAfter is how long a thread that promised more work may stay idle
+	// before it is nudged (and, after a nudge, before the owner is paged).
+	// Go duration, default 15m.
+	StallAfter string `json:"stall_after" mapstructure:"stall_after" yaml:"stall_after"`
+	// WatchdogBackfill limits, at startup, how old a turn ending may be to
+	// still be checked. Go duration, default 2h.
+	WatchdogBackfill string `json:"watchdog_backfill" mapstructure:"watchdog_backfill" yaml:"watchdog_backfill"`
+	// WatchdogExclude lists thread IDs the watchdog never reads or nudges.
+	WatchdogExclude []string `json:"watchdog_exclude" mapstructure:"watchdog_exclude" yaml:"watchdog_exclude"`
+	// ThreadLink is a URL template for links to a thread in pages; {thread}
+	// is replaced by the escaped thread ID. Empty shows no link.
+	ThreadLink string `json:"thread_link" mapstructure:"thread_link" yaml:"thread_link"`
 }
 
 // Settings is a validated Config.
@@ -91,6 +116,13 @@ type Settings struct {
 	NotifyTokenFile   string
 	NotifyTLSCertFile string
 	NotifyTLSKeyFile  string
+	WatchAllTopLevel  bool
+	Watchdog          bool
+	WatchdogModel     string
+	StallAfter        time.Duration
+	WatchdogBackfill  time.Duration
+	WatchdogExclude   map[string]bool
+	ThreadLink        string
 }
 
 // Resolve validates the section. A disabled section resolves to nil settings.
@@ -108,6 +140,11 @@ func (c Config) Resolve() (*Settings, error) {
 		NotifyTokenFile:   strings.TrimSpace(c.NotifyTokenFile),
 		NotifyTLSCertFile: strings.TrimSpace(c.NotifyTLSCertFile),
 		NotifyTLSKeyFile:  strings.TrimSpace(c.NotifyTLSKeyFile),
+		WatchAllTopLevel:  c.WatchAllTopLevel,
+		Watchdog:          c.Watchdog,
+		WatchdogModel:     strings.TrimSpace(c.WatchdogModel),
+		WatchdogExclude:   map[string]bool{},
+		ThreadLink:        strings.TrimSpace(c.ThreadLink),
 	}
 	u, err := url.Parse(s.URL)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.RawQuery != "" {
@@ -130,6 +167,26 @@ func (c Config) Resolve() (*Settings, error) {
 	}
 	if s.MilestoneInterval, err = duration(c.MilestoneInterval, DefaultMilestoneInterval, "milestone_interval"); err != nil {
 		return nil, err
+	}
+	if s.StallAfter, err = duration(c.StallAfter, DefaultStallAfter, "stall_after"); err != nil {
+		return nil, err
+	}
+	if s.WatchdogBackfill, err = duration(c.WatchdogBackfill, DefaultWatchdogBackfill, "watchdog_backfill"); err != nil {
+		return nil, err
+	}
+	if s.StallAfter < time.Minute {
+		return nil, errors.New("t3_pager.stall_after must be at least 1m")
+	}
+	for _, id := range c.WatchdogExclude {
+		if id = strings.TrimSpace(id); id != "" {
+			s.WatchdogExclude[id] = true
+		}
+	}
+	if s.ThreadLink != "" {
+		lu, err := url.Parse(strings.ReplaceAll(s.ThreadLink, "{thread}", "x"))
+		if err != nil || lu.Scheme != "https" || lu.Host == "" || !strings.Contains(s.ThreadLink, "{thread}") {
+			return nil, errors.New("t3_pager.thread_link must be an https URL containing {thread}")
+		}
 	}
 	if s.MaxPerHour <= 0 {
 		s.MaxPerHour = DefaultMaxPerHour

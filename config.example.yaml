@@ -152,6 +152,13 @@ t3_pager:
   timezone: "Asia/Jerusalem"
   notify_listen: ""   # e.g. "127.0.0.1:24180"; agents on other hosts use an SSH tunnel
   notify_token_file: "~/.ok-gobot/t3-pager-notify-token"
+  watch_all_top_level: false   # page formal questions of every top-level thread
+  watchdog: false              # read turn endings: page prose asks, nudge stalled threads
+  watchdog_model: ""           # empty: ai.interaction_model, then ai.model
+  stall_after: "15m"
+  watchdog_backfill: "2h"
+  watchdog_exclude: []
+  thread_link: ""              # e.g. "https://t3.example.lan/<environment-id>/{thread}"
 
 gmail_triage:
   enabled: false

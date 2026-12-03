@@ -29,6 +29,29 @@ owner's answers back.
   `milestone_interval` are merged into one message; beyond `max_per_hour` they are held for the
   daily summary. Pages may carry up to four action buttons: a press becomes a message in the
   page's thread («… pressed “Merge” …»); the agent there performs the action with its own rights.
+- **Stall watchdog** (`watchdog: true`). Agents often end a turn with a request written as prose
+  («Что от тебя: сыграй…») or with a promise of more work, and then nobody looks. For every
+  top-level thread (not delegated children, scheduled `thread:` threads, settled or snoozed
+  threads, or `watchdog_exclude`) whose turn ended, the bot waits `delay`, reads the assistant
+  messages of that run from `GET /api/orchestration/threads/:id/bounded` and asks a cheap model
+  (`watchdog_model`, on the bot's own AI endpoint; a keyword fallback without one) to classify
+  the ending:
+  - **ask**: one page «🙋 Нужен ты» with a one-line, self-contained ask, a link to the thread
+    (`thread_link`) and a «Сделал» button. A text reply to the page goes into the thread. The
+    same ask repeated in later runs, with no message from the owner in between, is not paged
+    again.
+  - **promise**: when the thread then stays idle for `stall_after` (no run, no pending
+    background task or delegated agent, no tracked background wait, no wait on another thread),
+    the bot nudges the thread itself with a message: continue; take the reversible recommended
+    default or park what needs the owner; set a tracked wait for external events; name a
+    physical step for the owner in one line. If the nudge starts no run, or the run it started
+    ends idle with another promise, the owner gets one page «⏸ Стоит» with a «Пнуть ещё раз»
+    button.
+  - **done**: nothing.
+  Each stop (thread + run) is handled once (`t3pager_stops`); at startup only stops younger than
+  `watchdog_backfill` are checked. Ask and stall pages are never capped or merged.
+- **All top-level questions** (`watch_all_top_level: true`): formal questions of every top-level
+  thread are paged, not only `threads` and `title_patterns`.
 - **Daily summary** at `daily_summary`: open questions (re-sent with their buttons), pages of the
   last 24 hours, and threads that hit usage limits or provider errors, grouped by model.
 

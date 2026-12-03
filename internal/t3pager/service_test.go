@@ -26,6 +26,17 @@ type fakeT3 struct {
 	messages   []string
 	respondErr error
 	messageErr error
+	runs       map[string][]string // thread|run -> assistant messages
+	runErr     error
+}
+
+func (f *fakeT3) RunMessages(_ context.Context, threadID, runID string) ([]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.runErr != nil {
+		return nil, f.runErr
+	}
+	return f.runs[threadID+"|"+runID], nil
 }
 
 func (f *fakeT3) SubscribeShell(ctx context.Context, _ func(ShellEvent)) error {
