@@ -61,14 +61,15 @@ func (a *App) setupT3Pager(ctx context.Context, b *bot.Bot) {
 		if err != nil {
 			log.Printf("⚠️ [t3_pager] notify token: %v; page endpoint disabled", err)
 		} else {
-			a.startT3PagerEndpoint(ctx, settings.NotifyListen, svc.Handler(notifyToken))
+			a.startT3PagerEndpoint(ctx, settings, svc.Handler(notifyToken))
 		}
 	}
 	log.Printf("📟 T3 pager: delay=%s watched_ids=%d title_patterns=%d summary=%v notify=%v",
 		settings.Delay, len(settings.Threads), len(settings.TitlePatterns), settings.SummaryEnabled, settings.NotifyListen != "")
 }
 
-func (a *App) startT3PagerEndpoint(ctx context.Context, addr string, h http.Handler) {
+func (a *App) startT3PagerEndpoint(ctx context.Context, settings *t3pager.Settings, h http.Handler) {
+	addr := settings.NotifyListen
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		log.Printf("⚠️ [t3_pager] page endpoint %s: %v", addr, err)
@@ -76,7 +77,13 @@ func (a *App) startT3PagerEndpoint(ctx context.Context, addr string, h http.Hand
 	}
 	srv := &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 30 * time.Second}
 	go func() {
-		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		var err error
+		if settings.NotifyTLSCertFile != "" {
+			err = srv.ServeTLS(ln, settings.NotifyTLSCertFile, settings.NotifyTLSKeyFile)
+		} else {
+			err = srv.Serve(ln)
+		}
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Printf("[t3_pager] page endpoint: %v", err)
 		}
 	}()

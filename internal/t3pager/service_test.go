@@ -4,8 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
+	"html"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
@@ -22,6 +25,7 @@ type fakeT3 struct {
 	responds   []map[string]any
 	messages   []string
 	respondErr error
+	messageErr error
 }
 
 func (f *fakeT3) SubscribeShell(ctx context.Context, _ func(ShellEvent)) error {
@@ -53,6 +57,9 @@ func (f *fakeT3) Respond(_ context.Context, threadID, requestID string, answers 
 func (f *fakeT3) Message(_ context.Context, threadID, text, key string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.messageErr != nil {
+		return f.messageErr
+	}
 	f.messages = append(f.messages, threadID+"|"+key+"|"+text)
 	return nil
 }
@@ -64,15 +71,21 @@ type sent struct {
 }
 
 type fakeTG struct {
-	mu    sync.Mutex
-	next  int
-	sent  []sent
-	edits map[int]sent
+	mu      sync.Mutex
+	next    int
+	sent    []sent
+	edits   map[int]sent
+	failOn  map[int]bool // fail the n-th Send (1-based)
+	sendNum int
 }
 
 func (f *fakeTG) Send(_ int64, text string, rows [][]Button) (int, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.sendNum++
+	if f.failOn[f.sendNum] {
+		return 0, errors.New("telegram down")
+	}
 	f.next++
 	f.sent = append(f.sent, sent{ID: f.next, Text: text, Rows: rows})
 	return f.next, nil
@@ -110,19 +123,22 @@ func newHarness(t *testing.T) *harness {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg, err := Config{Enabled: true, URL: "http://t3.test", TokenFile: "/x", ChatID: owner,
-		Threads: []string{"assistant"}, TitlePatterns: []string{"(?i)manager"}, DailySummary: "08:00"}.Resolve()
-	if err != nil {
-		t.Fatal(err)
-	}
-	h := &harness{t3: &fakeT3{details: map[string]RequestDetail{}}, tg: &fakeTG{}, store: store,
+	h := &harness{t3: &fakeT3{details: map[string]RequestDetail{}}, tg: &fakeTG{failOn: map[int]bool{}}, store: store,
 		now: time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)}
-	h.svc, err = New(cfg, store, h.t3, h.tg)
+	h.svc = h.newService(t)
+	return h
+}
+
+func (h *harness) newService(t *testing.T) *Service {
+	t.Helper()
+	cfg, _ := Config{Enabled: true, URL: "https://t3.test", TokenFile: "/x", ChatID: owner,
+		Threads: []string{"assistant"}, TitlePatterns: []string{"(?i)manager"}, DailySummary: "08:00"}.Resolve()
+	svc, err := New(cfg, h.store, h.t3, h.tg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	h.svc.SetClock(func() time.Time { return h.now })
-	return h
+	svc.SetClock(func() time.Time { return h.now })
+	return svc
 }
 
 func thread(id, title string, pending *PendingRequest) Thread {
@@ -133,11 +149,17 @@ func (h *harness) snapshot(ts ...Thread) {
 	h.svc.HandleEvent(ShellEvent{Kind: "snapshot", Snapshot: &Shell{Threads: ts, Projects: []Project{{ID: "p1", Title: "Proj"}}}})
 }
 
-func (h *harness) update(t Thread) { h.svc.HandleEvent(ShellEvent{Kind: "thread.updated", Thread: &t}) }
+func (h *harness) update(t Thread) {
+	h.svc.HandleEvent(ShellEvent{Kind: "thread.updated", Location: "active", Thread: &t})
+}
 
 func (h *harness) advance(d time.Duration) {
 	h.now = h.now.Add(d)
 	h.svc.Tick(context.Background())
+}
+
+func (h *harness) press(args []string) string {
+	return h.svc.HandleCallback(context.Background(), owner, owner, args)
 }
 
 func pending(id string, at time.Time) *PendingRequest {
@@ -152,15 +174,13 @@ func question(id string, multi bool, labels ...string) Question {
 	return q
 }
 
-func cardArgs(t *testing.T, b Button) []string {
-	t.Helper()
-	return b.Args
+func live(qs ...Question) RequestDetail {
+	return RequestDetail{Kind: KindUserInput, Status: "pending", Capability: CapabilityLive, Questions: qs}
 }
 
 func TestQuestionPagedAfterDelayAndAnsweredByButton(t *testing.T) {
 	h := newHarness(t)
-	h.t3.details["r1"] = RequestDetail{Kind: KindUserInput, Status: "pending", Capability: CapabilityLive,
-		Questions: []Question{question("Which?", false, "Merge", "Later")}}
+	h.t3.details["r1"] = live(question("Which?", false, "Merge", "Later"))
 	h.snapshot(thread("m1", "Okilum manager", pending("r1", h.now)))
 
 	h.advance(2 * time.Minute)
@@ -179,33 +199,44 @@ func TestQuestionPagedAfterDelayAndAnsweredByButton(t *testing.T) {
 	if len(h.tg.sent) != 1 {
 		t.Fatalf("card sent twice")
 	}
-	toast := h.svc.HandleCallback(context.Background(), owner, owner, cardArgs(t, card.Rows[0][0]))
-	if toast != "Ответ отправлен." {
+	if toast := h.press(card.Rows[0][0].Args); toast != "Ответ отправлен." {
 		t.Fatalf("toast %q", toast)
 	}
-	if len(h.t3.responds) != 1 {
-		t.Fatalf("responds: %+v", h.t3.responds)
-	}
-	got := h.t3.responds[0]["answers"].(map[string]any)
-	if got["Which?"] != "Merge" || h.t3.responds[0]["request"] != "r1" || h.t3.responds[0]["thread"] != "m1" {
-		t.Fatalf("answers %+v", h.t3.responds[0])
+	got := h.t3.responds[0]
+	if !reflect.DeepEqual(got["answers"], map[string]any{"Which?": "Merge"}) || got["request"] != "r1" || got["thread"] != "m1" {
+		t.Fatalf("respond %+v", got)
 	}
 	if e := h.tg.edits[card.ID]; !strings.Contains(e.Text, "✅ Ответ: Merge") || len(e.Rows) != 0 {
 		t.Fatalf("edit %+v", e)
 	}
-	// T3 then reports the request resolved: no "closed" edit over the answer.
 	h.update(thread("m1", "Okilum manager", nil))
 	if e := h.tg.edits[card.ID]; strings.Contains(e.Text, "Закрыт") {
 		t.Fatalf("answered card overwritten: %q", e.Text)
 	}
-	if again := h.svc.HandleCallback(context.Background(), owner, owner, cardArgs(t, card.Rows[1][0])); again != "Вопрос уже закрыт." {
+	if again := h.press(card.Rows[1][0].Args); again != "Вопрос уже закрыт." {
 		t.Fatalf("second press: %q", again)
+	}
+}
+
+func TestOptionValueIsSentInsteadOfLabel(t *testing.T) {
+	h := newHarness(t)
+	q := question("q", false)
+	q.Options = []Option{{Label: "Yes, merge", Value: "merge"}}
+	h.t3.details["r1"] = live(q)
+	h.snapshot(thread("assistant", "Ассистент", pending("r1", h.now)))
+	h.advance(4 * time.Minute)
+	h.press(h.tg.sent[0].Rows[0][0].Args)
+	if !reflect.DeepEqual(h.t3.responds[0]["answers"], map[string]any{"q": "merge"}) {
+		t.Fatalf("answers %+v", h.t3.responds[0]["answers"])
+	}
+	if e := h.tg.edits[h.tg.sent[0].ID]; !strings.Contains(e.Text, "Ответ: Yes, merge") {
+		t.Fatalf("display %q", e.Text)
 	}
 }
 
 func TestAnsweredInT3BeforeDelayIsNeverPaged(t *testing.T) {
 	h := newHarness(t)
-	h.t3.details["r1"] = RequestDetail{Status: "pending", Questions: []Question{question("q", false, "A")}}
+	h.t3.details["r1"] = live(question("q", false, "A"))
 	h.snapshot(thread("assistant", "Ассистент", pending("r1", h.now)))
 	h.advance(time.Minute)
 	h.update(thread("assistant", "Ассистент", nil))
@@ -213,24 +244,39 @@ func TestAnsweredInT3BeforeDelayIsNeverPaged(t *testing.T) {
 	if len(h.tg.sent) != 0 {
 		t.Fatalf("paged an answered question: %+v", h.tg.sent)
 	}
-	r, _ := h.store.Request("r1")
-	if r.Status != ReqClosed {
+	if r, _ := h.store.Request("r1"); r.Status != ReqClosed {
 		t.Fatalf("status %s", r.Status)
 	}
 }
 
 func TestClosedInT3AfterPageEditsCard(t *testing.T) {
 	h := newHarness(t)
-	h.t3.details["r1"] = RequestDetail{Status: "pending", Capability: CapabilityLive, Questions: []Question{question("q", false, "A")}}
+	h.t3.details["r1"] = live(question("q", false, "A"))
 	h.snapshot(thread("m1", "X manager", pending("r1", h.now)))
 	h.advance(4 * time.Minute)
-	if len(h.tg.sent) != 1 {
-		t.Fatalf("not paged")
-	}
 	h.update(thread("m1", "X manager", nil))
 	e := h.tg.edits[h.tg.sent[0].ID]
 	if !strings.Contains(e.Text, "Закрыт в T3") || len(e.Rows) != 0 {
 		t.Fatalf("edit %+v", e)
+	}
+}
+
+func TestRemovedAndArchivedThreadsCloseRequests(t *testing.T) {
+	h := newHarness(t)
+	h.t3.details["r1"] = live(question("q", false, "A"))
+	h.t3.details["r2"] = live(question("q", false, "A"))
+	h.snapshot(thread("m1", "X manager", pending("r1", h.now)), thread("m2", "Y manager", pending("r2", h.now)))
+	h.advance(4 * time.Minute)
+	h.svc.HandleEvent(ShellEvent{Kind: "thread.removed", ThreadID: "m1", Location: "active"})
+	arch := thread("m2", "Y manager", pending("r2", h.now))
+	h.svc.HandleEvent(ShellEvent{Kind: "thread.updated", Location: "archive", Thread: &arch})
+	for _, id := range []string{"r1", "r2"} {
+		if r, _ := h.store.Request(id); r.Status != ReqClosed {
+			t.Fatalf("%s status %s", id, r.Status)
+		}
+	}
+	if len(h.tg.edits) != 2 {
+		t.Fatalf("edits %+v", h.tg.edits)
 	}
 }
 
@@ -249,7 +295,7 @@ func TestUnwatchedAndChildThreadsAreIgnored(t *testing.T) {
 
 func TestShowstopperPageWatchesThread(t *testing.T) {
 	h := newHarness(t)
-	h.t3.details["r1"] = RequestDetail{Status: "pending", Capability: CapabilityLive, Questions: []Question{question("q", false, "A")}}
+	h.t3.details["r1"] = live(question("q", false, "A"))
 	h.snapshot(thread("w1", "Okilum #12 worker", pending("r1", h.now)))
 	res, err := h.svc.Notify(NotifyRequest{ThreadID: "w1", Level: "showstopper", Text: "cause found"})
 	if err != nil || res.Status != PageSent {
@@ -263,8 +309,7 @@ func TestShowstopperPageWatchesThread(t *testing.T) {
 
 func TestMultiSelectAndMultiQuestion(t *testing.T) {
 	h := newHarness(t)
-	h.t3.details["r1"] = RequestDetail{Status: "pending", Capability: CapabilityLive,
-		Questions: []Question{question("first", true, "A", "B", "C"), question("second", false, "X", "Y")}}
+	h.t3.details["r1"] = live(question("first", true, "A", "B", "C"), question("second", false, "X", "Y"))
 	h.snapshot(thread("assistant", "Ассистент", pending("r1", h.now)))
 	h.advance(4 * time.Minute)
 	if len(h.tg.sent) != 2 {
@@ -274,74 +319,136 @@ func TestMultiSelectAndMultiQuestion(t *testing.T) {
 	if len(first.Rows) != 4 || first.Rows[3][0].Text != "Готово" {
 		t.Fatalf("multi rows %+v", first.Rows)
 	}
-	ctx := context.Background()
-	if msg := h.svc.HandleCallback(ctx, owner, owner, first.Rows[3][0].Args); !strings.Contains(msg, "хотя бы") {
+	if msg := h.press(first.Rows[3][0].Args); !strings.Contains(msg, "хотя бы") {
 		t.Fatalf("empty done: %q", msg)
 	}
-	h.svc.HandleCallback(ctx, owner, owner, first.Rows[2][0].Args)
-	h.svc.HandleCallback(ctx, owner, owner, first.Rows[0][0].Args)
+	h.press(first.Rows[2][0].Args)
+	h.press(first.Rows[0][0].Args)
 	if e := h.tg.edits[first.ID]; !strings.HasPrefix(e.Rows[0][0].Text, "☑️") || !strings.HasPrefix(e.Rows[1][0].Text, "⬜") {
 		t.Fatalf("toggle view %+v", e.Rows)
 	}
-	if msg := h.svc.HandleCallback(ctx, owner, owner, first.Rows[3][0].Args); !strings.Contains(msg, "Осталось вопросов: 1") {
+	if msg := h.press(first.Rows[3][0].Args); !strings.Contains(msg, "Осталось вопросов: 1") {
 		t.Fatalf("partial: %q", msg)
 	}
 	if len(h.t3.responds) != 0 {
 		t.Fatalf("responded before all answers")
 	}
-	handled, msg := h.svc.HandleReply(ctx, owner, owner, second.ID, "  своё  ")
+	handled, msg := h.svc.HandleReply(context.Background(), owner, owner, second.ID, "  своё  ")
 	if !handled || msg != "Ответ отправлен." {
 		t.Fatalf("reply %v %q", handled, msg)
 	}
-	got := h.t3.responds[0]["answers"].(map[string]any)
-	if got["first"] != "A, C" || got["second"] != "своё" {
-		t.Fatalf("answers %+v", got)
+	want := map[string]any{"first": []string{"A", "C"}, "second": "своё"}
+	if !reflect.DeepEqual(h.t3.responds[0]["answers"], want) {
+		t.Fatalf("answers %#v", h.t3.responds[0]["answers"])
 	}
 }
 
-func TestRejectedRespondClosesAndFailedRespondAllowsRetry(t *testing.T) {
+func TestCustomAnswerForbidden(t *testing.T) {
 	h := newHarness(t)
-	h.t3.details["r1"] = RequestDetail{Status: "pending", Capability: CapabilityLive, Questions: []Question{question("q", false, "A")}}
+	q := question("q", false, "A")
+	no := false
+	q.AllowCustom = &no
+	h.t3.details["r1"] = live(q)
+	h.snapshot(thread("assistant", "Ассистент", pending("r1", h.now)))
+	h.advance(4 * time.Minute)
+	handled, msg := h.svc.HandleReply(context.Background(), owner, owner, h.tg.sent[0].ID, "free text")
+	if !handled || !strings.Contains(msg, "только кнопкой") || len(h.t3.responds) != 0 {
+		t.Fatalf("custom answer accepted: %v %q", handled, msg)
+	}
+}
+
+func TestFailedRespondKeepsAnswersAndRetries(t *testing.T) {
+	h := newHarness(t)
+	h.t3.details["r1"] = live(question("a", false, "A1"), question("b", false, "B1", "B2"))
+	h.snapshot(thread("assistant", "Ассистент", pending("r1", h.now)))
+	h.advance(4 * time.Minute)
+	h.press(h.tg.sent[0].Rows[0][0].Args)
+	h.t3.respondErr = context.DeadlineExceeded
+	if msg := h.press(h.tg.sent[1].Rows[1][0].Args); !strings.Contains(msg, "ещё раз") {
+		t.Fatalf("failure toast %q", msg)
+	}
+	if e := h.tg.edits[h.tg.sent[1].ID]; len(e.Rows) != 2 {
+		t.Fatalf("failed card should get its buttons back: %+v", e)
+	}
+	h.t3.respondErr = nil
+	if msg := h.press(h.tg.sent[1].Rows[0][0].Args); msg != "Ответ отправлен." {
+		t.Fatalf("retry toast %q", msg)
+	}
+	if !reflect.DeepEqual(h.t3.responds[0]["answers"], map[string]any{"a": "A1", "b": "B1"}) {
+		t.Fatalf("answers after retry %+v", h.t3.responds[0]["answers"])
+	}
+}
+
+func TestRejectedRespondClosesOnlyWhenT3Confirms(t *testing.T) {
+	h := newHarness(t)
+	h.t3.details["r1"] = live(question("q", false, "A"))
 	h.snapshot(thread("assistant", "Ассистент", pending("r1", h.now)))
 	h.advance(4 * time.Minute)
 	args := h.tg.sent[0].Rows[0][0].Args
-	h.t3.respondErr = context.DeadlineExceeded
-	if msg := h.svc.HandleCallback(context.Background(), owner, owner, args); !strings.Contains(msg, "ещё раз") {
-		t.Fatalf("failure toast %q", msg)
-	}
 	h.t3.respondErr = ErrRejected
-	if msg := h.svc.HandleCallback(context.Background(), owner, owner, args); msg != "Вопрос уже закрыт в T3." {
-		t.Fatalf("rejected toast %q", msg)
+	if msg := h.press(args); !strings.Contains(msg, "ещё раз") {
+		t.Fatalf("unconfirmed rejection must not close: %q", msg)
+	}
+	if r, _ := h.store.Request("r1"); r.Status != ReqPaged {
+		t.Fatalf("status %s", r.Status)
+	}
+	d := h.t3.details["r1"]
+	d.Status = "resolved"
+	h.t3.details["r1"] = d
+	if msg := h.press(args); msg != "Вопрос уже закрыт в T3." {
+		t.Fatalf("confirmed rejection: %q", msg)
 	}
 }
 
-func TestMessageCapabilityAndUserOnly(t *testing.T) {
+func TestPartialCardDeliveryRetriesMissingCards(t *testing.T) {
 	h := newHarness(t)
-	h.t3.details["r1"] = RequestDetail{Status: "pending", Capability: CapabilityMessage, Questions: []Question{question("q", false, "A")}}
+	h.t3.details["r1"] = live(question("a", false, "A"), question("b", false, "B"))
+	h.snapshot(thread("assistant", "Ассистент", pending("r1", h.now)))
+	h.tg.failOn[2] = true
+	h.advance(4 * time.Minute)
+	if r, _ := h.store.Request("r1"); r.Status != ReqWaiting || len(h.tg.sent) != 1 {
+		t.Fatalf("status %s sent %d", r.Status, len(h.tg.sent))
+	}
+	if msg := h.press(h.tg.sent[0].Rows[0][0].Args); !strings.Contains(msg, "Осталось") {
+		t.Fatalf("delivered card must work while another is missing: %q", msg)
+	}
+	h.advance(10 * time.Second)
+	if r, _ := h.store.Request("r1"); r.Status != ReqPaged || len(h.tg.sent) != 2 || !strings.Contains(h.tg.sent[1].Text, "Q b?") {
+		t.Fatalf("retry: status %s sent %+v", r.Status, h.tg.sent)
+	}
+}
+
+func TestCapabilities(t *testing.T) {
+	h := newHarness(t)
+	msgCap := live(question("q", false, "A"))
+	msgCap.Capability = CapabilityMessage
+	nr := live(question("q", false, "B"))
+	nr.Capability = CapabilityNotResumable
+	h.t3.details["r1"], h.t3.details["r2"] = msgCap, nr
+	h.snapshot(thread("assistant", "Ассистент", pending("r1", h.now)), thread("m2", "Y manager", pending("r2", h.now)))
+	h.advance(4 * time.Minute)
+	for _, s := range h.tg.sent {
+		h.press(s.Rows[0][0].Args)
+	}
+	if len(h.t3.responds) != 1 || h.t3.responds[0]["request"] != "r1" {
+		t.Fatalf("message capability must use respond: %+v", h.t3.responds)
+	}
+	if len(h.t3.messages) != 1 || !strings.Contains(h.t3.messages[0], "→ B") {
+		t.Fatalf("not_resumable must send a message: %v", h.t3.messages)
+	}
+}
+
+func TestUserOnlyNotice(t *testing.T) {
+	h := newHarness(t)
 	uo := pending("r2", h.now)
 	uo.UserOnly = true
-	h.snapshot(thread("assistant", "Ассистент", pending("r1", h.now)), thread("m2", "Y manager", uo))
+	h.snapshot(thread("m2", "Y manager", uo))
 	h.advance(4 * time.Minute)
-	if len(h.tg.sent) != 2 {
-		t.Fatalf("sent %d", len(h.tg.sent))
+	if len(h.tg.sent) != 1 || len(h.tg.sent[0].Rows) != 0 || !strings.Contains(h.tg.sent[0].Text, "только для тебя") {
+		t.Fatalf("notice %+v", h.tg.sent)
 	}
-	var notice, card sent
-	for _, s := range h.tg.sent {
-		if len(s.Rows) == 0 {
-			notice = s
-		} else {
-			card = s
-		}
-	}
-	if !strings.Contains(notice.Text, "только для тебя") {
-		t.Fatalf("user-only notice %q", notice.Text)
-	}
-	if handled, msg := h.svc.HandleReply(context.Background(), owner, owner, notice.ID, "x"); !handled || !strings.Contains(msg, "только в T3") {
+	if handled, msg := h.svc.HandleReply(context.Background(), owner, owner, h.tg.sent[0].ID, "x"); !handled || !strings.Contains(msg, "только в T3") {
 		t.Fatalf("reply to notice %v %q", handled, msg)
-	}
-	h.svc.HandleCallback(context.Background(), owner, owner, card.Rows[0][0].Args)
-	if len(h.t3.responds) != 0 || len(h.t3.messages) != 1 || !strings.Contains(h.t3.messages[0], "→ A") {
-		t.Fatalf("message capability: responds=%v messages=%v", h.t3.responds, h.t3.messages)
 	}
 }
 
@@ -355,7 +462,7 @@ func TestStrangersCannotPressOrReply(t *testing.T) {
 	}
 }
 
-func TestMilestoneIntervalMergesAndActionRelays(t *testing.T) {
+func TestMilestoneIntervalMerges(t *testing.T) {
 	h := newHarness(t)
 	h.snapshot(thread("m1", "Okilum manager", nil))
 	r1, _ := h.svc.Notify(NotifyRequest{ThreadID: "m1", Level: "milestone", Text: "build 1 ready"})
@@ -373,22 +480,52 @@ func TestMilestoneIntervalMergesAndActionRelays(t *testing.T) {
 	if len(h.tg.sent) != 2 || !strings.Contains(h.tg.sent[1].Text, "• tests green") || !strings.Contains(h.tg.sent[1].Text, "• page") {
 		t.Fatalf("merged %+v", h.tg.sent)
 	}
+	h.advance(11 * time.Minute)
+	if len(h.tg.sent) != 2 {
+		t.Fatalf("queued pages sent twice: %d", len(h.tg.sent))
+	}
+}
+
+func TestActionRelayIsSingleAndRetriesSameAction(t *testing.T) {
+	h := newHarness(t)
+	h.snapshot(thread("m1", "Okilum manager", nil))
 	act, err := h.svc.Notify(NotifyRequest{ThreadID: "m1", Level: "milestone", Text: "PR ready", Actions: []string{"Merge", "Позже"}})
 	if err != nil || act.Status != PageSent {
 		t.Fatalf("action page %+v %v", act, err)
 	}
-	last := h.tg.sent[len(h.tg.sent)-1]
-	if len(last.Rows) != 1 || len(last.Rows[0]) != 2 {
-		t.Fatalf("action rows %+v", last.Rows)
+	row := h.tg.sent[0].Rows[0]
+	h.t3.messageErr = errors.New("timeout")
+	if msg := h.press(row[0].Args); !strings.Contains(msg, "повторю") {
+		t.Fatalf("failed relay toast %q", msg)
 	}
-	if msg := h.svc.HandleCallback(context.Background(), owner, owner, last.Rows[0][0].Args); msg != "Отправлено в thread." {
-		t.Fatalf("press %q", msg)
+	h.t3.messageErr = nil
+	if msg := h.press(row[1].Args); !strings.Contains(msg, "«Merge»") {
+		t.Fatalf("other button must retry the chosen action: %q", msg)
 	}
-	if msg := h.svc.HandleCallback(context.Background(), owner, owner, last.Rows[0][1].Args); msg != "Уже отправлено." {
-		t.Fatalf("second press %q", msg)
+	if msg := h.press(row[1].Args); !strings.Contains(msg, "Уже отправлено") {
+		t.Fatalf("third press %q", msg)
 	}
-	if len(h.t3.messages) != 1 || !strings.HasPrefix(h.t3.messages[0], "m1|page:") || !strings.Contains(h.t3.messages[0], "«Merge»") {
+	if len(h.t3.messages) != 1 || !strings.Contains(h.t3.messages[0], "|page:1:action:Merge|") || !strings.Contains(h.t3.messages[0], "«Merge»") {
 		t.Fatalf("relay %v", h.t3.messages)
+	}
+	if e := h.tg.edits[h.tg.sent[0].ID]; !strings.Contains(e.Text, "В thread отправлено: «Merge»") {
+		t.Fatalf("edit %+v", e)
+	}
+}
+
+func TestPendingActionRetriedByTick(t *testing.T) {
+	h := newHarness(t)
+	h.svc.Notify(NotifyRequest{ThreadID: "m1", Level: "artifact", Text: "build", Actions: []string{"Ок"}})
+	h.t3.messageErr = errors.New("timeout")
+	h.press(h.tg.sent[0].Rows[0][0].Args)
+	h.t3.messageErr = nil
+	h.advance(10 * time.Second)
+	if len(h.t3.messages) != 1 {
+		t.Fatalf("pending action not retried: %v", h.t3.messages)
+	}
+	h.advance(10 * time.Second)
+	if len(h.t3.messages) != 1 {
+		t.Fatalf("delivered action re-sent: %v", h.t3.messages)
 	}
 }
 
@@ -413,9 +550,28 @@ func TestHourlyCapHoldsMilestonesButNotShowstoppers(t *testing.T) {
 	}
 }
 
-func TestDailySummary(t *testing.T) {
+func TestLongTextIsCutBeforeEscaping(t *testing.T) {
 	h := newHarness(t)
-	h.t3.details["r1"] = RequestDetail{Status: "pending", Capability: CapabilityLive, Questions: []Question{question("q", false, "A")}}
+	long := strings.Repeat("<&>", 2000)
+	h.svc.Notify(NotifyRequest{ThreadID: "m1", Level: "milestone", Text: long, Actions: []string{"Ок"}})
+	text := h.tg.sent[0].Text
+	// Telegram's 4096-character limit applies to the visible text after entity parsing.
+	visible := html.UnescapeString(regexp.MustCompile(`<[^>]+>`).ReplaceAllString(text, ""))
+	if n := len([]rune(visible)); n > 4096 {
+		t.Fatalf("message too long: %d", n)
+	}
+	if strings.Count(text, "<b>") != strings.Count(text, "</b>") {
+		t.Fatalf("unbalanced HTML: %q", text[:80])
+	}
+	p, _ := h.store.Page(1)
+	if !strings.Contains(text, esc(p.Text)) {
+		t.Fatal("relayed text differs from shown text")
+	}
+}
+
+func TestDailySummaryAndRepliesToEveryCopy(t *testing.T) {
+	h := newHarness(t)
+	h.t3.details["r1"] = live(question("q", false, "A"))
 	reset := h.now.Add(2 * time.Hour).Format(time.RFC3339)
 	limited := thread("l1", "Toroid #1", nil)
 	limited.UsageLimitResetAt = &reset
@@ -440,29 +596,36 @@ func TestDailySummary(t *testing.T) {
 	if len(resent.Rows) != 1 {
 		t.Fatalf("open question not re-sent with buttons: %+v", resent)
 	}
-	if msg := h.svc.HandleCallback(context.Background(), owner, owner, h.tg.sent[0].Rows[0][0].Args); msg != "Ответ отправлен." {
-		t.Fatalf("old card button: %q", msg)
+	handled, msg := h.svc.HandleReply(context.Background(), owner, owner, h.tg.sent[0].ID, "через старую копию")
+	if !handled || msg != "Ответ отправлен." {
+		t.Fatalf("reply to the original card: %v %q", handled, msg)
+	}
+	if !strings.Contains(h.tg.edits[h.tg.sent[0].ID].Text, "через старую копию") || !strings.Contains(h.tg.edits[resent.ID].Text, "через старую копию") {
+		t.Fatalf("not every copy edited: %+v", h.tg.edits)
 	}
 }
 
-func TestRestartKeepsStateAndReconciles(t *testing.T) {
+func TestRestartKeepsStateAndFullSnapshotReconciles(t *testing.T) {
 	h := newHarness(t)
-	h.t3.details["r1"] = RequestDetail{Status: "pending", Capability: CapabilityLive, Questions: []Question{question("q", false, "A")}}
+	h.t3.details["r1"] = live(question("q", false, "A"))
 	h.snapshot(thread("assistant", "Ассистент", pending("r1", h.now)))
 	h.advance(4 * time.Minute)
-	svc2, err := New(h.svc.cfg, h.store, h.t3, h.tg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	svc2.SetClock(func() time.Time { return h.now })
+	svc2 := h.newService(t)
 	svc2.HandleEvent(ShellEvent{Kind: "snapshot", Snapshot: &Shell{Threads: []Thread{thread("assistant", "Ассистент", pending("r1", h.now.Add(-4*time.Minute)))}}})
 	svc2.Tick(context.Background())
 	if len(h.tg.sent) != 1 {
 		t.Fatalf("re-paged after restart: %d", len(h.tg.sent))
 	}
-	svc2.HandleEvent(ShellEvent{Kind: "snapshot", Snapshot: &Shell{Threads: []Thread{thread("other", "o", nil)}}})
+	// An enrichment snapshot later in the same subscription changes nothing.
+	svc2.HandleEvent(ShellEvent{Kind: "snapshot", Snapshot: &Shell{}})
+	if r, _ := h.store.Request("r1"); r.Status != ReqPaged {
+		t.Fatalf("enrichment snapshot closed the request: %s", r.Status)
+	}
+	// A new subscription's first snapshot without the thread closes it, even when empty.
+	svc3 := h.newService(t)
+	svc3.HandleEvent(ShellEvent{Kind: "snapshot", Snapshot: &Shell{}})
 	if e := h.tg.edits[h.tg.sent[0].ID]; !strings.Contains(e.Text, "Закрыт в T3") {
-		t.Fatalf("thread missing from snapshot not closed: %+v", e)
+		t.Fatalf("thread missing from full snapshot not closed: %+v", e)
 	}
 }
 
@@ -470,9 +633,9 @@ func TestNotifyHTTP(t *testing.T) {
 	h := newHarness(t)
 	srv := httptest.NewServer(h.svc.Handler("secret"))
 	defer srv.Close()
-	post := func(token, body string) (int, map[string]any) {
+	post := func(auth, body string) (int, map[string]any) {
 		req, _ := http.NewRequest(http.MethodPost, srv.URL+NotifyPath, strings.NewReader(body))
-		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Authorization", auth)
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
 			t.Fatal(err)
@@ -482,13 +645,15 @@ func TestNotifyHTTP(t *testing.T) {
 		_ = json.NewDecoder(resp.Body).Decode(&out)
 		return resp.StatusCode, out
 	}
-	if code, _ := post("wrong", `{}`); code != http.StatusUnauthorized {
-		t.Fatalf("auth: %d", code)
+	for _, auth := range []string{"Bearer wrong", "secret", ""} {
+		if code, _ := post(auth, `{}`); code != http.StatusUnauthorized {
+			t.Fatalf("auth %q: %d", auth, code)
+		}
 	}
-	if code, out := post("secret", `{"thread_id":"m1","level":"nope","text":"x"}`); code != http.StatusBadRequest || !strings.Contains(out["error"].(string), "level") {
+	if code, out := post("Bearer secret", `{"thread_id":"m1","level":"nope","text":"x"}`); code != http.StatusBadRequest || !strings.Contains(out["error"].(string), "level") {
 		t.Fatalf("validation: %d %v", code, out)
 	}
-	code, out := post("secret", `{"thread_id":"m1","level":"artifact","text":"page <b>x</b>","link":"https://example.test/p"}`)
+	code, out := post("Bearer secret", `{"thread_id":"m1","level":"artifact","text":"page <b>x</b>","link":"https://example.test/p"}`)
 	if code != http.StatusOK || out["status"] != PageSent {
 		t.Fatalf("ok: %d %v", code, out)
 	}
@@ -501,27 +666,47 @@ func TestConfigResolve(t *testing.T) {
 	if s, err := (Config{}).Resolve(); s != nil || err != nil {
 		t.Fatalf("disabled: %v %v", s, err)
 	}
-	for _, c := range []Config{
-		{Enabled: true, URL: "ftp://x", TokenFile: "t", ChatID: 1},
-		{Enabled: true, URL: "http://x", ChatID: 1},
-		{Enabled: true, URL: "http://x", TokenFile: "t"},
-		{Enabled: true, URL: "http://x", TokenFile: "t", ChatID: 1, Delay: "soon"},
-		{Enabled: true, URL: "http://x", TokenFile: "t", ChatID: 1, DailySummary: "8am"},
-		{Enabled: true, URL: "http://x", TokenFile: "t", ChatID: 1, TitlePatterns: []string{"("}},
-		{Enabled: true, URL: "http://x", TokenFile: "t", ChatID: 1, NotifyListen: ":1"},
-	} {
+	base := Config{Enabled: true, URL: "https://x", TokenFile: "t", ChatID: 1}
+	bad := []func(c *Config){
+		func(c *Config) { c.URL = "ftp://x" },
+		func(c *Config) { c.URL = "http://t3.example.lan:23110" },
+		func(c *Config) { c.URL = "https://user:pw@x" },
+		func(c *Config) { c.TokenFile = "" },
+		func(c *Config) { c.ChatID = 0 },
+		func(c *Config) { c.Delay = "soon" },
+		func(c *Config) { c.DailySummary = "8am" },
+		func(c *Config) { c.TitlePatterns = []string{"("} },
+		func(c *Config) { c.NotifyListen = "127.0.0.1:1" },
+		func(c *Config) { c.NotifyListen, c.NotifyTokenFile = "0.0.0.0:24180", "n" },
+		func(c *Config) { c.NotifyListen, c.NotifyTokenFile, c.NotifyTLSCertFile = "0.0.0.0:24180", "n", "c" },
+	}
+	for i, mod := range bad {
+		c := base
+		mod(&c)
 		if _, err := c.Resolve(); err == nil {
-			t.Fatalf("want error for %+v", c)
+			t.Fatalf("case %d: want error for %+v", i, c)
 		}
 	}
-	s, err := Config{Enabled: true, URL: "http://x/", TokenFile: "t", ChatID: 1, DailySummary: "08:00"}.Resolve()
+	good := []func(c *Config){
+		func(c *Config) { c.URL = "http://127.0.0.1:23110" },
+		func(c *Config) { c.URL = "http://localhost:23110/" },
+		func(c *Config) { c.NotifyListen, c.NotifyTokenFile = "127.0.0.1:24180", "n" },
+		func(c *Config) {
+			c.NotifyListen, c.NotifyTokenFile, c.NotifyTLSCertFile, c.NotifyTLSKeyFile = "0.0.0.0:24180", "n", "c", "k"
+		},
+	}
+	for i, mod := range good {
+		c := base
+		mod(&c)
+		if _, err := c.Resolve(); err != nil {
+			t.Fatalf("good case %d: %v", i, err)
+		}
+	}
+	s, err := Config{Enabled: true, URL: "https://x/", TokenFile: "t", ChatID: 1, DailySummary: "08:00"}.Resolve()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s.Delay != DefaultDelay || s.URL != "http://x" || s.SummarySpec() != "CRON_TZ=Asia/Jerusalem 0 0 8 * * *" {
+	if s.Delay != DefaultDelay || s.URL != "https://x" || s.SummarySpec() != "CRON_TZ=Asia/Jerusalem 0 0 8 * * *" {
 		t.Fatalf("defaults %+v %s", s, s.SummarySpec())
-	}
-	if !regexp.MustCompile(`^CRON_TZ=`).MatchString(s.SummarySpec()) {
-		t.Fatal("spec")
 	}
 }

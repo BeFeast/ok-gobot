@@ -9,6 +9,8 @@ package t3pager
 import (
 	"errors"
 	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"regexp"
 	"strings"
@@ -27,7 +29,8 @@ const (
 // Config is the t3_pager section of config.yaml.
 type Config struct {
 	Enabled bool `json:"enabled" mapstructure:"enabled" yaml:"enabled"`
-	// URL is the T3 server base URL, e.g. http://t3.example.lan:23110.
+	// URL is the T3 server base URL. It must be https unless the host is
+	// loopback: the bearer token travels with every request.
 	URL string `json:"url" mapstructure:"url" yaml:"url"`
 	// TokenFile holds the T3 bearer token (one line). The token needs read
 	// access to orchestration and permission to dispatch commands.
@@ -58,10 +61,15 @@ type Config struct {
 	// Timezone of DailySummary, default Asia/Jerusalem.
 	Timezone string `json:"timezone" mapstructure:"timezone" yaml:"timezone"`
 	// NotifyListen is the address of the page endpoint (POST /t3pager/notify);
-	// empty disables it.
+	// empty disables it. It must be a loopback address unless TLS files are
+	// set: remote agents reach a loopback endpoint through an SSH tunnel.
 	NotifyListen string `json:"notify_listen" mapstructure:"notify_listen" yaml:"notify_listen"`
 	// NotifyTokenFile holds the bearer token that agents send to the page endpoint.
 	NotifyTokenFile string `json:"notify_token_file" mapstructure:"notify_token_file" yaml:"notify_token_file"`
+	// NotifyTLSCertFile and NotifyTLSKeyFile serve the page endpoint over
+	// TLS, which allows a non-loopback NotifyListen.
+	NotifyTLSCertFile string `json:"notify_tls_cert_file" mapstructure:"notify_tls_cert_file" yaml:"notify_tls_cert_file"`
+	NotifyTLSKeyFile  string `json:"notify_tls_key_file" mapstructure:"notify_tls_key_file" yaml:"notify_tls_key_file"`
 }
 
 // Settings is a validated Config.
@@ -81,6 +89,8 @@ type Settings struct {
 	Location          *time.Location
 	NotifyListen      string
 	NotifyTokenFile   string
+	NotifyTLSCertFile string
+	NotifyTLSKeyFile  string
 }
 
 // Resolve validates the section. A disabled section resolves to nil settings.
@@ -89,16 +99,22 @@ func (c Config) Resolve() (*Settings, error) {
 		return nil, nil
 	}
 	s := &Settings{
-		URL:             strings.TrimRight(strings.TrimSpace(c.URL), "/"),
-		TokenFile:       strings.TrimSpace(c.TokenFile),
-		ChatID:          c.ChatID,
-		Threads:         map[string]bool{},
-		MaxPerHour:      c.MaxPerHour,
-		NotifyListen:    strings.TrimSpace(c.NotifyListen),
-		NotifyTokenFile: strings.TrimSpace(c.NotifyTokenFile),
+		URL:               strings.TrimRight(strings.TrimSpace(c.URL), "/"),
+		TokenFile:         strings.TrimSpace(c.TokenFile),
+		ChatID:            c.ChatID,
+		Threads:           map[string]bool{},
+		MaxPerHour:        c.MaxPerHour,
+		NotifyListen:      strings.TrimSpace(c.NotifyListen),
+		NotifyTokenFile:   strings.TrimSpace(c.NotifyTokenFile),
+		NotifyTLSCertFile: strings.TrimSpace(c.NotifyTLSCertFile),
+		NotifyTLSKeyFile:  strings.TrimSpace(c.NotifyTLSKeyFile),
 	}
-	if !strings.HasPrefix(s.URL, "http://") && !strings.HasPrefix(s.URL, "https://") {
-		return nil, errors.New("t3_pager.url must be an http(s) URL")
+	u, err := url.Parse(s.URL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.RawQuery != "" {
+		return nil, errors.New("t3_pager.url must be a plain http(s) URL")
+	}
+	if u.Scheme == "http" && !loopbackHost(u.Hostname()) {
+		return nil, errors.New("t3_pager.url must use https for a non-loopback host")
 	}
 	if s.TokenFile == "" {
 		return nil, errors.New("t3_pager.token_file is required")
@@ -106,7 +122,6 @@ func (c Config) Resolve() (*Settings, error) {
 	if s.ChatID == 0 {
 		return nil, errors.New("t3_pager.chat_id is required")
 	}
-	var err error
 	if s.Delay, err = duration(c.Delay, DefaultDelay, "delay"); err != nil {
 		return nil, err
 	}
@@ -148,10 +163,31 @@ func (c Config) Resolve() (*Settings, error) {
 		}
 		s.SummaryEnabled, s.SummaryHour, s.SummaryMinute = true, t.Hour(), t.Minute()
 	}
-	if s.NotifyListen != "" && s.NotifyTokenFile == "" {
-		return nil, errors.New("t3_pager.notify_token_file is required when notify_listen is set")
+	if s.NotifyListen != "" {
+		if s.NotifyTokenFile == "" {
+			return nil, errors.New("t3_pager.notify_token_file is required when notify_listen is set")
+		}
+		if (s.NotifyTLSCertFile == "") != (s.NotifyTLSKeyFile == "") {
+			return nil, errors.New("t3_pager.notify_tls_cert_file and notify_tls_key_file go together")
+		}
+		host, _, err := net.SplitHostPort(s.NotifyListen)
+		if err != nil {
+			return nil, fmt.Errorf("t3_pager.notify_listen %q: want host:port", s.NotifyListen)
+		}
+		if s.NotifyTLSCertFile == "" && !loopbackHost(host) {
+			return nil, errors.New("t3_pager.notify_listen must be a loopback address unless notify_tls_cert_file is set")
+		}
 	}
 	return s, nil
+}
+
+// loopbackHost reports literal loopback hosts (and localhost).
+func loopbackHost(h string) bool {
+	if strings.EqualFold(h, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
 }
 
 // SummarySpec is the native cron spec of the daily summary.

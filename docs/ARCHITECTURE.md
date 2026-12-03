@@ -1162,7 +1162,7 @@ single source of truth for configuration keys, types, defaults, and descriptions
         "url": {
           "type": "string",
           "default": "",
-          "description": "T3 server base URL (http or https)."
+          "description": "T3 server base URL; https is required unless the host is loopback, because the bearer token travels with every request."
         },
         "token_file": {
           "type": "string",
@@ -1227,12 +1227,22 @@ single source of truth for configuration keys, types, defaults, and descriptions
         "notify_listen": {
           "type": "string",
           "default": "",
-          "description": "Listen address of POST /t3pager/notify; empty disables the endpoint."
+          "description": "Listen address of POST /t3pager/notify; empty disables the endpoint. Must be loopback unless notify_tls_cert_file is set (remote agents use an SSH tunnel)."
         },
         "notify_token_file": {
           "type": "string",
           "default": "",
           "description": "File with the bearer token agents send to the page endpoint; required with notify_listen."
+        },
+        "notify_tls_cert_file": {
+          "type": "string",
+          "default": "",
+          "description": "TLS certificate of the page endpoint; with notify_tls_key_file it allows a non-loopback notify_listen."
+        },
+        "notify_tls_key_file": {
+          "type": "string",
+          "default": "",
+          "description": "TLS key of the page endpoint."
         }
       }
     },

@@ -738,6 +738,8 @@ func Load() (*Config, error) {
 	cfg.GmailTriage.GogBinary = expandPath(cfg.GmailTriage.GogBinary)
 	cfg.T3Pager.TokenFile = expandPath(cfg.T3Pager.TokenFile)
 	cfg.T3Pager.NotifyTokenFile = expandPath(cfg.T3Pager.NotifyTokenFile)
+	cfg.T3Pager.NotifyTLSCertFile = expandPath(cfg.T3Pager.NotifyTLSCertFile)
+	cfg.T3Pager.NotifyTLSKeyFile = expandPath(cfg.T3Pager.NotifyTLSKeyFile)
 	cfg.Obsidian.VaultDir = expandPath(cfg.Obsidian.VaultDir)
 	cfg.VideoSummary.VaultDir = expandPath(cfg.VideoSummary.VaultDir)
 	if cfg.Obsidian.VaultDir == "" {
@@ -910,6 +912,8 @@ func LoadFrom(configPath string) (*Config, error) {
 	cfg.GmailTriage.GogBinary = expandPath(cfg.GmailTriage.GogBinary)
 	cfg.T3Pager.TokenFile = expandPath(cfg.T3Pager.TokenFile)
 	cfg.T3Pager.NotifyTokenFile = expandPath(cfg.T3Pager.NotifyTokenFile)
+	cfg.T3Pager.NotifyTLSCertFile = expandPath(cfg.T3Pager.NotifyTLSCertFile)
+	cfg.T3Pager.NotifyTLSKeyFile = expandPath(cfg.T3Pager.NotifyTLSKeyFile)
 	cfg.Obsidian.VaultDir = expandPath(cfg.Obsidian.VaultDir)
 	cfg.VideoSummary.VaultDir = expandPath(cfg.VideoSummary.VaultDir)
 	if cfg.Obsidian.VaultDir == "" {

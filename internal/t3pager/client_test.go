@@ -3,6 +3,8 @@ package t3pager
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -22,6 +24,25 @@ type fakeServer struct {
 	mu       sync.Mutex
 	commands []map[string]any
 	reject   bool
+	resync   bool
+	acks     int
+}
+
+// waitAck reads client messages until an Ack for id arrives.
+func waitAck(conn net.Conn, id string) bool {
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	defer conn.SetReadDeadline(time.Time{})
+	for {
+		data, err := wsutil.ReadClientText(conn)
+		if err != nil {
+			return false
+		}
+		var m map[string]any
+		_ = json.Unmarshal(data, &m)
+		if m["_tag"] == "Ack" && m["requestId"] == id {
+			return true
+		}
+	}
 }
 
 func (f *fakeServer) handler() http.Handler {
@@ -57,13 +78,21 @@ func (f *fakeServer) handler() http.Handler {
 			id, _ := req["id"].(string)
 			switch req["tag"] {
 			case "orchestration.subscribeShell":
-				snap, _ := os.ReadFile(filepath.Join("testdata", "shell_chunks.json"))
+				name := "shell_chunks.json"
+				if f.resync {
+					name = "shell_resync.json"
+				}
+				snap, _ := os.ReadFile(filepath.Join("testdata", name))
 				var chunks []json.RawMessage
 				_ = json.Unmarshal(snap, &chunks)
 				_ = wsutil.WriteServerText(conn, []byte(`{"_tag":"Ping"}`))
 				for _, c := range chunks {
 					msg := strings.ReplaceAll(string(c), "REQ", id)
 					_ = wsutil.WriteServerText(conn, []byte(msg))
+					// Like T3, hold the next chunk until this one is acknowledged.
+					if strings.Contains(msg, id) && !waitAck(conn, id) {
+						return
+					}
 				}
 				_ = wsutil.WriteServerText(conn, []byte(`[{"_tag":"Exit","requestId":"`+id+`","exit":{"_tag":"Success","value":null}}]`))
 			case "orchestration.dispatchCommand":
@@ -114,6 +143,17 @@ func TestClientSubscribeShell(t *testing.T) {
 	}
 	if events[1].Kind != "thread.updated" || events[1].Thread == nil || events[1].Thread.Pending != nil {
 		t.Fatalf("update %+v", events[1])
+	}
+}
+
+func TestClientResyncOnSnapshotRequired(t *testing.T) {
+	f := &fakeServer{t: t, resync: true}
+	srv := httptest.NewServer(f.handler())
+	defer srv.Close()
+	var kinds []string
+	err := NewClient(srv.URL, "tok").SubscribeShell(context.Background(), func(ev ShellEvent) { kinds = append(kinds, ev.Kind) })
+	if !errors.Is(err, ErrResync) || len(kinds) != 1 || kinds[0] != "thread.updated" {
+		t.Fatalf("err=%v kinds=%v", err, kinds)
 	}
 }
 

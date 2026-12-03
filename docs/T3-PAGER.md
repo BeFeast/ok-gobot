@@ -7,13 +7,16 @@ owner's answers back.
 ## What it does
 
 - **Questions.** The bot follows the T3 shell stream (`orchestration.subscribeShell` over the
-  WebSocket RPC, orchestration protocol 2). When a watched thread waits on a `user_input` runtime
+  WebSocket RPC, orchestration protocol 2). Every `Chunk` is acknowledged (T3 stops a stream after
+  eight unacknowledged chunks); `snapshot-required` makes the bot resubscribe. When a watched thread waits on a `user_input` runtime
   request (an `AskUserQuestion`) for longer than `delay`, the bot reads the questions from
   `GET /api/orchestration/threads/:id/bounded` and sends one card per question with a button per
   option. Multi-select questions get toggles and a «Готово» button; a text reply to a card is a
-  free-form answer. When every card of the request is answered, the bot dispatches
-  `runtime-request.respond` with the answers keyed by question ID. Requests whose response
-  capability is not `live` are answered with a normal message in the thread instead.
+  free-form answer unless the question sets `allowCustomAnswer: false`. When every card is
+  answered, the bot dispatches `runtime-request.respond` with answers keyed by question ID: an
+  option's `value` (or its label), a list for multi-select. Only `not_resumable` requests are
+  answered with a normal message in the thread. A card that fails to reach Telegram is retried;
+  the request counts as paged once every card arrived.
 - **Closed elsewhere.** A request answered in T3 before the delay is never paged. A paged request
   resolved in T3 has its cards edited to «Закрыт в T3» and loses its buttons.
 - **User-only requests** (secrets, sign-in links) and other request kinds produce a notice without
@@ -33,7 +36,7 @@ Only the owner (`chat_id`, private chat) can press buttons or answer.
 
 ## Paging from an agent
 
-`scripts/t3-page` wraps the call: `t3-page milestone "PR #12 is green" --link URL --action Merge --action Later --key pr-12`. It reads `PAGER_URL` and `PAGER_TOKEN` from `~/.config/t3-pager/notify.env` and the thread from `T3CODE_THREAD_ID`. The raw request:
+`scripts/t3-page` wraps the call: `t3-page milestone "PR #12 is green" --link URL --action Merge --action Later --key pr-12`. It reads `PAGER_URL`, `PAGER_TOKEN` and optionally `PAGER_SSH` (SSH host of the bot; `PAGER_URL` is then the bot's loopback address) from `~/.config/t3-pager/notify.env`, and the thread from `T3CODE_THREAD_ID`. The raw request:
 
 ```bash
 curl -fsS -X POST "$PAGER_URL/t3pager/notify" \
@@ -53,6 +56,15 @@ curl -fsS -X POST "$PAGER_URL/t3pager/notify" \
 | `key` | Optional idempotency key: a repeated key for the same thread is not sent again. |
 
 The response is `{"id": N, "status": "sent" | "queued" | "held" | "duplicate"}`.
+
+## Security
+
+- The T3 URL must be `https` unless it is loopback: the token can dispatch commands.
+- The page endpoint listens on loopback unless `notify_tls_cert_file`/`notify_tls_key_file` are
+  set. Agents on another host reach a loopback endpoint through SSH: `scripts/t3-page` opens a
+  short-lived tunnel when `PAGER_SSH` names the bot host.
+- The endpoint requires `Authorization: Bearer <token>`; buttons and replies are accepted only
+  from `chat_id` in its private chat.
 
 ## Configuration
 

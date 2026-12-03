@@ -987,7 +987,17 @@
         },
         "notify_listen": {
           "default": "",
-          "description": "Listen address of POST /t3pager/notify; empty disables the endpoint.",
+          "description": "Listen address of POST /t3pager/notify; empty disables the endpoint. Must be loopback unless notify_tls_cert_file is set (remote agents use an SSH tunnel).",
+          "type": "string"
+        },
+        "notify_tls_cert_file": {
+          "default": "",
+          "description": "TLS certificate of the page endpoint; with notify_tls_key_file it allows a non-loopback notify_listen.",
+          "type": "string"
+        },
+        "notify_tls_key_file": {
+          "default": "",
+          "description": "TLS key of the page endpoint.",
           "type": "string"
         },
         "notify_token_file": {
@@ -1032,7 +1042,7 @@
         },
         "url": {
           "default": "",
-          "description": "T3 server base URL (http or https).",
+          "description": "T3 server base URL; https is required unless the host is loopback, because the bearer token travels with every request.",
           "type": "string"
         }
       },

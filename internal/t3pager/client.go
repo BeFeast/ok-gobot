@@ -1,6 +1,7 @@
 package t3pager
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gobwas/ws"
@@ -20,11 +22,19 @@ import (
 const (
 	httpTimeout       = 20 * time.Second
 	dispatchTimeout   = 15 * time.Second
-	maxSnapshotBytes  = 64 << 20
+	writeTimeout      = 10 * time.Second
+	maxMessageBytes   = 64 << 20 // the initial shell snapshot is ~6 MB on a busy server
 	streamIdleTimeout = 90 * time.Second
 	pingInterval      = 30 * time.Second
 	protocolHeader    = "x-t3-orchestration-protocol"
 )
+
+// ErrResync means T3 asked the subscriber to start over with a new snapshot.
+var ErrResync = errors.New("T3 requires a new shell snapshot")
+
+// ErrRejected means T3 refused the command, typically because the request
+// is no longer pending.
+var ErrRejected = errors.New("T3 rejected the command")
 
 // T3 is the T3 server surface the pager uses.
 type T3 interface {
@@ -35,6 +45,7 @@ type T3 interface {
 	// Respond answers a pending user-input request.
 	Respond(ctx context.Context, threadID, requestID string, answers map[string]any) error
 	// Message queues a message into a thread (it never interrupts a run).
+	// key makes retries idempotent.
 	Message(ctx context.Context, threadID, text, key string) error
 }
 
@@ -75,11 +86,11 @@ func (c *Client) get(ctx context.Context, path string) ([]byte, error) {
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("T3 GET %s: HTTP %d", strings.SplitN(path, "?", 2)[0], resp.StatusCode)
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxSnapshotBytes+1))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxMessageBytes+1))
 	if err != nil {
 		return nil, err
 	}
-	if len(data) > maxSnapshotBytes {
+	if len(data) > maxMessageBytes {
 		return nil, errors.New("T3 response too large")
 	}
 	return data, nil
@@ -112,7 +123,15 @@ func (c *Client) wsURL() (string, error) {
 	return u.String(), nil
 }
 
-func (c *Client) dial(ctx context.Context) (net.Conn, error) {
+// wsConn serializes writes (RPC messages and control-frame replies) and
+// reads whole messages with a size limit.
+type wsConn struct {
+	conn net.Conn
+	src  io.Reader
+	wmu  sync.Mutex
+}
+
+func (c *Client) dial(ctx context.Context) (*wsConn, error) {
 	target, err := c.wsURL()
 	if err != nil {
 		return nil, err
@@ -121,37 +140,88 @@ func (c *Client) dial(ctx context.Context) (net.Conn, error) {
 		Header:  ws.HandshakeHeaderHTTP(http.Header{"Authorization": {"Bearer " + c.token}}),
 		Timeout: httpTimeout,
 	}
-	conn, _, _, err := d.Dial(ctx, target)
+	conn, br, _, err := d.Dial(ctx, target)
 	if err != nil {
 		return nil, fmt.Errorf("T3 WebSocket connect failed: %w", scrub(err))
 	}
-	return conn, nil
+	w := &wsConn{conn: conn, src: conn}
+	if br != nil {
+		// Frames that arrived together with the upgrade response sit in br:
+		// copy them out before the reader goes back to the pool.
+		pending, _ := br.Peek(br.Buffered())
+		buffered := append([]byte(nil), pending...)
+		ws.PutReader(br)
+		w.src = io.MultiReader(bytes.NewReader(buffered), conn)
+	}
+	return w, nil
 }
 
-func writeJSON(conn net.Conn, v any) error {
+func (w *wsConn) write(v any) error {
 	data, err := json.Marshal(v)
 	if err != nil {
 		return err
 	}
-	return wsutil.WriteClientText(conn, data)
+	w.wmu.Lock()
+	defer w.wmu.Unlock()
+	_ = w.conn.SetWriteDeadline(time.Now().Add(writeTimeout))
+	return wsutil.WriteClientText(w.conn, data)
+}
+
+func (w *wsConn) control(h ws.Header, r io.Reader) error {
+	w.wmu.Lock()
+	defer w.wmu.Unlock()
+	_ = w.conn.SetWriteDeadline(time.Now().Add(writeTimeout))
+	return wsutil.ControlFrameHandler(w.conn, ws.StateClientSide)(h, r)
+}
+
+// read returns the next text or binary message, answering control frames.
+func (w *wsConn) read() ([]byte, error) {
+	rd := &wsutil.Reader{Source: w.src, State: ws.StateClientSide, CheckUTF8: true, OnIntermediate: w.control}
+	for {
+		hdr, err := rd.NextFrame()
+		if err != nil {
+			return nil, err
+		}
+		if hdr.OpCode.IsControl() {
+			if err := w.control(hdr, rd); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if hdr.OpCode&(ws.OpText|ws.OpBinary) == 0 {
+			if err := rd.Discard(); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		data, err := io.ReadAll(io.LimitReader(rd, maxMessageBytes+1))
+		if err != nil {
+			return nil, err
+		}
+		if len(data) > maxMessageBytes {
+			return nil, errors.New("T3 message too large")
+		}
+		return data, nil
+	}
 }
 
 func rpcRequest(id, tag string, payload any) map[string]any {
 	return map[string]any{"_tag": "Request", "id": id, "tag": tag, "headers": []any{}, "payload": payload}
 }
 
-// SubscribeShell implements T3.
+// SubscribeShell implements T3. Every Chunk is acknowledged: T3 keeps at
+// most eight unacknowledged chunks in flight and stalls the stream otherwise.
 func (c *Client) SubscribeShell(ctx context.Context, onEvent func(ShellEvent)) error {
-	conn, err := c.dial(ctx)
+	w, err := c.dial(ctx)
 	if err != nil {
 		return err
 	}
-	defer conn.Close()
-	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	defer w.conn.Close()
+	stop := context.AfterFunc(ctx, func() { w.conn.Close() })
 	defer stop()
 
 	id := uuid.NewString()
-	if err := writeJSON(conn, rpcRequest(id, "orchestration.subscribeShell", map[string]any{})); err != nil {
+	if err := w.write(rpcRequest(id, "orchestration.subscribeShell", map[string]any{})); err != nil {
 		return err
 	}
 	pingErr := make(chan error, 1)
@@ -165,16 +235,17 @@ func (c *Client) SubscribeShell(ctx context.Context, onEvent func(ShellEvent)) e
 			case <-pingCtx.Done():
 				return
 			case <-t.C:
-				if err := writeJSON(conn, map[string]string{"_tag": "Ping"}); err != nil {
+				if err := w.write(map[string]string{"_tag": "Ping"}); err != nil {
 					pingErr <- err
+					w.conn.Close()
 					return
 				}
 			}
 		}
 	}()
 	for {
-		_ = conn.SetReadDeadline(time.Now().Add(streamIdleTimeout))
-		data, _, err := wsutil.ReadServerData(conn)
+		_ = w.conn.SetReadDeadline(time.Now().Add(streamIdleTimeout))
+		data, err := w.read()
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -193,19 +264,30 @@ func (c *Client) SubscribeShell(ctx context.Context, onEvent func(ShellEvent)) e
 		for _, env := range envs {
 			switch env.Tag {
 			case "Ping":
-				if err := writeJSON(conn, map[string]string{"_tag": "Pong"}); err != nil {
+				if err := w.write(map[string]string{"_tag": "Pong"}); err != nil {
 					return err
 				}
 			case "Chunk":
 				if env.RequestID != id {
 					continue
 				}
+				resync := false
 				for _, raw := range env.Values {
 					var ev ShellEvent
 					if err := json.Unmarshal(raw, &ev); err != nil {
 						continue // unknown event shape: skip, keep the stream
 					}
+					if ev.Kind == "snapshot-required" {
+						resync = true
+						continue
+					}
 					onEvent(ev)
+				}
+				if err := w.write(map[string]string{"_tag": "Ack", "requestId": id}); err != nil {
+					return err
+				}
+				if resync {
+					return ErrResync
 				}
 			case "Exit":
 				if env.RequestID == id {
@@ -220,19 +302,19 @@ func (c *Client) SubscribeShell(ctx context.Context, onEvent func(ShellEvent)) e
 func (c *Client) dispatch(ctx context.Context, payload map[string]any) error {
 	ctx, cancel := context.WithTimeout(ctx, dispatchTimeout)
 	defer cancel()
-	conn, err := c.dial(ctx)
+	w, err := c.dial(ctx)
 	if err != nil {
 		return err
 	}
-	defer conn.Close()
-	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	defer w.conn.Close()
+	stop := context.AfterFunc(ctx, func() { w.conn.Close() })
 	defer stop()
 	id, _ := payload["commandId"].(string)
-	if err := writeJSON(conn, rpcRequest(id, "orchestration.dispatchCommand", payload)); err != nil {
+	if err := w.write(rpcRequest(id, "orchestration.dispatchCommand", payload)); err != nil {
 		return err
 	}
 	for {
-		data, _, err := wsutil.ReadServerData(conn)
+		data, err := w.read()
 		if err != nil {
 			if ctx.Err() != nil {
 				return errors.New("T3 dispatch receipt timed out")
@@ -245,7 +327,7 @@ func (c *Client) dispatch(ctx context.Context, payload map[string]any) error {
 		}
 		for _, env := range envs {
 			if env.Tag == "Ping" {
-				_ = writeJSON(conn, map[string]string{"_tag": "Pong"})
+				_ = w.write(map[string]string{"_tag": "Pong"})
 				continue
 			}
 			if env.Tag != "Exit" || env.RequestID != id {
@@ -258,10 +340,6 @@ func (c *Client) dispatch(ctx context.Context, payload map[string]any) error {
 		}
 	}
 }
-
-// ErrRejected means T3 refused the command, typically because the request
-// is no longer pending.
-var ErrRejected = errors.New("T3 rejected the command")
 
 // Respond implements T3.
 func (c *Client) Respond(ctx context.Context, threadID, requestID string, answers map[string]any) error {
@@ -276,8 +354,8 @@ func (c *Client) Respond(ctx context.Context, threadID, requestID string, answer
 
 var messageNamespace = uuid.MustParse("0b1e0f6c-6f1c-4d0e-9a59-6b1a3c2f7d10")
 
-// Message implements T3. key makes retries idempotent: the same key always
-// yields the same command and message IDs.
+// Message implements T3. The same key always yields the same command and
+// message IDs, so T3 deduplicates a retried relay.
 func (c *Client) Message(ctx context.Context, threadID, text, key string) error {
 	if key == "" {
 		key = uuid.NewString()

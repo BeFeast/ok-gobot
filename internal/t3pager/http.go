@@ -22,8 +22,8 @@ func (s *Service) Handler(token string) http.Handler {
 			writeJSONError(w, http.StatusMethodNotAllowed, "POST only")
 			return
 		}
-		got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if token == "" || subtle.ConstantTimeCompare([]byte(got), []byte(token)) != 1 {
+		got, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if !ok || token == "" || subtle.ConstantTimeCompare([]byte(got), []byte(token)) != 1 {
 			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
 			return
 		}

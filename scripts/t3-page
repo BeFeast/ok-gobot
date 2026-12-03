@@ -6,13 +6,20 @@
   t3-page artifact "Build 1.4.2 on the M4" --link https://...
 
 The thread is taken from T3CODE_THREAD_ID (set by T3 for every agent) or --thread.
-Endpoint and token: ~/.config/t3-pager/notify.env (PAGER_URL, PAGER_TOKEN).
+Endpoint and token: ~/.config/t3-pager/notify.env (PAGER_URL, PAGER_TOKEN). With
+PAGER_SSH=<ssh host> the URL is the bot's loopback address on that host, reached
+through a short-lived SSH tunnel, so the token never crosses the network in clear.
 Exit codes: 0 sent/queued/held/duplicate, 1 rejected or unreachable, 2 usage.
 """
 import argparse
+import contextlib
 import json
 import os
+import socket
+import subprocess
 import sys
+import time
+import urllib.parse
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -25,13 +32,50 @@ def load_env():
     if ENV.exists():
         for line in ENV.read_text().splitlines():
             key, sep, value = line.strip().partition("=")
-            if sep and key in {"PAGER_URL", "PAGER_TOKEN"}:
+            if sep and key in {"PAGER_URL", "PAGER_TOKEN", "PAGER_SSH"}:
                 values[key] = value.strip().strip("'\"")
     url = os.environ.get("PAGER_URL") or values.get("PAGER_URL", "")
     token = os.environ.get("PAGER_TOKEN") or values.get("PAGER_TOKEN", "")
+    ssh_host = os.environ.get("PAGER_SSH") or values.get("PAGER_SSH", "")
     if not url or not token:
         sys.exit(f"t3-page: configure PAGER_URL and PAGER_TOKEN in {ENV}")
-    return url.rstrip("/"), token
+    return url.rstrip("/"), token, ssh_host
+
+
+@contextlib.contextmanager
+def endpoint(url, ssh_host):
+    """Yield the base URL to call, through an SSH tunnel when ssh_host is set."""
+    if not ssh_host:
+        yield url
+        return
+    remote = urllib.parse.urlsplit(url)
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        local_port = s.getsockname()[1]
+    proc = subprocess.Popen(
+        ["ssh", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes", "-N",
+         "-L", f"127.0.0.1:{local_port}:{remote.hostname}:{remote.port or 80}", ssh_host],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    try:
+        deadline = time.monotonic() + 10
+        while True:
+            if proc.poll() is not None:
+                err = proc.stderr.read().decode(errors="replace").strip()[:200]
+                sys.exit(f"t3-page: SSH tunnel to {ssh_host} failed: {err}")
+            try:
+                socket.create_connection(("127.0.0.1", local_port), timeout=0.5).close()
+                break
+            except OSError:
+                if time.monotonic() > deadline:
+                    sys.exit(f"t3-page: SSH tunnel to {ssh_host} did not open")
+                time.sleep(0.2)
+        yield f"http://127.0.0.1:{local_port}"
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
 
 
 def main():
@@ -46,20 +90,21 @@ def main():
     args = p.parse_args()
     if not args.thread:
         p.error("no thread: run inside a T3 agent (T3CODE_THREAD_ID) or pass --thread")
-    url, token = load_env()
+    url, token, ssh_host = load_env()
     body = json.dumps({"thread_id": args.thread, "thread_title": args.title, "level": args.level,
                        "text": args.text, "link": args.link, "actions": args.action,
                        "key": args.key}).encode()
-    req = urllib.request.Request(url + "/t3pager/notify", data=body, method="POST", headers={
-        "Authorization": "Bearer " + token, "Content-Type": "application/json"})
-    try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            print(resp.read().decode())
-    except urllib.error.HTTPError as e:
-        detail = e.read().decode(errors="replace")[:300]
-        sys.exit(f"t3-page: HTTP {e.code}: {detail}")
-    except OSError as e:
-        sys.exit(f"t3-page: pager unreachable: {e.__class__.__name__}")
+    with endpoint(url, ssh_host) as base:
+        req = urllib.request.Request(base + "/t3pager/notify", data=body, method="POST", headers={
+            "Authorization": "Bearer " + token, "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                print(resp.read().decode())
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode(errors="replace")[:300]
+            sys.exit(f"t3-page: HTTP {e.code}: {detail}")
+        except OSError as e:
+            sys.exit(f"t3-page: pager unreachable: {e.__class__.__name__}")
 
 
 if __name__ == "__main__":

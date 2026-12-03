@@ -65,6 +65,7 @@ type ShellEvent struct {
 	Kind     string  `json:"kind"`
 	Snapshot *Shell  `json:"snapshot"`
 	Thread   *Thread `json:"thread"`
+	ThreadID string  `json:"threadId"`
 	Location string  `json:"location"`
 	Sequence int64   `json:"sequence"`
 }
@@ -82,12 +83,28 @@ type Question struct {
 	Question string   `json:"question"`
 	Options  []Option `json:"options"`
 	Multi    bool     `json:"multiSelect"`
+	// AllowCustom is nil when the provider did not say; only false forbids
+	// free-text answers.
+	AllowCustom *bool `json:"allowCustomAnswer,omitempty"`
 }
+
+// CustomAllowed reports whether a free-text answer is accepted.
+func (q Question) CustomAllowed() bool { return q.AllowCustom == nil || *q.AllowCustom }
 
 // Option is one answer choice.
 type Option struct {
 	Label       string `json:"label"`
 	Description string `json:"description"`
+	// Value, when set, is what the provider expects back instead of the label.
+	Value string `json:"value,omitempty"`
+}
+
+// Answer is the value sent back to T3 for this option.
+func (o Option) Answer() string {
+	if o.Value != "" {
+		return o.Value
+	}
+	return o.Label
 }
 
 // Capability values of a runtime request.
