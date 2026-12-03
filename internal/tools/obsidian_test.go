@@ -109,3 +109,32 @@ func TestObsidianExecuteJSON(t *testing.T) {
 		t.Error("expected error without operation")
 	}
 }
+
+func TestObsidianWriteRefusesNewTopLevelFolderInFixedLayoutVault(t *testing.T) {
+	vault := t.TempDir()
+	for _, dir := range []string{"@Schema", "inbox", "state"} {
+		if err := os.MkdirAll(filepath.Join(vault, dir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(vault, "@Schema", "layout.yaml"), []byte("version: 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tool := NewObsidianTool(vault)
+
+	for _, path := range []string{"AI/Resources/Topics/repo-list.md", "/Dev/Resources/Research/x"} {
+		err := tool.WriteNote(path, "body")
+		if err == nil || !strings.Contains(err.Error(), "fixed layout") {
+			t.Fatalf("WriteNote(%q) err = %v, want fixed-layout refusal", path, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(vault, "AI")); !os.IsNotExist(err) {
+		t.Fatalf("refused write still created a folder: %v", err)
+	}
+
+	for _, path := range []string{"inbox/repo-list.md", "state/ai/common/repo-list.md"} {
+		if err := tool.WriteNote(path, "body"); err != nil {
+			t.Fatalf("WriteNote(%q): %v", path, err)
+		}
+	}
+}
