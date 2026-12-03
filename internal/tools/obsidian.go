@@ -131,6 +131,10 @@ func (o *ObsidianTool) WriteNote(relativePath string, content string) error {
 		return err
 	}
 
+	if err := o.checkFixedLayout(relativePath); err != nil {
+		return err
+	}
+
 	// Extensionless paths are notes; explicit extensions such as .yaml are kept.
 	if filepath.Ext(fullPath) == "" {
 		fullPath += ".md"
@@ -151,6 +155,31 @@ func (o *ObsidianTool) WriteNote(relativePath string, content string) error {
 	}
 
 	return os.WriteFile(fullPath, []byte(content), 0644)
+}
+
+// layoutContract marks a vault whose top-level folders are fixed by a
+// placement contract. In such a vault a write must never invent a new
+// top-level folder: the model tends to reuse folder names from older notes
+// or chat history (e.g. a retired "AI/Resources/Topics" tree).
+const layoutContract = "@Schema/layout.yaml"
+
+// checkFixedLayout refuses a write that would create a new top-level folder
+// in a vault that carries a layout contract. Vaults without the contract
+// keep the permissive behavior.
+func (o *ObsidianTool) checkFixedLayout(relativePath string) error {
+	rel := strings.TrimLeft(filepath.ToSlash(filepath.Clean(relativePath)), "/")
+	top, rest, nested := strings.Cut(rel, "/")
+	if !nested || top == "" || rest == "" {
+		return nil
+	}
+	if _, err := os.Stat(filepath.Join(o.VaultPath, filepath.FromSlash(layoutContract))); err != nil {
+		return nil
+	}
+	if info, err := os.Stat(filepath.Join(o.VaultPath, top)); err == nil && info.IsDir() {
+		return nil
+	}
+	return fmt.Errorf("refusing to create top-level folder %q: this vault has a fixed layout (%s); "+
+		"read that file and write under an existing top-level folder such as inbox/ or state/<domain>/", top, layoutContract)
 }
 
 // ListNotes lists notes in a directory
