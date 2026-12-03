@@ -9,6 +9,7 @@ import (
 
 	"gopkg.in/telebot.v4"
 
+	"ok-gobot/internal/bootstrap"
 	"ok-gobot/internal/runtime"
 	"ok-gobot/internal/storage"
 	"ok-gobot/internal/videosummary"
@@ -48,6 +49,20 @@ func (b *Bot) handleVideoSummaryCommand(c telebot.Context) error {
 	if err != nil {
 		return c.Send(fmt.Sprintf("Video summary config error: %v", err))
 	}
+	writeNotes := b.videoSummaryConfig.WritesVaultNotes()
+	var (
+		skill       bootstrap.SkillEntry
+		useSkill    bool
+		transcripts chan videosummary.Transcript
+	)
+	if !writeNotes {
+		transcripts = make(chan videosummary.Transcript, 1)
+		if name := strings.TrimSpace(b.videoSummaryConfig.SummarySkill); name != "" {
+			if skill, useSkill = b.findSkill(name); !useSkill {
+				log.Printf("[video_summary] summary skill %q is not installed; replying with the Scribe link only", name)
+			}
+		}
+	}
 	timeout := cfg.Timeout + time.Minute
 	js := runtime.NewJobService(b.store)
 	js.SetArtifactRoots(append([]string(nil), b.artifactRoots...))
@@ -78,7 +93,7 @@ func (b *Bot) handleVideoSummaryCommand(c telebot.Context) error {
 		Description:        "video summary: " + rawURL,
 		Timeout:            timeout,
 		ArtifactRoots:      append([]string(nil), b.artifactRoots...),
-	}, b.videoSummaryRunner(rawURL, cfg, func(queueLink string) {
+	}, b.videoSummaryRunner(rawURL, cfg, writeNotes, transcripts, func(queueLink string) {
 		b.updateVideoSummaryStartNotice(chat, startMsg, queueLink, sendOpts...)
 	}))
 	if err != nil {
@@ -93,6 +108,10 @@ func (b *Bot) handleVideoSummaryCommand(c telebot.Context) error {
 		return c.Send(failText)
 	}
 
+	if useSkill {
+		b.waitVideoSummarySkillJob(c, job.JobID, skill, transcripts, timeout+time.Minute)
+		return nil
+	}
 	b.waitAndNotifyVideoSummaryJob(chat, job.JobID, timeout+time.Minute)
 	return nil
 }
@@ -130,7 +149,7 @@ func (b *Bot) updateVideoSummaryStartNotice(chat *telebot.Chat, startMsg *telebo
 	}
 }
 
-func (b *Bot) videoSummaryRunner(rawURL string, cfg videosummary.Config, onQueued func(queueLink string)) runtime.JobRunner {
+func (b *Bot) videoSummaryRunner(rawURL string, cfg videosummary.Config, writeNotes bool, transcripts chan<- videosummary.Transcript, onQueued func(queueLink string)) runtime.JobRunner {
 	return func(ctx context.Context, job *storage.Job, svc *runtime.JobService) (runtime.JobRunResult, error) {
 		submission, err := videosummary.Submit(ctx, rawURL, cfg)
 		if err != nil {
@@ -145,6 +164,25 @@ func (b *Bot) videoSummaryRunner(rawURL string, cfg videosummary.Config, onQueue
 			"queue_link":    submission.QueueLink,
 		}); err != nil {
 			log.Printf("[video_summary] failed to append submit event for %s: %v", job.JobID, err)
+		}
+		if !writeNotes {
+			transcript, err := videosummary.WaitForTranscript(ctx, submission, cfg)
+			if err != nil {
+				return runtime.JobRunResult{}, err
+			}
+			b.handoffVideoTranscript(transcript, rawURL)
+			if transcripts != nil {
+				transcripts <- transcript
+			}
+			return runtime.JobRunResult{
+				Summary: formatVideoSummaryResult(videosummary.Result{
+					Title:      transcript.Title,
+					ScribeLink: transcript.ScribeLink,
+				}),
+				Artifacts: []runtime.JobArtifactSpec{
+					{Name: "transcript-link", Type: runtime.JobArtifactTypeURL, URI: transcript.ScribeLink},
+				},
+			}, nil
 		}
 		result, err := videosummary.WaitAndWrite(ctx, submission, cfg)
 		if err != nil {
@@ -165,7 +203,7 @@ func (b *Bot) videoSummaryRunner(rawURL string, cfg videosummary.Config, onQueue
 }
 
 func (b *Bot) videoSummaryRuntimeConfig() (videosummary.Config, error) {
-	return b.scribeRuntimeConfig(true)
+	return b.scribeRuntimeConfig(b.videoSummaryConfig.WritesVaultNotes())
 }
 
 // scribeRuntimeConfig builds the Scribe client config. requireVault is false

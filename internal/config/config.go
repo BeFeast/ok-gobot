@@ -150,6 +150,24 @@ type VideoSummaryConfig struct {
 	// this skill pre-selected for the finished transcript. Empty keeps the
 	// previous per-kind behavior.
 	AudioSummarySkill string `mapstructure:"audio_summary_skill"`
+	// VaultNotes controls whether /video_summary writes the summary and
+	// transcript into the Obsidian vault. False leaves the vault untouched:
+	// the bot only submits the link to Scribe, replies with the result and
+	// hands the transcript off to HandoffChat. Unset means true.
+	VaultNotes *bool `mapstructure:"vault_notes"`
+	// HandoffChat receives a short "#scribe transcript <id>" message for each
+	// finished video when VaultNotes is false, so a separate service can
+	// file it. A contacts alias or a numeric chat ID; empty sends nothing.
+	HandoffChat string `mapstructure:"handoff_chat"`
+	// SummarySkill, when set and VaultNotes is false, runs an agent turn
+	// with this skill pre-selected for the finished video transcript.
+	SummarySkill string `mapstructure:"summary_skill"`
+}
+
+// WritesVaultNotes reports whether /video_summary writes notes into the
+// Obsidian vault. Unset keeps the historical behavior (true).
+func (c VideoSummaryConfig) WritesVaultNotes() bool {
+	return c.VaultNotes == nil || *c.VaultNotes
 }
 
 // YouTubeKaraokeConfig controls the native /youtube_karaoke workflow.
@@ -601,6 +619,8 @@ func Load() (*Config, error) {
 	v.SetDefault("video_summary.notes_dir", "Clippings/Videos")
 	v.SetDefault("video_summary.poll_interval", "5s")
 	v.SetDefault("video_summary.timeout", "2h")
+	v.SetDefault("video_summary.handoff_chat", "")
+	v.SetDefault("video_summary.summary_skill", "")
 	v.SetDefault("youtube_karaoke.base_url", "")
 	v.SetDefault("youtube_karaoke.api_token", "")
 	v.SetDefault("youtube_karaoke.output_dir", "~/.ok-gobot/youtube-karaoke")
@@ -787,6 +807,8 @@ func LoadFrom(configPath string) (*Config, error) {
 	v.SetDefault("video_summary.notes_dir", "Clippings/Videos")
 	v.SetDefault("video_summary.poll_interval", "5s")
 	v.SetDefault("video_summary.timeout", "2h")
+	v.SetDefault("video_summary.handoff_chat", "")
+	v.SetDefault("video_summary.summary_skill", "")
 	v.SetDefault("youtube_karaoke.base_url", "")
 	v.SetDefault("youtube_karaoke.api_token", "")
 	v.SetDefault("youtube_karaoke.output_dir", "~/.ok-gobot/youtube-karaoke")
@@ -1217,6 +1239,11 @@ func (c *Config) Save() error {
 	v.Set("video_summary.poll_interval", c.VideoSummary.PollInterval)
 	v.Set("video_summary.timeout", c.VideoSummary.Timeout)
 	v.Set("video_summary.audio_summary_skill", c.VideoSummary.AudioSummarySkill)
+	if c.VideoSummary.VaultNotes != nil {
+		v.Set("video_summary.vault_notes", *c.VideoSummary.VaultNotes)
+	}
+	v.Set("video_summary.handoff_chat", c.VideoSummary.HandoffChat)
+	v.Set("video_summary.summary_skill", c.VideoSummary.SummarySkill)
 	v.Set("youtube_karaoke.base_url", c.YouTubeKaraoke.BaseURL)
 	v.Set("youtube_karaoke.api_token", c.YouTubeKaraoke.APIToken)
 	v.Set("youtube_karaoke.output_dir", c.YouTubeKaraoke.OutputDir)

@@ -590,6 +590,21 @@ single source of truth for configuration keys, types, defaults, and descriptions
           "type": "string",
           "default": "",
           "description": "Skill to run for audio attachments. When set, voice notes, audio messages and audio/* documents are uploaded to Scribe and the finished transcript id is handed to an agent turn with this skill pre-selected. Empty keeps the default per-kind handling."
+        },
+        "vault_notes": {
+          "type": "boolean",
+          "default": true,
+          "description": "Write the video summary and transcript into the Obsidian vault. False leaves the vault untouched: the bot submits the link to Scribe, replies with the result and hands the transcript off to handoff_chat."
+        },
+        "handoff_chat": {
+          "type": "string",
+          "default": "",
+          "description": "With vault_notes false: contacts alias or numeric chat ID that receives a plain-text '#scribe transcript <id>' message for each finished video. Empty sends nothing."
+        },
+        "summary_skill": {
+          "type": "string",
+          "default": "",
+          "description": "With vault_notes false: skill to run for the finished video transcript (for example one that publishes a summary page). Empty replies with the Scribe link only."
         }
       }
     },

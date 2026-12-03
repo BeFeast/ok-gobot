@@ -113,6 +113,11 @@ video_summary:
   # the finished transcript (e.g. a skill that publishes a summary page).
   # Empty keeps the default handling (STT for voice, no pipeline for audio).
   audio_summary_skill: ""
+  # false: never write the video into the vault; submit to Scribe, reply, and
+  # post "#scribe transcript <id>" to handoff_chat for a service to file.
+  vault_notes: true
+  handoff_chat: ""     # contacts alias or chat ID (only with vault_notes: false)
+  summary_skill: ""    # skill run for the transcript (only with vault_notes: false)
 
 # Native Karaoke service adapter (/youtube_karaoke <youtube_url>)
 youtube_karaoke:
