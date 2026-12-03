@@ -14,6 +14,7 @@ import (
 	"ok-gobot/internal/bootstrap"
 	"ok-gobot/internal/browser"
 	"ok-gobot/internal/gmailtriage"
+	"ok-gobot/internal/t3pager"
 	"ok-gobot/internal/tessera"
 )
 
@@ -258,6 +259,7 @@ type Config struct {
 	Skills         SkillsConfig         `mapstructure:"skills"`
 	Tessera        tessera.Config       `mapstructure:"tessera"`
 	GmailTriage    gmailtriage.Config   `mapstructure:"gmail_triage"`
+	T3Pager        t3pager.Config       `mapstructure:"t3_pager"`
 	Obsidian       ObsidianConfig       `mapstructure:"obsidian"`
 	VideoSummary   VideoSummaryConfig   `mapstructure:"video_summary"`
 	YouTubeKaraoke YouTubeKaraokeConfig `mapstructure:"youtube_karaoke"`
@@ -734,6 +736,8 @@ func Load() (*Config, error) {
 	cfg.Artifacts.Roots = expandPaths(cfg.Artifacts.Roots)
 	cfg.Tessera.TokenFile = expandPath(cfg.Tessera.TokenFile)
 	cfg.GmailTriage.GogBinary = expandPath(cfg.GmailTriage.GogBinary)
+	cfg.T3Pager.TokenFile = expandPath(cfg.T3Pager.TokenFile)
+	cfg.T3Pager.NotifyTokenFile = expandPath(cfg.T3Pager.NotifyTokenFile)
 	cfg.Obsidian.VaultDir = expandPath(cfg.Obsidian.VaultDir)
 	cfg.VideoSummary.VaultDir = expandPath(cfg.VideoSummary.VaultDir)
 	if cfg.Obsidian.VaultDir == "" {
@@ -904,6 +908,8 @@ func LoadFrom(configPath string) (*Config, error) {
 	cfg.Artifacts.Roots = expandPaths(cfg.Artifacts.Roots)
 	cfg.Tessera.TokenFile = expandPath(cfg.Tessera.TokenFile)
 	cfg.GmailTriage.GogBinary = expandPath(cfg.GmailTriage.GogBinary)
+	cfg.T3Pager.TokenFile = expandPath(cfg.T3Pager.TokenFile)
+	cfg.T3Pager.NotifyTokenFile = expandPath(cfg.T3Pager.NotifyTokenFile)
 	cfg.Obsidian.VaultDir = expandPath(cfg.Obsidian.VaultDir)
 	cfg.VideoSummary.VaultDir = expandPath(cfg.VideoSummary.VaultDir)
 	if cfg.Obsidian.VaultDir == "" {
@@ -937,6 +943,9 @@ func (c *Config) Validate() error {
 		return err
 	}
 	if _, err := c.GmailTriage.Resolve(); err != nil {
+		return err
+	}
+	if _, err := c.T3Pager.Resolve(); err != nil {
 		return err
 	}
 	// Check Telegram token
@@ -1238,6 +1247,7 @@ func (c *Config) Save() error {
 	v.Set("tessera.routes", c.Tessera.Routes)
 	v.Set("tessera.poll_seconds", c.Tessera.PollSeconds)
 	v.Set("gmail_triage", c.GmailTriage)
+	v.Set("t3_pager", c.T3Pager)
 	v.Set("video_summary.scribe_url", c.VideoSummary.ScribeURL)
 	v.Set("video_summary.api_token", c.VideoSummary.APIToken)
 	v.Set("video_summary.summary_prompt", c.VideoSummary.SummaryPrompt)

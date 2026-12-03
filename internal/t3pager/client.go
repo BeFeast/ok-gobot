@@ -1,0 +1,307 @@
+package t3pager
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/gobwas/ws"
+	"github.com/gobwas/ws/wsutil"
+	"github.com/google/uuid"
+)
+
+const (
+	httpTimeout       = 20 * time.Second
+	dispatchTimeout   = 15 * time.Second
+	maxSnapshotBytes  = 64 << 20
+	streamIdleTimeout = 90 * time.Second
+	pingInterval      = 30 * time.Second
+	protocolHeader    = "x-t3-orchestration-protocol"
+)
+
+// T3 is the T3 server surface the pager uses.
+type T3 interface {
+	// SubscribeShell streams shell events until ctx ends or the stream breaks.
+	SubscribeShell(ctx context.Context, onEvent func(ShellEvent)) error
+	// Request reads the questions and state of one runtime request.
+	Request(ctx context.Context, threadID, requestID string) (RequestDetail, error)
+	// Respond answers a pending user-input request.
+	Respond(ctx context.Context, threadID, requestID string, answers map[string]any) error
+	// Message queues a message into a thread (it never interrupts a run).
+	Message(ctx context.Context, threadID, text, key string) error
+}
+
+// Client talks to a T3 server over HTTP and its WebSocket RPC.
+type Client struct {
+	base  string
+	token string
+	http  *http.Client
+}
+
+// NewClient builds a client. The token is sent only as a bearer header.
+func NewClient(base, token string) *Client {
+	return &Client{
+		base:  strings.TrimRight(base, "/"),
+		token: token,
+		http: &http.Client{
+			Timeout: httpTimeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return errors.New("unexpected redirect from T3")
+			},
+		},
+	}
+}
+
+func (c *Client) get(ctx context.Context, path string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+path, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.token)
+	req.Header.Set(protocolHeader, "2")
+	req.Header.Set("Accept", "application/json")
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("T3 GET failed: %w", scrub(err))
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("T3 GET %s: HTTP %d", strings.SplitN(path, "?", 2)[0], resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxSnapshotBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxSnapshotBytes {
+		return nil, errors.New("T3 response too large")
+	}
+	return data, nil
+}
+
+// Request implements T3.
+func (c *Client) Request(ctx context.Context, threadID, requestID string) (RequestDetail, error) {
+	data, err := c.get(ctx, "/api/orchestration/threads/"+url.PathEscape(threadID)+"/bounded")
+	if err != nil {
+		return RequestDetail{}, err
+	}
+	return parseRequestDetail(data, threadID, requestID)
+}
+
+func (c *Client) wsURL() (string, error) {
+	u, err := url.Parse(c.base)
+	if err != nil {
+		return "", err
+	}
+	switch u.Scheme {
+	case "http":
+		u.Scheme = "ws"
+	case "https":
+		u.Scheme = "wss"
+	default:
+		return "", errors.New("T3 URL must be http(s)")
+	}
+	u.Path = strings.TrimRight(u.Path, "/") + "/ws"
+	u.RawQuery = "orchestrationProtocol=2"
+	return u.String(), nil
+}
+
+func (c *Client) dial(ctx context.Context) (net.Conn, error) {
+	target, err := c.wsURL()
+	if err != nil {
+		return nil, err
+	}
+	d := ws.Dialer{
+		Header:  ws.HandshakeHeaderHTTP(http.Header{"Authorization": {"Bearer " + c.token}}),
+		Timeout: httpTimeout,
+	}
+	conn, _, _, err := d.Dial(ctx, target)
+	if err != nil {
+		return nil, fmt.Errorf("T3 WebSocket connect failed: %w", scrub(err))
+	}
+	return conn, nil
+}
+
+func writeJSON(conn net.Conn, v any) error {
+	data, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	return wsutil.WriteClientText(conn, data)
+}
+
+func rpcRequest(id, tag string, payload any) map[string]any {
+	return map[string]any{"_tag": "Request", "id": id, "tag": tag, "headers": []any{}, "payload": payload}
+}
+
+// SubscribeShell implements T3.
+func (c *Client) SubscribeShell(ctx context.Context, onEvent func(ShellEvent)) error {
+	conn, err := c.dial(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	defer stop()
+
+	id := uuid.NewString()
+	if err := writeJSON(conn, rpcRequest(id, "orchestration.subscribeShell", map[string]any{})); err != nil {
+		return err
+	}
+	pingErr := make(chan error, 1)
+	pingCtx, cancelPing := context.WithCancel(ctx)
+	defer cancelPing()
+	go func() {
+		t := time.NewTicker(pingInterval)
+		defer t.Stop()
+		for {
+			select {
+			case <-pingCtx.Done():
+				return
+			case <-t.C:
+				if err := writeJSON(conn, map[string]string{"_tag": "Ping"}); err != nil {
+					pingErr <- err
+					return
+				}
+			}
+		}
+	}()
+	for {
+		_ = conn.SetReadDeadline(time.Now().Add(streamIdleTimeout))
+		data, _, err := wsutil.ReadServerData(conn)
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			select {
+			case perr := <-pingErr:
+				return fmt.Errorf("T3 stream ping: %w", perr)
+			default:
+			}
+			return fmt.Errorf("T3 stream read: %w", scrub(err))
+		}
+		envs, err := decodeEnvelopes(data)
+		if err != nil {
+			return fmt.Errorf("T3 stream decode: %w", err)
+		}
+		for _, env := range envs {
+			switch env.Tag {
+			case "Ping":
+				if err := writeJSON(conn, map[string]string{"_tag": "Pong"}); err != nil {
+					return err
+				}
+			case "Chunk":
+				if env.RequestID != id {
+					continue
+				}
+				for _, raw := range env.Values {
+					var ev ShellEvent
+					if err := json.Unmarshal(raw, &ev); err != nil {
+						continue // unknown event shape: skip, keep the stream
+					}
+					onEvent(ev)
+				}
+			case "Exit":
+				if env.RequestID == id {
+					return errors.New("T3 closed the shell stream")
+				}
+			}
+		}
+	}
+}
+
+// dispatch sends one orchestration command and waits for its receipt.
+func (c *Client) dispatch(ctx context.Context, payload map[string]any) error {
+	ctx, cancel := context.WithTimeout(ctx, dispatchTimeout)
+	defer cancel()
+	conn, err := c.dial(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	defer stop()
+	id, _ := payload["commandId"].(string)
+	if err := writeJSON(conn, rpcRequest(id, "orchestration.dispatchCommand", payload)); err != nil {
+		return err
+	}
+	for {
+		data, _, err := wsutil.ReadServerData(conn)
+		if err != nil {
+			if ctx.Err() != nil {
+				return errors.New("T3 dispatch receipt timed out")
+			}
+			return fmt.Errorf("T3 dispatch read: %w", scrub(err))
+		}
+		envs, err := decodeEnvelopes(data)
+		if err != nil {
+			return err
+		}
+		for _, env := range envs {
+			if env.Tag == "Ping" {
+				_ = writeJSON(conn, map[string]string{"_tag": "Pong"})
+				continue
+			}
+			if env.Tag != "Exit" || env.RequestID != id {
+				continue
+			}
+			if env.Exit == nil || env.Exit.Tag != "Success" {
+				return ErrRejected
+			}
+			return nil
+		}
+	}
+}
+
+// ErrRejected means T3 refused the command, typically because the request
+// is no longer pending.
+var ErrRejected = errors.New("T3 rejected the command")
+
+// Respond implements T3.
+func (c *Client) Respond(ctx context.Context, threadID, requestID string, answers map[string]any) error {
+	return c.dispatch(ctx, map[string]any{
+		"type":      "runtime-request.respond",
+		"commandId": uuid.NewString(),
+		"threadId":  threadID,
+		"requestId": requestID,
+		"answers":   answers,
+	})
+}
+
+var messageNamespace = uuid.MustParse("0b1e0f6c-6f1c-4d0e-9a59-6b1a3c2f7d10")
+
+// Message implements T3. key makes retries idempotent: the same key always
+// yields the same command and message IDs.
+func (c *Client) Message(ctx context.Context, threadID, text, key string) error {
+	if key == "" {
+		key = uuid.NewString()
+	}
+	return c.dispatch(ctx, map[string]any{
+		"type":           "message.dispatch",
+		"createdBy":      "agent",
+		"creationSource": "provider",
+		"senderThreadId": threadID,
+		"threadId":       threadID,
+		"commandId":      uuid.NewSHA1(messageNamespace, []byte("t3pager:command:"+key)).String(),
+		"messageId":      uuid.NewSHA1(messageNamespace, []byte("t3pager:message:"+key)).String(),
+		"text":           text,
+		"attachments":    []any{},
+		"dispatchMode":   map[string]string{"type": "queue_after_active"},
+	})
+}
+
+// scrub drops URL details (which never carry the token, but may carry hosts)
+// from transport errors.
+func scrub(err error) error {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		return ue.Err
+	}
+	return err
+}
