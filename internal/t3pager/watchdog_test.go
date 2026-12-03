@@ -222,6 +222,13 @@ func TestWatchdogKeywordFallback(t *testing.T) {
 	if len(h.tg.sent) != 1 || !strings.Contains(h.tg.sent[0].Text, "нажми кнопку питания") {
 		t.Fatalf("fallback ask: %+v", h.tg.sent)
 	}
+	// The same prose ask in the next run, owner silent: not paged again.
+	h.t3.runs["mcp:a|r2"] = []string{"Готово.\n\nЧто от тебя: нажми кнопку питания на Beam."}
+	h.update(idleThread("mcp:a", "A", "r2", h.now))
+	h.advance(4 * time.Minute)
+	if len(h.tg.sent) != 1 {
+		t.Fatalf("keyword ask paged twice: %d", len(h.tg.sent))
+	}
 	if v := keywordVerdict("Что дальше, от тебя ничего не нужно: агент добивает."); v.Kind != "promise" {
 		t.Fatalf("no-ask promise: %+v", v)
 	}

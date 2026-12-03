@@ -132,7 +132,12 @@ func (s *Service) watchdogTick(ctx context.Context) {
 			if c.t.Busy() || now.Sub(c.idleSince) < s.cfg.StallAfter {
 				continue
 			}
-			s.handleStall(ctx, c.t, st, now)
+			// Model calls earlier in this pass take time: act only on the live state.
+			t, ok := s.current(c.t.ID, st.RunID)
+			if !ok || t.Busy() {
+				continue
+			}
+			s.handleStall(ctx, t, st, now)
 		case StopNudged:
 			// The nudge did not even start a run: the thread is still at the
 			// same stop.
@@ -143,7 +148,11 @@ func (s *Service) watchdogTick(ctx context.Context) {
 			if c.t.Busy() || now.Sub(idle) < s.cfg.StallAfter {
 				continue
 			}
-			s.escalate(c.t, st, StopNudged, fmt.Sprintf("Пнул его в %s, но он не начал работу.", st.NudgedAt.In(s.cfg.Location).Format("15:04")))
+			t, ok := s.current(c.t.ID, st.RunID)
+			if !ok || t.Busy() {
+				continue
+			}
+			s.escalate(t, st, StopNudged, fmt.Sprintf("Пнул его в %s, но он не начал работу.", st.NudgedAt.In(s.cfg.Location).Format("15:04")))
 		}
 	}
 	if err := s.store.PruneStops(now.Add(-stopRetention)); err != nil {
@@ -196,6 +205,9 @@ func (s *Service) checkStop(ctx context.Context, t Thread, st Stop) {
 		st.Ask = short(oneLine(v.Ask), maxAskText)
 		if st.Ask == "" {
 			st.Ask = short(oneLine(texts[len(texts)-1]), maxAskText)
+		}
+		if prevAsk != "" && strings.EqualFold(oneLine(st.Ask), oneLine(prevAsk)) {
+			v.Same = true // the keyword path cannot compare asks itself
 		}
 		if v.Same && prevAsk != "" {
 			st.Ask = prevAsk
