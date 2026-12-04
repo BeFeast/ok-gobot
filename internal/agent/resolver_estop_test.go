@@ -39,6 +39,7 @@ func (noopCronScheduler) AddExecJob(string, string, int64, int) (int64, error) {
 func (noopCronScheduler) RemoveJob(int64) error                                { return nil }
 func (noopCronScheduler) ToggleJob(int64, bool) error                          { return nil }
 func (noopCronScheduler) ListJobs() ([]storage.CronJob, error)                 { return nil, nil }
+func (noopCronScheduler) ListAllJobs() ([]storage.CronJob, error)              { return nil, nil }
 func (noopCronScheduler) GetNextRun(int64) (time.Time, error)                  { return time.Time{}, nil }
 
 func TestRunResolverBuildToolRegistry_PreservesEstopForJobToolAllowlist(t *testing.T) {
