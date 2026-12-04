@@ -79,6 +79,11 @@ func numericHostLabel(label string) bool {
 	return label != "" && strings.Trim(label, "0123456789") == ""
 }
 
+func isLoopbackTarget(host string) bool {
+	addr, _ := netip.ParseAddr(host)
+	return host == "localhost" || addr.Unmap().IsLoopback()
+}
+
 // publicTargetAddrs checks all answers before allowing any connection. HTTP
 // dials use the returned IPs directly, without another DNS lookup.
 func publicTargetAddrs(ctx context.Context, host string) ([]netip.Addr, error) {

@@ -383,6 +383,10 @@ func CheckNetworkTarget(toolName, rawURL string, policy *CapabilityPolicy) *Tool
 }
 
 func checkNetworkTarget(ctx context.Context, toolName, rawURL string, policy *CapabilityPolicy) *ToolDenial {
+	return checkNetworkTargetWithLoopback(ctx, toolName, rawURL, policy, false)
+}
+
+func checkNetworkTargetWithLoopback(ctx context.Context, toolName, rawURL string, policy *CapabilityPolicy, allowLoopback bool) *ToolDenial {
 	host, err := httpTargetHost(rawURL)
 	if err != nil {
 		return &ToolDenial{ToolName: toolName, Family: "network", Reason: err.Error(), Remediation: "Provide a valid http/https URL."}
@@ -395,7 +399,7 @@ func checkNetworkTarget(ctx context.Context, toolName, rawURL string, policy *Ca
 			Remediation: "Ask the operator to add this host to network_allowlist in the capability policy.",
 		}
 	}
-	if policy == nil || !policy.AllowInternalNetworks {
+	if (policy == nil || !policy.AllowInternalNetworks) && !(allowLoopback && isLoopbackTarget(host)) {
 		if _, err := publicTargetAddrs(ctx, host); err != nil {
 			return &ToolDenial{ToolName: toolName, Family: "network", Reason: err.Error(), Remediation: "Use a resolvable public host."}
 		}
@@ -429,6 +433,10 @@ func browserTaskAllowlistDenial() *ToolDenial {
 // When allowInternal is true, the IP check is skipped (matching the behaviour
 // of AllowInternalNetworks in CapabilityPolicy).
 func SSRFSafeTransport(allowInternal bool) *http.Transport {
+	return ssrfSafeTransport(allowInternal, false)
+}
+
+func ssrfSafeTransport(allowInternal, allowLoopback bool) *http.Transport {
 	dialer := &net.Dialer{Timeout: 10 * time.Second}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
@@ -441,6 +449,28 @@ func SSRFSafeTransport(allowInternal bool) *http.Transport {
 			host, err := strictNetworkHost(host)
 			if err != nil {
 				return nil, err
+			}
+			if allowLoopback && isLoopbackTarget(host) {
+				if host != "localhost" {
+					return dialer.DialContext(ctx, network, net.JoinHostPort(host, port))
+				}
+				// Dial resolved loopback IPs directly, including an IPv4 fallback
+				// when localhost resolves to IPv6 but the dev server is IPv4-only.
+				ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+				if err != nil {
+					return nil, err
+				}
+				lastErr := fmt.Errorf("localhost resolved to no loopback addresses")
+				for _, ip := range ips {
+					if ip.Unmap().IsLoopback() {
+						conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+						if err == nil {
+							return conn, nil
+						}
+						lastErr = err
+					}
+				}
+				return nil, lastErr
 			}
 			ips, err := publicTargetAddrs(ctx, host)
 			if err != nil {
@@ -491,7 +521,8 @@ func (g *networkPolicyGuard) checkExecArgs(args []string) *ToolDenial {
 			}
 		}
 	case "frontend_verify":
-		if len(args) > 0 {
+		// FrontendVerifyTool validates URLs after resolving the browser profile.
+		if _, handlesTarget := g.tool.(*FrontendVerifyTool); !handlesTarget && len(args) > 0 {
 			return CheckNetworkTarget(name, args[0], g.policy)
 		}
 	case "search":
@@ -550,8 +581,8 @@ func (g *networkPolicyGuardWithJSON) checkJSONParams(params map[string]string) *
 			}
 		}
 	case "frontend_verify":
-		if u := params["url"]; u != "" {
-			return CheckNetworkTarget(name, u, g.policy)
+		if _, handlesTarget := g.tool.(*FrontendVerifyTool); !handlesTarget && params["url"] != "" {
+			return CheckNetworkTarget(name, params["url"], g.policy)
 		}
 	case "browser_task":
 		// browser_task delegates to a subagent that uses browser; the task is

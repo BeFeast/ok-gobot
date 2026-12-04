@@ -16,6 +16,24 @@ import (
 	"ok-gobot/internal/memory"
 )
 
+func TestAppSkipsOptionalServersOnTokenFailure(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "control-token"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{
+		ConfigPath: filepath.Join(dir, "config.yaml"),
+		Control:    config.ControlConfig{Enabled: true},
+		Memory:     config.MemoryConfig{MCP: config.MemoryMCPConfig{Enabled: true}},
+	}
+	app := New(cfg, nil)
+	app.startControlServer(t.Context())
+	app.startMemoryMCP(t.Context())
+	if app.controlServer != nil || app.memoryMCP != nil {
+		t.Fatal("optional servers must be skipped when their tokens are unavailable")
+	}
+}
+
 func TestAppMemoryQMDStatusUsesDiagnosticsForMissingIndex(t *testing.T) {
 	t.Parallel()
 	cfg := newAppQMDTestConfig(t)

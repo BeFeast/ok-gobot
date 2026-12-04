@@ -16,6 +16,17 @@ func TestBrowserLandingChecksReportedURL(t *testing.T) {
 	}
 }
 
+func TestBrowserLandingAllowsInternalErrorPage(t *testing.T) {
+	for _, rawURL := range []string{"about:blank", "chrome-error://chromewebdata/"} {
+		if err := checkBrowserLocation(t.Context(), rawURL); err != nil {
+			t.Errorf("landing on %s: %v", rawURL, err)
+		}
+		if err := checkBrowserURL(t.Context(), rawURL, nil); err == nil {
+			t.Errorf("direct navigation to %s was allowed", rawURL)
+		}
+	}
+}
+
 func TestNetworkTargetDenials(t *testing.T) {
 	for _, host := range []string{
 		"2130706433", "127.1", "127.0.1", "0x7f000001", "0x7F.1", "017700000001", "0177.0.0.1", "127.0.00.1",

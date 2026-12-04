@@ -13,6 +13,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/chromedp/cdproto/cdp"
+	"github.com/chromedp/cdproto/target"
 	"github.com/chromedp/chromedp"
 	"ok-gobot/internal/browser"
 	"ok-gobot/internal/logger"
@@ -521,27 +523,51 @@ func (b *browserSession) navigate(ctx context.Context, navURL string) (string, e
 		return fmt.Sprintf("Navigated to %s", navURL), nil
 	}
 
-	href, textLen, inspectErr := inspectNavigatedPage(tabCtx)
-	if inspectErr == nil && href != "" {
+	if !errors.Is(navErr, context.DeadlineExceeded) {
+		return navigateOutcome(navURL, navErr, "", 0, nil)
+	}
+
+	href, inspectErr := browserTabURL(tabCtx)
+	var text string
+	if inspectErr == nil {
 		if err := checkBrowserLocation(ctx, href); err != nil {
 			return "", err
 		}
+		if !strings.HasPrefix(href, "chrome-error://") {
+			text, inspectErr = readPageText(tabCtx)
+		}
 	}
-	return navigateOutcome(navURL, navErr, href, textLen, inspectErr)
+	return navigateOutcome(navURL, navErr, href, len(text), inspectErr)
 }
 
 func checkBrowserTab(ctx, tabCtx context.Context) error {
-	locationCtx, cancel := context.WithTimeout(tabCtx, pageTextTimeout)
-	defer cancel()
-	var href string
-	if err := chromedp.Run(locationCtx, chromedp.Location(&href)); err != nil {
-		return fmt.Errorf("cannot verify browser page URL: %w", err)
+	href, err := browserTabURL(tabCtx)
+	if err != nil {
+		return err
 	}
 	return checkBrowserLocation(ctx, href)
 }
 
+func browserTabURL(tabCtx context.Context) (string, error) {
+	locationCtx, cancel := context.WithTimeout(tabCtx, pageTextTimeout)
+	defer cancel()
+	var href string
+	if err := chromedp.Run(locationCtx, chromedp.ActionFunc(func(ctx context.Context) error {
+		tab := chromedp.FromContext(ctx)
+		info, err := target.GetTargetInfo().WithTargetID(tab.Target.TargetID).Do(cdp.WithExecutor(ctx, tab.Browser))
+		if err != nil {
+			return err
+		}
+		href = info.URL
+		return nil
+	})); err != nil {
+		return "", fmt.Errorf("cannot verify browser page URL: %w", err)
+	}
+	return href, nil
+}
+
 func checkBrowserLocation(ctx context.Context, href string) error {
-	if href == "about:blank" {
+	if href == "about:blank" || strings.HasPrefix(href, "chrome-error://") {
 		return nil
 	}
 	return checkBrowserURL(ctx, href, NetworkPolicyFromContext(ctx))
@@ -553,24 +579,6 @@ func (b *browserSession) checkedTab(ctx context.Context) (context.Context, error
 		return nil, err
 	}
 	return tabCtx, checkBrowserTab(ctx, tabCtx)
-}
-
-func inspectNavigatedPage(tabCtx context.Context) (string, int, error) {
-	ctx, cancel := context.WithTimeout(tabCtx, pageTextTimeout)
-	defer cancel()
-	var info struct {
-		Href    string `json:"href"`
-		TextLen int    `json:"textLen"`
-	}
-	js := `(() => {
-		const root = document.body || document.documentElement;
-		const t = (root && root.innerText) || '';
-		return {href: String(location.href || ''), textLen: String(t).length};
-	})()`
-	if err := chromedp.Run(ctx, chromedp.Evaluate(js, &info)); err != nil {
-		return "", 0, err
-	}
-	return info.Href, info.TextLen, nil
 }
 
 func navigateOutcome(requested string, navErr error, href string, textLen int, inspectErr error) (string, error) {
@@ -592,7 +600,7 @@ func isLoadedDocumentURL(href string) bool {
 		return false
 	}
 	lower := strings.ToLower(trimmed)
-	return lower != "about:blank" && !strings.HasPrefix(lower, "chrome://")
+	return lower != "about:blank" && !strings.HasPrefix(lower, "chrome://") && !strings.HasPrefix(lower, "chrome-error://")
 }
 
 func (b *browserSession) snapshot(ctx context.Context) (string, error) {

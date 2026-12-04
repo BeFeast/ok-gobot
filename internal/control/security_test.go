@@ -115,10 +115,19 @@ func TestControlTokenFile(t *testing.T) {
 	if read, err := ResolveToken("", configPath, false); err != nil || read != token {
 		t.Fatalf("read generated token: %v", err)
 	}
-	if err := os.Chmod(filepath.Join(dir, "control-token"), 0644); err != nil {
+	tokenPath := filepath.Join(dir, "control-token")
+	if err := os.Chmod(tokenPath, 0o400); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ResolveToken("", configPath, true); err == nil {
-		t.Fatal("accepted a world-readable token file")
+	if read, err := ResolveToken("", configPath, true); err != nil || read != token {
+		t.Fatalf("read owner-only token: %v", err)
+	}
+	for _, mode := range []os.FileMode{0o640, 0o644} {
+		if err := os.Chmod(tokenPath, mode); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ResolveToken("", configPath, true); err == nil {
+			t.Errorf("accepted a token file with mode %04o", mode)
+		}
 	}
 }

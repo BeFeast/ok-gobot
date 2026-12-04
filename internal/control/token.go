@@ -44,8 +44,8 @@ func readToken(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if !info.Mode().IsRegular() || info.Mode().Perm() != 0600 {
-		return "", fmt.Errorf("control token sidecar must be a regular file with mode 0600")
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 {
+		return "", fmt.Errorf("control token sidecar must be a regular file with no group or other permissions")
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
