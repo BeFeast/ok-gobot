@@ -136,6 +136,10 @@ func (c *HermesClient) CompleteStreamWithTools(ctx context.Context, messages []C
 			}
 
 			if chunk.Done {
+				if chunk.FinishReason == "incomplete" {
+					ch <- chunk
+					return
+				}
 				break
 			}
 		}

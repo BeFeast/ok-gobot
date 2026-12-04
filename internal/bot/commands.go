@@ -263,12 +263,12 @@ func (b *Bot) handleNoteCommand(c telebot.Context) error {
 	return c.Send("📝 Quick note saved.")
 }
 
-// handleStopCommand stops the current AI run via the runtime hub.
+// handleStopCommand stops active AI runs in the chat via the runtime hub.
 func (b *Bot) handleStopCommand(c telebot.Context) error {
 	sessionKey := sessionKeyForChat(c.Chat())
 
 	if b.hub.CancelChat(sessionKey, c.Chat().ID) {
-		return c.Send("🛑 Stopped current run.")
+		return c.Send("🛑 Stopped active work in this chat.")
 	}
 	return c.Send("ℹ️ No active run to stop.")
 }

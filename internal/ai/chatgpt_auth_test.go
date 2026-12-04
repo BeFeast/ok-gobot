@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"os"
 	"path/filepath"
 	"strings"
@@ -289,7 +290,15 @@ func TestChatGPTRetriesOnceAfterUnauthorized(t *testing.T) {
 		return nil
 	}
 
-	got, err := client.Complete(context.Background(), []Message{{Role: "user", Content: "hello"}})
+	var reused atomic.Bool
+	ctx := httptrace.WithClientTrace(context.Background(), &httptrace.ClientTrace{
+		GotConn: func(info httptrace.GotConnInfo) {
+			if info.Reused {
+				reused.Store(true)
+			}
+		},
+	})
+	got, err := client.Complete(ctx, []Message{{Role: "user", Content: "hello"}})
 	if err != nil {
 		t.Fatalf("Complete() error = %v", err)
 	}
@@ -298,6 +307,9 @@ func TestChatGPTRetriesOnceAfterUnauthorized(t *testing.T) {
 	}
 	if requests.Load() != 2 || refreshCalls.Load() != 1 {
 		t.Fatalf("requests=%d refreshes=%d", requests.Load(), refreshCalls.Load())
+	}
+	if !reused.Load() {
+		t.Fatal("retry did not reuse the connection after the 401 response")
 	}
 }
 

@@ -74,7 +74,7 @@ func TestTelegramSideQueryDeadlineAndStop(t *testing.T) {
 				if err := testBot.handleStopCommand(command); err != nil {
 					t.Fatal(err)
 				}
-				if len(command.sent) != 1 || !strings.Contains(command.sent[0], "Stopped current run") {
+				if len(command.sent) != 1 || !strings.Contains(command.sent[0], "Stopped active work in this chat") {
 					t.Fatalf("stop response = %v", command.sent)
 				}
 			}

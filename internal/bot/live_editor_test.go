@@ -28,7 +28,7 @@ func TestLiveStreamEditor_InitialFormat(t *testing.T) {
 
 func TestLiveStreamEditorReportsWaitingForModelOutput(t *testing.T) {
 	editor := newTestLiveEditor()
-	editor.lastModelOutput = time.Now().Add(-modelSilenceThreshold - time.Second)
+	editor.lastActivity = time.Now().Add(-modelSilenceThreshold - time.Second)
 	if text := editor.formatLocked(); !strings.Contains(text, "no model output for") || !strings.Contains(text, "/stop") {
 		t.Fatalf("silent header = %q", text)
 	}
@@ -37,6 +37,35 @@ func TestLiveStreamEditorReportsWaitingForModelOutput(t *testing.T) {
 	defer editor.mu.Unlock()
 	if text := editor.formatLocked(); strings.Contains(text, "no model output for") || !strings.Contains(text, "answer") {
 		t.Fatalf("header after new output = %q", text)
+	}
+}
+
+func TestLiveStreamEditorDoesNotReportModelSilenceDuringToolWork(t *testing.T) {
+	for _, tool := range []string{"host_task", "browser_task"} {
+		t.Run(tool, func(t *testing.T) {
+			editor := newTestLiveEditor()
+			defer editor.Stop()
+			header := func(ageActivity bool) string {
+				editor.mu.Lock()
+				defer editor.mu.Unlock()
+				if ageActivity {
+					editor.lastActivity = time.Now().Add(-modelSilenceThreshold - time.Second)
+				}
+				return strings.SplitN(editor.formatLocked(), "\n", 2)[0]
+			}
+
+			editor.OnToolEvent(agent.ToolEvent{Type: agent.ToolEventStarted, ToolName: tool})
+			if text := header(true); strings.Contains(text, "no model output for") {
+				t.Fatalf("waiting header during tool work: %q", text)
+			}
+			editor.OnToolEvent(agent.ToolEvent{Type: agent.ToolEventFinished, ToolName: tool})
+			if text := header(false); strings.Contains(text, "no model output for") {
+				t.Fatalf("waiting header immediately after tool completion: %q", text)
+			}
+			if text := header(true); !strings.Contains(text, "no model output for") {
+				t.Fatalf("missing waiting header after tool completion and prolonged silence: %q", text)
+			}
+		})
 	}
 }
 

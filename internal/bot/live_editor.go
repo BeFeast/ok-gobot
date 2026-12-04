@@ -32,22 +32,26 @@ type toolStatusLine struct {
 	denyReason string // short reason shown inline, e.g. "estop active"
 }
 
+func (line toolStatusLine) finished() bool {
+	return line.done || line.failed || line.denied
+}
+
 type LiveStreamEditor struct {
 	bot *telebot.Bot
 	msg *telebot.Message
 
-	mu              sync.Mutex
-	toolLines       []toolStatusLine
-	content         strings.Builder
-	lastEdit        time.Time
-	lastModelOutput time.Time
-	lastEditLen     int // content length at last edit
-	pendingTokens   int // token-appends since last edit
-	pending         bool
-	stopped         bool
-	frame           int            // spinner frame for the running header
-	stopCh          chan struct{}  // closed by Stop; ends the spinner ticker
-	editWG          sync.WaitGroup // tracks in-flight Telegram edits for StopAndDrain
+	mu            sync.Mutex
+	toolLines     []toolStatusLine
+	content       strings.Builder
+	lastEdit      time.Time
+	lastActivity  time.Time
+	lastEditLen   int // content length at last edit
+	pendingTokens int // token-appends since last edit
+	pending       bool
+	stopped       bool
+	frame         int            // spinner frame for the running header
+	stopCh        chan struct{}  // closed by Stop; ends the spinner ticker
+	editWG        sync.WaitGroup // tracks in-flight Telegram edits for StopAndDrain
 }
 
 // spinnerInterval advances the running-header spinner. It is intentionally
@@ -59,10 +63,10 @@ const modelSilenceThreshold = 30 * time.Second
 // NewLiveStreamEditor creates a LiveStreamEditor that updates msg as the run progresses.
 func NewLiveStreamEditor(bot *telebot.Bot, msg *telebot.Message) *LiveStreamEditor {
 	e := &LiveStreamEditor{
-		bot:             bot,
-		msg:             msg,
-		stopCh:          make(chan struct{}),
-		lastModelOutput: time.Now(),
+		bot:          bot,
+		msg:          msg,
+		stopCh:       make(chan struct{}),
+		lastActivity: time.Now(),
 	}
 	go e.animate()
 	return e
@@ -97,10 +101,12 @@ func (e *LiveStreamEditor) OnToolEvent(event agent.ToolEvent) {
 	e.mu.Lock()
 	switch event.Type {
 	case agent.ToolEventStarted:
+		e.lastActivity = time.Now()
 		e.toolLines = append(e.toolLines, toolStatusLine{name: event.ToolName})
 	case agent.ToolEventFinished:
+		e.lastActivity = time.Now()
 		for i := len(e.toolLines) - 1; i >= 0; i-- {
-			if e.toolLines[i].name == event.ToolName && !e.toolLines[i].done && !e.toolLines[i].failed && !e.toolLines[i].denied {
+			if e.toolLines[i].name == event.ToolName && !e.toolLines[i].finished() {
 				if event.Denial != nil {
 					e.toolLines[i].denied = true
 					e.toolLines[i].denyReason = event.Denial.Reason
@@ -125,7 +131,7 @@ func (e *LiveStreamEditor) OnToolEvent(event agent.ToolEvent) {
 func (e *LiveStreamEditor) AppendDelta(delta string) {
 	e.mu.Lock()
 	if delta != "" {
-		e.lastModelOutput = time.Now()
+		e.lastActivity = time.Now()
 	}
 	e.content.WriteString(delta)
 	e.pendingTokens++
@@ -189,7 +195,7 @@ func (e *LiveStreamEditor) HasAny() bool {
 // Must be called with e.mu held.
 func (e *LiveStreamEditor) formatLocked() string {
 	header := runningHeader(e.frame)
-	if silent := time.Since(e.lastModelOutput); !e.lastModelOutput.IsZero() && silent >= modelSilenceThreshold {
+	if silent := time.Since(e.lastActivity); !e.lastActivity.IsZero() && silent >= modelSilenceThreshold && !e.hasRunningToolLocked() {
 		header = fmt.Sprintf("⏳ Waiting — no model output for %d s. Use /stop to cancel.", silent/time.Second)
 	}
 	statusPart := e.formatStatusLocked()
@@ -209,6 +215,15 @@ func (e *LiveStreamEditor) formatLocked() string {
 		return header
 	}
 	return header + "\n\n" + body
+}
+
+func (e *LiveStreamEditor) hasRunningToolLocked() bool {
+	for _, line := range e.toolLines {
+		if !line.finished() {
+			return true
+		}
+	}
+	return false
 }
 
 // formatStatusLocked formats the tool status lines.
