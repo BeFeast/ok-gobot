@@ -55,6 +55,9 @@ type Options struct {
 	// JobSpec timeout chain (opts.Timeout > manifest > tier > fallback),
 	// letting schedulers keep their own default without pre-resolving tiers.
 	FallbackTimeout time.Duration
+	// ExecAllowed grants the run host-command tools (agent.RunRequest
+	// ExecAllowed). Callers set it only for the operator's private chat.
+	ExecAllowed bool
 }
 
 // BuildTask combines the role manifest prompt with the operator's input.
@@ -167,6 +170,7 @@ func AgentJobRunner(hub AgentSubmitter, m *role.Manifest, input string, opts Opt
 			OnDeltaReset: opts.OnDeltaReset,
 			Job:          &budget,
 			MemoryScope:  memScope,
+			ExecAllowed:  opts.ExecAllowed,
 		})
 
 		select {

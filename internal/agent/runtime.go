@@ -109,6 +109,12 @@ type RunRequest struct {
 	// pass recall results as untrusted context.
 	PreUserSystemNotes []string
 	MemoryScope        memory.RecallContext
+	// ExecAllowed grants the host-command tools (local, exec, ssh, host_task,
+	// frontend_verify) and cron jobs of type exec. The transport sets it only
+	// for the operator: admin_id in a private chat. Workers started from
+	// inside a run inherit the parent's value through the run context.
+	// Default false.
+	ExecAllowed bool
 }
 
 // runSlot holds the state of a single active run.
@@ -197,7 +203,7 @@ func (h *RuntimeHub) Submit(req RunRequest) <-chan RunEvent {
 		}
 		recallCtx = &memoryScope
 	}
-	components, err := h.resolver.resolve(req.Context, req.ChatID, overrides, job, recallCtx, req.IsSubagent)
+	components, err := h.resolver.resolve(req.Context, req.ChatID, overrides, job, recallCtx, req.ExecAllowed, req.IsSubagent)
 	if err != nil {
 		events <- RunEvent{Type: RunEventError, Err: err}
 		close(events)
@@ -256,6 +262,7 @@ func (h *RuntimeHub) Submit(req RunRequest) <-chan RunEvent {
 				Context:     context.Background(),
 				IsSubagent:  true,
 				MemoryScope: timeoutSubagentMemoryScope(req),
+				ExecAllowed: req.ExecAllowed,
 			})
 
 			return fmt.Sprintf("❳ Tool '%s' exceeded %s — moved to subagent. You'll get a notification when it finishes.", toolName, DefaultToolTimeout)
@@ -277,6 +284,9 @@ func (h *RuntimeHub) Submit(req RunRequest) <-chan RunEvent {
 	} else {
 		ctx, cancel = context.WithCancel(req.Context)
 	}
+	// Tool calls run under this context; workers they start read the
+	// permission back from it (SubmitAndWait).
+	ctx = WithExecAllowed(ctx, req.ExecAllowed)
 	slot := &runSlot{cancel: cancel}
 
 	h.mu.Lock()
@@ -411,6 +421,8 @@ func (h *RuntimeHub) IsActive(key SessionKey) bool {
 
 // SubmitAndWait spawns a subagent run and blocks until it completes or times out.
 // Implements the SubagentSubmitter interface used by browser_task tool.
+// The worker gets the host-command permission carried by ctx, i.e. that of
+// the run whose tool call started it.
 func (h *RuntimeHub) SubmitAndWait(ctx context.Context, chatID int64, task string, job delegation.Job) (string, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -420,12 +432,13 @@ func (h *RuntimeHub) SubmitAndWait(ctx context.Context, chatID int64, task strin
 	subKey := SessionKey(fmt.Sprintf("subagent:%d:%d", chatID, time.Now().UnixNano()))
 
 	events := h.Submit(RunRequest{
-		SessionKey: subKey,
-		ChatID:     chatID,
-		Content:    task,
-		Context:    ctx,
-		Job:        &job,
-		IsSubagent: true,
+		SessionKey:  subKey,
+		ChatID:      chatID,
+		Content:     task,
+		Context:     ctx,
+		Job:         &job,
+		IsSubagent:  true,
+		ExecAllowed: ExecAllowedFromContext(ctx),
 	})
 
 	select {

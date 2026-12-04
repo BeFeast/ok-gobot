@@ -26,14 +26,45 @@ type CronScheduler interface {
 type CronTool struct {
 	scheduler CronScheduler
 	chatID    int64 // Current chat context
+	// execJobs allows jobs of type exec, which run a shell command on every
+	// tick. Off by default: the run resolver turns it on only for the
+	// operator's runs whose profile keeps the shell capability.
+	execJobs bool
 }
 
-// NewCronTool creates a new cron tool
+// NewCronTool creates a new cron tool. It refuses jobs of type exec until
+// WithExecJobs(true) is applied.
 func NewCronTool(scheduler CronScheduler, chatID int64) *CronTool {
 	return &CronTool{
 		scheduler: scheduler,
 		chatID:    chatID,
 	}
+}
+
+// WithExecJobs returns a copy of the tool that accepts (true) or refuses
+// (false) jobs of type exec.
+func (c *CronTool) WithExecJobs(allowed bool) *CronTool {
+	cp := *c
+	cp.execJobs = allowed
+	return &cp
+}
+
+// ErrCronExecNotAllowed is returned for `cron add --type exec` in a run that
+// may not run host commands.
+var ErrCronExecNotAllowed = fmt.Errorf("cron jobs of type exec run shell commands and are available only to the bot operator in a private chat with a shell-enabled profile; schedule an llm job instead")
+
+// AsCronTool unwraps registry decorators until a CronTool is found.
+func AsCronTool(tool Tool) (*CronTool, bool) {
+	unwrapped := tool
+	for {
+		wrapped, ok := unwrapped.(interface{ Unwrap() Tool })
+		if !ok {
+			break
+		}
+		unwrapped = wrapped.Unwrap()
+	}
+	ct, ok := unwrapped.(*CronTool)
+	return ct, ok
 }
 
 func (c *CronTool) Name() string {
@@ -146,6 +177,10 @@ func (c *CronTool) addJob(args []string) (string, error) {
 	fields := strings.Fields(expression)
 	if len(fields) == 5 {
 		expression = "0 " + expression
+	}
+
+	if jobType == "exec" && !c.execJobs {
+		return "", ErrCronExecNotAllowed
 	}
 
 	if c.scheduler == nil {

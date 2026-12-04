@@ -253,7 +253,7 @@ func (b *Bot) processViaHubWithContent(
 	// Run the bounded pre-reply Active Memory recall step. The result is
 	// always non-nil; on disabled/skipped/timeout/no-results we fall through
 	// to the main run with no injected context. Errors never block the reply.
-	userID := senderIDFromMessage(delivery.Message)
+	userID := turnSenderID(delivery.Message, delivery.Chat)
 	preNotes, activeMemDiag := b.runActiveMemoryRecall(ctx, sessionKey, chatID, userID, content, history)
 	if activeMemDiag != "" {
 		b.maybeSendVerboseDiagnostic(chatID, delivery.Chat, activeMemDiag)
@@ -291,6 +291,9 @@ func (b *Bot) processViaHubWithContent(
 		},
 		PreUserSystemNotes: preNotes,
 		MemoryScope:        b.memoryRecallContext(chatID, userID, string(delivery.Chat.Type), sessionKey),
+		// Group turns stay non-operator: the debouncer and the steer/collect
+		// queues merge texts per chat, so a group turn has no single sender.
+		ExecAllowed: b.operatorPrivateChat(userID, string(delivery.Chat.Type)),
 	}
 	events := b.hub.Submit(req)
 

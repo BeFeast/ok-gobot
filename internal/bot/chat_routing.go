@@ -123,6 +123,7 @@ func (b *Bot) startTaskRun(chat *telebot.Chat, chatID int64, req agent.SubagentS
 			Job:         &job,
 			IsSubagent:  true,
 			MemoryScope: b.memoryRecallContext(chatID, 0, string(chat.Type), subKey),
+			ExecAllowed: req.ExecAllowed,
 		})
 
 		// Heartbeat: refresh the placeholder with elapsed time so a long run

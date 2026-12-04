@@ -38,7 +38,7 @@ func TestBuildToolRegistry_ExecIsSubagentOnly(t *testing.T) {
 	}
 	profile := &AgentProfile{}
 
-	main := resolver.buildToolRegistry(123, profile, false, nil)
+	main := resolver.buildToolRegistry(123, profile, false, nil, true)
 	if execLaneHasTool(main, "exec") {
 		t.Error("main agent must not have exec (SOUL.md: no exec in main session)")
 	}
@@ -46,7 +46,7 @@ func TestBuildToolRegistry_ExecIsSubagentOnly(t *testing.T) {
 		t.Error("main agent must have host_task to delegate host operations")
 	}
 
-	sub := resolver.buildToolRegistry(123, profile, true, nil)
+	sub := resolver.buildToolRegistry(123, profile, true, nil, true)
 	if !execLaneHasTool(sub, "exec") {
 		t.Error("sub-agent must have exec")
 	}

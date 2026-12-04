@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/robfig/cron/v3"
@@ -51,6 +52,11 @@ type Scheduler struct {
 	// stopDone is closed when the latest Stop has finished waiting for
 	// running jobs; concurrent Stop calls wait on it too.
 	stopDone chan struct{}
+	// execAllowedForChat reports whether a job of this chat may run host
+	// commands: exec rows fire and role runs get host-command tools only
+	// when it returns true. Nil denies. It is read without s.mu, so a job
+	// firing while Stop holds the lock cannot block on it.
+	execAllowedForChat atomic.Pointer[func(chatID int64) bool]
 }
 
 // NewScheduler creates a new cron scheduler.
@@ -142,6 +148,22 @@ func (s *Scheduler) SetRoleAgentSubmitter(sub rolejob.AgentSubmitter) {
 	s.mu.Lock()
 	s.roleAgentSubmitter = sub
 	s.mu.Unlock()
+}
+
+// SetExecAllowedForChat wires the rule that decides whether a chat's jobs may
+// run host commands: exec rows fire and role runs get host-command tools only
+// for chats it accepts. Nil (the default) denies everywhere.
+func (s *Scheduler) SetExecAllowedForChat(fn func(chatID int64) bool) {
+	if fn == nil {
+		s.execAllowedForChat.Store(nil)
+		return
+	}
+	s.execAllowedForChat.Store(&fn)
+}
+
+func (s *Scheduler) execAllowed(chatID int64) bool {
+	fn := s.execAllowedForChat.Load()
+	return fn != nil && (*fn)(chatID)
 }
 
 // SetWorkerSelector wires cost-tier resolution for scheduled role jobs.
@@ -261,6 +283,13 @@ func (s *Scheduler) scheduleJobLocked(job storage.CronJob) error {
 	}
 
 	entryID, err := s.cron.AddFunc(job.Expression, func() {
+		// Rows of type exec run a shell command. They may have been stored
+		// before the operator-only rule existed, so check at every fire,
+		// on both the durable and the legacy path.
+		if jobCopy.Type == "exec" && !s.execAllowed(jobCopy.ChatID) {
+			log.Printf("cron job %d (exec) skipped: exec jobs run only for the operator's chat", jobCopy.ID)
+			return
+		}
 		log.Printf("Executing cron job %d (type=%s): %s", jobCopy.ID, jobCopy.Type, jobCopy.Task)
 
 		if s.jobService != nil {
@@ -355,6 +384,7 @@ func (s *Scheduler) fireRoleDurable(cronJob storage.CronJob, timeout time.Durati
 		ChatID:        cronJob.ChatID,
 		ArtifactRoots: artifactRoots,
 		Selector:      s.getWorkerSelector(),
+		ExecAllowed:   s.execAllowed(cronJob.ChatID),
 	}
 	// Timeout precedence lives in rolejob.JobSpec (explicit > manifest >
 	// tier > fallback). The scheduler only distinguishes an explicit cron
