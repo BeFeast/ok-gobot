@@ -955,7 +955,10 @@ func (s *Service) flushQueued(now time.Time) {
 		return
 	}
 	for _, p := range pages {
-		if uncapped(p.Level) {
+		switch {
+		case p.Level == LevelAsk || p.Level == LevelStall:
+			s.sendWatchdogPage(p) // retries stay inside the noise budget
+		case uncapped(p.Level):
 			s.sendPages([]Page{p})
 		}
 	}

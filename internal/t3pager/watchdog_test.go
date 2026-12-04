@@ -413,3 +413,26 @@ func TestWatchdogOnlyLimitsToListedThreads(t *testing.T) {
 		t.Fatalf("watchdog_only: %v", v.prompts)
 	}
 }
+
+func TestWatchdogRetryRespectsBudget(t *testing.T) {
+	h := newHarness(t)
+	v := &verdicts{replies: []string{
+		`{"kind":"ask","blocking":true,"ask_type":"action","ask":"Сыграй тест A."}`,
+		`{"kind":"ask","blocking":true,"ask_type":"action","ask":"Сыграй тест B."}`,
+	}}
+	h.watchdogService(t, v.complete)
+	h.tg.failOn[1] = true // the first send fails and stays queued
+	h.t3.runs["mcp:a|r1"] = []string{"Сыграй тест A."}
+	h.snapshot(idleThread("mcp:a", "A", "r1", h.now))
+	h.advance(4 * time.Minute)
+	if len(h.tg.sent) != 0 {
+		t.Fatalf("first send should have failed")
+	}
+	h.t3.runs["mcp:a|r2"] = []string{"Сыграй тест B."}
+	h.update(idleThread("mcp:a", "A", "r2", h.now))
+	h.advance(4 * time.Minute) // B is sent; A's retry must now be held
+	h.advance(time.Minute)
+	if len(h.tg.sent) != 1 {
+		t.Fatalf("retry bypassed the per-thread budget: %d sent", len(h.tg.sent))
+	}
+}
