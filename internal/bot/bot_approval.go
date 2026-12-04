@@ -1,6 +1,7 @@
 package bot
 
 import (
+	"encoding/json"
 	"fmt"
 	"log"
 	"runtime"
@@ -44,10 +45,8 @@ func (b *Bot) wireLocalCommandApproval() {
 	b.setApprovalFuncOnLocalCommand(localCmd)
 }
 
-// wireExecTool wires the deny-by-default exec tool to the operator approval
-// gate and the job_events audit sink. Non-allowlisted commands request
-// approval via Telegram inline buttons; allowlisted read-only commands run
-// immediately (handled inside ExecTool).
+// wireExecTool wires the exec tool to the job_events audit sink and the host
+// snapshotter. exec has no approval gate: every command runs immediately.
 func (b *Bot) wireExecTool() {
 	execToolRaw, ok := b.toolRegistry.Get("exec")
 	if !ok {
@@ -59,8 +58,10 @@ func (b *Bot) wireExecTool() {
 		log.Println("Warning: exec tool is not an *ExecTool")
 		return
 	}
-	// Yolo: no approval gate. Safety = estop kill switch + per-run workspace
-	// snapshot (btrfs + restic) + per-command file backup + audit.
+	// Yolo: no approval gate. Safety = estop kill switch + best-effort per-run
+	// workspace snapshot (btrfs + restic, when the host has that layout) +
+	// per-command file backup + audit. The snapshot outcome is reported on every
+	// mutating command and recorded in job_events.
 	execTool.AuditSink = execAuditSink{bot: b}
 	execTool.Snapshotter = tools.NewRunSnapshotter()
 }
@@ -70,7 +71,7 @@ func (b *Bot) wireExecTool() {
 // reaches the database. Best-effort: failures are logged, never propagated.
 type execAuditSink struct{ bot *Bot }
 
-func (s execAuditSink) RecordExec(chatID int64, command string, exitCode int, dur time.Duration, backup string) {
+func (s execAuditSink) RecordExec(chatID int64, command string, exitCode int, dur time.Duration, backup, snapshot string) {
 	if s.bot == nil || chatID == 0 {
 		return
 	}
@@ -82,7 +83,7 @@ func (s execAuditSink) RecordExec(chatID int64, command string, exitCode int, du
 	if exitCode != 0 {
 		status = "nonzero"
 	}
-	payload := fmt.Sprintf(`{"rc":%d,"dur_ms":%d,"status":%q,"backup":%q}`, exitCode, dur.Milliseconds(), status, backup)
+	payload := execEventPayload(exitCode, dur, status, backup, snapshot)
 	if err := s.bot.store.AddJobEvent(storage.JobEvent{
 		JobID:     handle.JobID,
 		EventType: evidence.EventCommand,
@@ -91,6 +92,22 @@ func (s execAuditSink) RecordExec(chatID int64, command string, exitCode int, du
 	}); err != nil {
 		log.Printf("[exec] warning: failed to record job event: %v", err)
 	}
+}
+
+// execEventPayload builds the job_events payload for one exec command,
+// including the run's snapshot outcome (id, FAILED, none or readonly).
+func execEventPayload(exitCode int, dur time.Duration, status, backup, snapshot string) string {
+	b, err := json.Marshal(struct {
+		RC       int    `json:"rc"`
+		DurMS    int64  `json:"dur_ms"`
+		Status   string `json:"status"`
+		Backup   string `json:"backup"`
+		Snapshot string `json:"snapshot"`
+	}{exitCode, dur.Milliseconds(), status, backup, snapshot})
+	if err != nil {
+		return "{}"
+	}
+	return string(b)
 }
 
 // setApprovalFuncOnLocalCommand sets the approval function on a LocalCommand instance.

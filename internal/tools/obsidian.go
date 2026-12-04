@@ -99,23 +99,19 @@ func (o *ObsidianTool) resolveVaultPath(relativePath string) (string, error) {
 	}
 	fullPath := filepath.Join(o.VaultPath, relativePath)
 
-	resolvedVault, err := filepath.EvalSymlinks(o.VaultPath)
+	resolvedVault, err := resolveExistingPrefix(o.VaultPath)
 	if err != nil {
-		resolvedVault = o.VaultPath
+		return "", fmt.Errorf("cannot resolve vault path: %w", err)
 	}
 
-	// For existing paths, resolve symlinks; for new paths, resolve parent.
-	resolvedPath, err := filepath.EvalSymlinks(fullPath)
+	// Resolve the longest existing ancestor and append the missing components,
+	// so a symlink followed by not-yet-existing directories is caught too.
+	resolvedPath, err := resolveExistingPrefix(fullPath)
 	if err != nil {
-		parent, pErr := filepath.EvalSymlinks(filepath.Dir(fullPath))
-		if pErr != nil {
-			parent = filepath.Dir(fullPath)
-		}
-		resolvedPath = filepath.Join(parent, filepath.Base(fullPath))
+		return "", fmt.Errorf("path cannot be resolved safely: %w", err)
 	}
 
-	rootWithSep := resolvedVault + string(os.PathSeparator)
-	if resolvedPath != resolvedVault && !strings.HasPrefix(resolvedPath, rootWithSep) {
+	if !pathWithin(resolvedPath, resolvedVault) {
 		return "", fmt.Errorf("path resolves outside vault")
 	}
 	return fullPath, nil
@@ -163,12 +159,6 @@ func (o *ObsidianTool) WriteNote(relativePath string, content string) error {
 		fullPath += ".md"
 	}
 
-	// Ensure directory exists
-	dir := filepath.Dir(fullPath)
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return fmt.Errorf("failed to create directory: %w", err)
-	}
-
 	// Markdown notes receive creation frontmatter; explicit non-Markdown files
 	// such as routing YAML are written byte-for-byte.
 	if strings.EqualFold(filepath.Ext(fullPath), ".md") && !strings.HasPrefix(content, "---") {
@@ -177,7 +167,12 @@ func (o *ObsidianTool) WriteNote(relativePath string, content string) error {
 		content = frontmatter + content
 	}
 
-	return os.WriteFile(fullPath, []byte(content), 0644)
+	// Write through os.Root at the vault so a symlink cannot redirect the
+	// directory creation or the write outside the vault.
+	if err := writeFileInRoot(o.VaultPath, fullPath, []byte(content), 0755, 0644); err != nil {
+		return fmt.Errorf("failed to write note: %w", err)
+	}
+	return nil
 }
 
 // layoutContract marks a vault whose top-level folders are fixed by a

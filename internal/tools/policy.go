@@ -6,7 +6,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -293,12 +292,21 @@ func (g *filePolicyGuard) check(args []string) *ToolDenial {
 	return nil
 }
 
-// isPathInRoots reports whether the given absolute path falls under any of the roots.
+// isPathInRoots reports whether the given absolute path falls under any of the
+// roots after symlinks are resolved (longest existing ancestor plus the missing
+// components), so a symlink inside a root cannot point the path elsewhere. A
+// path that cannot be resolved safely is outside every root.
 func isPathInRoots(path string, roots []string) bool {
-	cleanPath := filepath.Clean(path)
+	resolvedPath, err := resolveExistingPrefix(path)
+	if err != nil {
+		return false
+	}
 	for _, root := range roots {
-		cleanRoot := filepath.Clean(root)
-		if cleanPath == cleanRoot || strings.HasPrefix(cleanPath, cleanRoot+string(os.PathSeparator)) {
+		resolvedRoot, err := resolveExistingPrefix(root)
+		if err != nil {
+			continue
+		}
+		if pathWithin(resolvedPath, resolvedRoot) {
 			return true
 		}
 	}

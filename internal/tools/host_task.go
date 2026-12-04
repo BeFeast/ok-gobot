@@ -3,6 +3,7 @@ package tools
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"ok-gobot/internal/delegation"
@@ -14,12 +15,18 @@ import (
 // tool (yolo — commands run immediately, no approval). This mirrors browser_task,
 // but for mutating host work rather than read-only browsing.
 //
-// Before the worker runs, a restic snapshot of the agent's workspaces is taken so
-// the whole task can be reverted at file granularity; the snapshot id is handed to
-// the worker so it can name the restore point in its report.
+// Before building the worker prompt, the tool probes the host snapshot backends
+// (btrfs, restic). With no usable backend the prompt warns the worker that
+// changes are not revertible; with one, it names the covered roots and states
+// that /etc, packages and units are not covered. The snapshot itself is taken by
+// exec before the first state-changing command, and its outcome is reported in
+// every exec status line (snapshot=<id|FAILED|none>).
 type HostTaskTool struct {
 	submitter SubagentSubmitter
 	chatID    int64
+	// probe reports which snapshot backends are usable. Nil means the host
+	// layout probe (NewRunSnapshotter().Probe).
+	probe func() SnapshotCoverage
 }
 
 func NewHostTaskTool(submitter SubagentSubmitter, chatID int64) *HostTaskTool {
@@ -35,9 +42,10 @@ func (t *HostTaskTool) OwnsTimeout() bool { return true }
 func (t *HostTaskTool) Description() string {
 	return "Spawn a host-operations worker to carry out a task on the machine: install packages, " +
 		"edit configuration files, restart services, run smoke tests, and record evidence. Commands " +
-		"run immediately (no approval). A snapshot of the workspaces is taken before the first " +
-		"state-changing command so the task is revertable. Use this to actually perform host " +
-		"operations instead of writing a runbook and stopping."
+		"run immediately (no approval). Reverting is NOT guaranteed: a workspace snapshot is attempted " +
+		"only when the host has a snapshot backend, it never covers /etc, installed packages or " +
+		"systemd units, and per-command backups cover only existing files named in the command. " +
+		"Use this to actually perform host operations instead of writing a runbook and stopping."
 }
 
 func (t *HostTaskTool) Execute(ctx context.Context, args ...string) (string, error) {
@@ -60,29 +68,17 @@ func (t *HostTaskTool) run(ctx context.Context, task string) (string, error) {
 		return "", fmt.Errorf("subagent submitter not configured")
 	}
 
-	prompt := fmt.Sprintf(`You are a host-operations worker on this machine. Complete the task below and report exactly what you did with evidence.
-
-TASK: %s
-
-REVERT SAFETY: the exec tool takes an automatic snapshot of the workspaces before your first state-changing command, so this whole task can be reverted.
-
-HOW YOU WORK:
-- Use the exec tool to run shell commands on the host. Commands run immediately — there is no approval step.
-- Prefer the smallest, most reversible step. exec snapshots the workspaces before your first change and also backs up each existing file a command overwrites.
-- After a change, run a smoke test and verify the result yourself (rc=0 and a real check) before claiming success.
-- Never send private code, credentials, or personal data to third-party services.
-- If you record evidence in a note, use the obsidian tool.
-
-RULES:
-- Do NOT claim a step succeeded without live verification.
-- Report failures honestly with the command output.
-- Return a concise summary: what changed, what was verified (with rc/output), and how to revert if needed.`, task)
+	probe := t.probe
+	if probe == nil {
+		probe = NewRunSnapshotter().Probe
+	}
+	prompt := buildHostTaskPrompt(task, probe())
 
 	job := delegation.Job{
 		MaxToolCalls: 60,
 		MaxDuration:  15 * time.Minute,
 		OutputFormat: delegation.OutputFormatText,
-		OutputSchema: `Return a concise report: what changed, what was verified (with rc/output), and how to revert.`,
+		OutputSchema: `Return a concise report: what changed, what was verified (with rc/output), the snapshot= value exec reported, and which backups exist. Do not describe restore steps for anything that was not backed up.`,
 		MemoryPolicy: delegation.MemoryPolicyReadOnly,
 		ToolAllowlist: []string{
 			"exec",
@@ -112,4 +108,36 @@ func (t *HostTaskTool) GetSchema() map[string]interface{} {
 		},
 		"required": []string{"task"},
 	}
+}
+
+// buildHostTaskPrompt renders the worker prompt. The revert section depends on
+// the probed snapshot coverage so the worker is never promised a restore point
+// that does not exist.
+func buildHostTaskPrompt(task string, cov SnapshotCoverage) string {
+	var revert string
+	if cov.Available() {
+		revert = fmt.Sprintf(`REVERT SAFETY (partial): exec attempts a snapshot (%s) before your first state-changing command. It covers only these directories:
+%s
+It does NOT cover /etc, installed packages, systemd units or anything else outside those directories. The exec status line reports snapshot=<id|FAILED|none>; if it is FAILED or none, nothing was snapshotted. Before changing anything outside the covered directories, copy it yourself with cp -a and never rm -rf a directory without a backup.`,
+			strings.Join(cov.Backends, ", "), "- "+strings.Join(cov.Roots, "\n- "))
+	} else {
+		revert = `WARNING — NO SNAPSHOT: this host has no snapshot backend, so your changes are NOT revertible. Before editing a file, copy it with cp -a (for example cp -a file file.bak-<timestamp>). Never rm -rf a directory without first making a backup copy of it.`
+	}
+	return fmt.Sprintf(`You are a host-operations worker on this machine. Complete the task below and report exactly what you did with evidence.
+
+TASK: %s
+
+%s
+
+HOW YOU WORK:
+- Use the exec tool to run shell commands on the host. Commands run immediately — there is no approval step.
+- Prefer the smallest, most reversible step. exec copies existing regular files that a command names literally; it does not copy directories or paths behind globs or variables.
+- After a change, run a smoke test and verify the result yourself (rc=0 and a real check) before claiming success.
+- Never send private code, credentials, or personal data to third-party services.
+- If you record evidence in a note, use the obsidian tool.
+
+RULES:
+- Do NOT claim a step succeeded without live verification.
+- Report failures honestly with the command output.
+- Return a concise summary: what changed, what was verified (with rc/output), the snapshot= value exec reported, and which backups exist. Describe how to revert only from backups or snapshot ids that exec actually reported; never invent restore steps.`, task, revert)
 }

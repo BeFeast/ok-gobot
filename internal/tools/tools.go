@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -246,13 +248,16 @@ func (f *FileTool) Write(path string, content string) error {
 		_ = f.VersionSaveFunc(fullPath) // best-effort; don't fail the write on versioning errors
 	}
 
-	// Ensure directory exists
-	dir := filepath.Dir(fullPath)
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return err
+	if f.BasePath == "" {
+		dir := filepath.Dir(fullPath)
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			return err
+		}
+		return os.WriteFile(fullPath, []byte(content), 0644)
 	}
-
-	return os.WriteFile(fullPath, []byte(content), 0644)
+	// Write through os.Root so a symlink inside the workspace cannot redirect
+	// the directory creation or the write outside it.
+	return writeFileInRoot(f.BasePath, fullPath, []byte(content), 0755, 0644)
 }
 
 // resolvePath resolves a path against the workspace root with traversal protection.
@@ -282,28 +287,24 @@ func resolvePath(workspaceRoot, path string) (string, error) {
 		return "", fmt.Errorf("path %q is outside allowed directory %q", path, workspaceRoot)
 	}
 
-	// Then resolve symlinks to catch symlink-based escapes.
-	// Only resolve if the target (or its parent for new files) actually exists.
+	// Then resolve symlinks to catch symlink-based escapes: the longest
+	// existing ancestor is resolved and the missing components appended, so
+	// link/newdir/file is caught too. Any other resolution error fails closed.
 	resolvedRoot, err := filepath.EvalSymlinks(cleanRoot)
 	if err != nil {
-		// Root doesn't exist — skip symlink check.
-		return fullPath, nil
-	}
-
-	resolvedPath, err := filepath.EvalSymlinks(fullPath)
-	if err != nil {
-		// File may not exist yet — resolve the parent directory.
-		parentDir := filepath.Dir(fullPath)
-		resolvedParent, parentErr := filepath.EvalSymlinks(parentDir)
-		if parentErr != nil {
-			// Parent doesn't exist either — skip symlink check.
+		if errors.Is(err, fs.ErrNotExist) {
+			// Root doesn't exist yet: nothing inside it can be a symlink.
 			return fullPath, nil
 		}
-		resolvedPath = filepath.Join(resolvedParent, filepath.Base(fullPath))
+		return "", fmt.Errorf("cannot resolve allowed directory %q: %w", workspaceRoot, err)
 	}
 
-	resolvedRootWithSep := resolvedRoot + string(os.PathSeparator)
-	if resolvedPath != resolvedRoot && !strings.HasPrefix(resolvedPath, resolvedRootWithSep) {
+	resolvedPath, err := resolveExistingPrefix(fullPath)
+	if err != nil {
+		return "", fmt.Errorf("path %q cannot be resolved safely: %w", path, err)
+	}
+
+	if !pathWithin(resolvedPath, resolvedRoot) {
 		return "", fmt.Errorf("path %q resolves outside allowed directory %q (symlink escape)", path, workspaceRoot)
 	}
 
@@ -612,9 +613,8 @@ func LoadFromConfigWithOptions(basePath string, cfg *ToolsConfig) (*Registry, er
 	// Always register local command
 	registry.Register(&LocalCommand{})
 
-	// Register the exec tool (deny-by-default host shell). Its approval gate
-	// and audit sink are wired by the runtime (see bot.wireExecTool); until
-	// then non-allowlisted commands fail closed.
+	// Register the exec tool (host shell, no approval gate). Its audit sink
+	// and snapshotter are wired by the runtime (see bot.wireExecTool).
 	execHome, _ := os.UserHomeDir()
 	registry.Register(NewExecTool(execHome))
 

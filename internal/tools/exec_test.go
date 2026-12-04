@@ -180,15 +180,17 @@ func TestExecBindChatAttributesAudit(t *testing.T) {
 }
 
 type captureAuditSink struct {
-	chatID  int64
-	command string
-	backup  string
+	chatID    int64
+	command   string
+	backup    string
+	snapshots []string
 }
 
-func (c *captureAuditSink) RecordExec(chatID int64, command string, exitCode int, dur time.Duration, backup string) {
+func (c *captureAuditSink) RecordExec(chatID int64, command string, exitCode int, dur time.Duration, backup, snapshot string) {
 	c.chatID = chatID
 	c.command = command
 	c.backup = backup
+	c.snapshots = append(c.snapshots, snapshot)
 }
 
 const execTruncMarker = "bytes omitted from the middle"
