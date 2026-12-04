@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // Exec rows stored before the operator-only rule (or by any other path) must
@@ -63,5 +64,25 @@ func TestStoredExecJobFiresOnlyForOperatorChat(t *testing.T) {
 	fire(opID)
 	if exists(opMarker) {
 		t.Fatal("exec row ran with no exec rule configured")
+	}
+}
+
+// A job firing while Stop holds s.mu (Stop waits for running jobs) must not
+// block on the exec rule, or shutdown would hang.
+func TestExecRuleIsReadWithoutSchedulerLock(t *testing.T) {
+	sched := NewScheduler(nil, nil)
+	sched.SetExecAllowedForChat(func(chatID int64) bool { return chatID == 42 })
+
+	sched.mu.Lock()
+	defer sched.mu.Unlock()
+	done := make(chan bool, 1)
+	go func() { done <- sched.execAllowed(42) }()
+	select {
+	case got := <-done:
+		if !got {
+			t.Fatal("execAllowed(42) = false, want true")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("execAllowed blocked on the scheduler lock")
 	}
 }

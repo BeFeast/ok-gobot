@@ -369,6 +369,13 @@ func (a *App) Start(ctx context.Context) error {
 		}
 		return a.bot.RunCronTask(ctx, job.ChatID, job.Task, budget)
 	})
+	// Scheduled exec rows and role runs may run host commands only for the
+	// operator's chat, like interactive turns. Wired before Start so an
+	// operator's job due at startup is not refused.
+	adminID := a.config.Auth.AdminID
+	a.scheduler.SetExecAllowedForChat(func(chatID int64) bool {
+		return bot.ScheduledOperatorChat(adminID, chatID)
+	})
 	a.scheduler.SetNotifier(func(chatID int64, message string) {
 		if a.bot != nil {
 			a.bot.SendMessage(chatID, message) //nolint:errcheck
@@ -580,9 +587,6 @@ func (a *App) Start(ctx context.Context) error {
 		a.scheduler.SetRoleAgentSubmitter(a.bot.RoleAgentSubmitter())
 		a.scheduler.SetArtifactRoots(a.config.Artifacts.Roots)
 		a.scheduler.SetWorkerSelector(workerSelector)
-		// Scheduled exec rows and role runs may run host commands only
-		// for the operator's chat, like interactive turns.
-		a.scheduler.SetExecAllowedForChat(a.bot.ScheduledOperatorChat)
 	}
 
 	// Wire Active Memory pre-reply recall (DM-only, opt-in).

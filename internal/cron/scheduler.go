@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/robfig/cron/v3"
@@ -50,8 +51,9 @@ type Scheduler struct {
 	running            bool
 	// execAllowedForChat reports whether a job of this chat may run host
 	// commands: exec rows fire and role runs get host-command tools only
-	// when it returns true. Nil denies.
-	execAllowedForChat func(chatID int64) bool
+	// when it returns true. Nil denies. It is read without s.mu, so a job
+	// firing while Stop holds the lock cannot block on it.
+	execAllowedForChat atomic.Pointer[func(chatID int64) bool]
 }
 
 // NewScheduler creates a new cron scheduler.
@@ -149,16 +151,16 @@ func (s *Scheduler) SetRoleAgentSubmitter(sub rolejob.AgentSubmitter) {
 // run host commands: exec rows fire and role runs get host-command tools only
 // for chats it accepts. Nil (the default) denies everywhere.
 func (s *Scheduler) SetExecAllowedForChat(fn func(chatID int64) bool) {
-	s.mu.Lock()
-	s.execAllowedForChat = fn
-	s.mu.Unlock()
+	if fn == nil {
+		s.execAllowedForChat.Store(nil)
+		return
+	}
+	s.execAllowedForChat.Store(&fn)
 }
 
 func (s *Scheduler) execAllowed(chatID int64) bool {
-	s.mu.RLock()
-	fn := s.execAllowedForChat
-	s.mu.RUnlock()
-	return fn != nil && fn(chatID)
+	fn := s.execAllowedForChat.Load()
+	return fn != nil && (*fn)(chatID)
 }
 
 // SetWorkerSelector wires cost-tier resolution for scheduled role jobs.

@@ -81,7 +81,14 @@ func (b *Bot) OperatorChat(chatID int64) bool {
 // decides: the operator's private chat, or chat 0, whose rows only the
 // operator console (TUI) creates; Telegram chats never have ID 0.
 func (b *Bot) ScheduledOperatorChat(chatID int64) bool {
-	return chatID == 0 || b.OperatorChat(chatID)
+	return ScheduledOperatorChat(b.adminID, chatID)
+}
+
+// ScheduledOperatorChat is the rule behind Bot.ScheduledOperatorChat for
+// callers that have only the configured admin_id (the scheduler is wired
+// before the bot exists).
+func ScheduledOperatorChat(adminID, chatID int64) bool {
+	return chatID == 0 || (adminID != 0 && chatID == adminID)
 }
 
 // turnSenderID returns the Telegram user behind a turn. Queued turns
