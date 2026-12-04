@@ -55,7 +55,7 @@ func (v *verdicts) complete(_ context.Context, _, user string) (string, error) {
 
 func TestWatchdogPagesProseAskOnce(t *testing.T) {
 	h := newHarness(t)
-	v := &verdicts{replies: []string{`{"kind":"ask","ask_type":"action","ask":"Сыграй на пресетах LAT и напиши три точки, где слышна задержка."}`}}
+	v := &verdicts{replies: []string{`{"kind":"ask","blocking":true,"ask_type":"action","ask":"Сыграй на пресетах LAT и напиши три точки, где слышна задержка."}`}}
 	h.watchdogService(t, v.complete)
 	h.t3.runs["mcp:asgard|run3"] = []string{"Пресеты готовы.", "Что от тебя: играй на LAT +0…+22 и напиши три точки."}
 	h.snapshot(idleThread("mcp:asgard", "Тест задержки", "run3", h.now))
@@ -70,7 +70,7 @@ func TestWatchdogPagesProseAskOnce(t *testing.T) {
 	}
 	page := h.tg.sent[0]
 	if !strings.Contains(page.Text, "Нужен ты") || !strings.Contains(page.Text, "Сыграй на пресетах") ||
-		!strings.Contains(page.Text, "https://t3.test/env/mcp:asgard") || len(page.Rows) != 1 || len(page.Rows[0]) != 2 || page.Rows[0][0].Text != "Сделал" {
+		!strings.Contains(page.Text, "https://t3.test/env/mcp:asgard") || len(page.Rows) != 1 || len(page.Rows[0]) != 1 || page.Rows[0][0].Text != "Готово" {
 		t.Fatalf("page: %q rows=%d", page.Text, len(page.Rows))
 	}
 	if !strings.Contains(v.prompts[0], "Что от тебя: играй") {
@@ -90,7 +90,7 @@ func TestWatchdogPagesProseAskOnce(t *testing.T) {
 	}
 
 	// Same ask again in a later run without the owner writing: not paged again.
-	v.replies = []string{`{"kind":"ask","ask":"Сыграй и напиши точки.","same_as_previous":true}`}
+	v.replies = []string{`{"kind":"ask","blocking":true,"ask":"Сыграй и напиши точки.","same_as_previous":true}`}
 	h.t3.runs["mcp:asgard|run4"] = []string{"Жду три точки от тебя."}
 	h.update(idleThread("mcp:asgard", "Тест задержки", "run4", h.now))
 	h.advance(4 * time.Minute)
@@ -219,21 +219,17 @@ func TestWatchdogKeywordFallback(t *testing.T) {
 	h.t3.runs["mcp:a|r1"] = []string{"Готово.\n\nЧто от тебя: нажми кнопку питания на Beam."}
 	h.snapshot(idleThread("mcp:a", "A", "r1", h.now))
 	h.advance(4 * time.Minute)
-	if len(h.tg.sent) != 1 || !strings.Contains(h.tg.sent[0].Text, "нажми кнопку питания") {
-		t.Fatalf("fallback ask: %+v", h.tg.sent)
-	}
-	// The same prose ask in the next run, owner silent: not paged again.
-	h.t3.runs["mcp:a|r2"] = []string{"Готово.\n\nЧто от тебя: нажми кнопку питания на Beam."}
-	h.update(idleThread("mcp:a", "A", "r2", h.now))
-	h.advance(4 * time.Minute)
-	if len(h.tg.sent) != 1 {
-		t.Fatalf("keyword ask paged twice: %d", len(h.tg.sent))
+	if len(h.tg.sent) != 0 || len(h.t3.messages) != 0 {
+		t.Fatalf("keyword mode must not page or nudge asks: %+v %v", h.tg.sent, h.t3.messages)
 	}
 	if v := keywordVerdict("Что дальше, от тебя ничего не нужно: агент добивает."); v.Kind != "promise" {
 		t.Fatalf("no-ask promise: %+v", v)
 	}
 	if v := keywordVerdict("Готово, PR смержен."); v.Kind != "done" {
 		t.Fatalf("done: %+v", v)
+	}
+	if v := keywordVerdict("Не всё готово, продолжаю — сборка в работе."); v.Kind != "promise" {
+		t.Fatalf("negated finish: %+v", v)
 	}
 }
 
@@ -325,7 +321,7 @@ func TestWatchdogStoppedWithoutBlockerNudgesAtOnce(t *testing.T) {
 
 func TestWatchdogDecisionAskGetsYesNoButtons(t *testing.T) {
 	h := newHarness(t)
-	v := &verdicts{replies: []string{`{"kind":"ask","ask_type":"decision","ask":"Влить PR #3500 — DoH-фолбэк для updater? Review пройден."}`}}
+	v := &verdicts{replies: []string{`{"kind":"ask","blocking":true,"ask_type":"decision","options":["Влить","Не вливать"],"ask":"Влить PR #3500 — DoH-фолбэк для updater? Review пройден."}`}}
 	h.watchdogService(t, v.complete)
 	h.t3.runs["mcp:o|r1"] = []string{"PR #3500 готов. Поставь OLEG-OK a667a854, чтобы влить."}
 	h.snapshot(idleThread("mcp:o", "Okilum manager", "r1", h.now))
@@ -334,14 +330,86 @@ func TestWatchdogDecisionAskGetsYesNoButtons(t *testing.T) {
 		t.Fatalf("want one page, got %d", len(h.tg.sent))
 	}
 	row := h.tg.sent[0].Rows[0]
-	if len(row) != 3 || row[0].Text != "Да" || row[1].Text != "Нет" || row[2].Text != "Позже" {
+	if len(row) != 2 || row[0].Text != "Влить" || row[1].Text != "Не вливать" {
 		t.Fatalf("buttons: %+v", row)
 	}
 	if toast := h.press(row[0].Args); toast != "Отправлено в thread." || len(h.t3.messages) != 1 ||
-		!strings.Contains(h.t3.messages[0], "«Да»") || !strings.Contains(h.t3.messages[0], "Влить PR #3500") {
+		!strings.Contains(h.t3.messages[0], "«Влить»") || !strings.Contains(h.t3.messages[0], "Влить PR #3500") {
 		t.Fatalf("press: %q %v", toast, h.t3.messages)
 	}
 	if !strings.Contains(v.prompts[0], "OLEG-OK") {
 		t.Fatalf("prompt lacks the message")
+	}
+}
+
+func TestWatchdogNeverPagesConditionalOrNonBlocking(t *testing.T) {
+	h := newHarness(t)
+	v := &verdicts{replies: []string{
+		`{"kind":"ask","blocking":true,"ask_type":"action","ask":"Если телефон не видит Beam, выключи его, выдерни USB и подключи снова."}`,
+		`{"kind":"ask","blocking":false,"ask_type":"action","ask":"Проверь при случае звук."}`,
+	}}
+	h.watchdogService(t, v.complete)
+	h.t3.runs["mcp:k|r1"] = []string{"Если телефон не видит Beam, выключи его, выдерни USB, подожди 10 секунд и подключи снова."}
+	h.t3.runs["mcp:j|r1"] = []string{"Можешь при случае проверить звук."}
+	h.snapshot(idleThread("mcp:k", "Katana", "r1", h.now), idleThread("mcp:j", "J", "r1", h.now))
+	h.advance(4 * time.Minute)
+	if len(v.prompts) != 2 || len(h.tg.sent) != 0 || len(h.t3.messages) != 0 {
+		t.Fatalf("conditional or non-blocking text paged: prompts=%d sent=%+v msgs=%v", len(v.prompts), h.tg.sent, h.t3.messages)
+	}
+}
+
+func TestWatchdogNoiseBudget(t *testing.T) {
+	h := newHarness(t)
+	ask := `{"kind":"ask","blocking":true,"ask_type":"action","ask":"Сыграй тест %d."}`
+	v := &verdicts{}
+	for i := 0; i < 10; i++ {
+		v.replies = append(v.replies, strings.ReplaceAll(ask, "%d", string(rune('0'+i))))
+	}
+	h.watchdogService(t, v.complete)
+	// Two asks from one thread within an hour: the second is held.
+	h.t3.runs["mcp:a|r1"] = []string{"Сыграй тест 0."}
+	h.snapshot(idleThread("mcp:a", "A", "r1", h.now))
+	h.advance(4 * time.Minute)
+	h.t3.runs["mcp:a|r2"] = []string{"Сыграй тест 1."}
+	h.update(idleThread("mcp:a", "A", "r2", h.now))
+	h.advance(4 * time.Minute)
+	if len(h.tg.sent) != 1 {
+		t.Fatalf("per-thread hour cap: %d", len(h.tg.sent))
+	}
+	// Seven more threads: only the day cap (6) gets through overall.
+	for i := 0; i < 7; i++ {
+		id := "mcp:t" + string(rune('a'+i))
+		h.t3.runs[id+"|r1"] = []string{"Сыграй тест."}
+		h.update(idleThread(id, "T", "r1", h.now))
+	}
+	for i := 0; i < 3; i++ {
+		h.advance(4 * time.Minute)
+	}
+	if len(h.tg.sent) != 6 {
+		t.Fatalf("day cap: %d", len(h.tg.sent))
+	}
+	held, _ := h.store.Pages(h.now.Add(-time.Hour), PageHeld)
+	if len(held) != 3 {
+		t.Fatalf("held for the summary: %d", len(held))
+	}
+}
+
+func TestWatchdogOnlyLimitsToListedThreads(t *testing.T) {
+	h := newHarness(t)
+	cfg, err := Config{Enabled: true, URL: "https://t3.test", TokenFile: "/x", ChatID: owner, Watchdog: true,
+		WatchdogOnly: []string{"mcp:drill"}}.Resolve()
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, _ := New(cfg, h.store, h.t3, h.tg)
+	svc.SetClock(func() time.Time { return h.now })
+	v := &verdicts{replies: []string{`{"kind":"done"}`}}
+	svc.SetCompleter(v.complete)
+	h.svc = svc
+	h.t3.runs = map[string][]string{"mcp:drill|r1": {"x"}, "mcp:other|r1": {"y"}}
+	h.snapshot(idleThread("mcp:drill", "Drill", "r1", h.now), idleThread("mcp:other", "Other", "r1", h.now))
+	h.advance(4 * time.Minute)
+	if len(v.prompts) != 1 || !strings.Contains(v.prompts[0], "Drill") {
+		t.Fatalf("watchdog_only: %v", v.prompts)
 	}
 }

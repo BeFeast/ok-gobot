@@ -1080,10 +1080,25 @@
           },
           "type": "array"
         },
+        "watchdog_max_per_day": {
+          "default": 6,
+          "description": "Cap on watchdog ask and stall pages per 24 hours (and never more than one per thread per hour); the rest waits for the daily summary.",
+          "type": "integer"
+        },
         "watchdog_model": {
           "default": "",
           "description": "Model that classifies turn endings on the bot's AI endpoint; empty uses ai.interaction_model, then ai.model. Without a model or API key a keyword fallback is used.",
           "type": "string"
+        },
+        "watchdog_only": {
+          "default": [],
+          "description": "Limits the watchdog to these thread IDs (a test setup); empty follows every eligible top-level thread.",
+          "items": {
+            "default": "",
+            "description": "Thread ID",
+            "type": "string"
+          },
+          "type": "array"
         }
       },
       "type": "object"

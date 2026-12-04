@@ -36,11 +36,16 @@ owner's answers back.
   messages of that run from `GET /api/orchestration/threads/:id/bounded` and asks a cheap model
   (`watchdog_model`, on the bot's own AI endpoint; a keyword fallback without one) to classify
   the ending:
-  - **ask**: one page «🙋 Нужен ты» with a one-line, self-contained ask, a link to the thread
-    (`thread_link`) and buttons. The ask says what the owner decides or physically does in plain
-    words, never the agent's mechanical step (no commands, labels or approval tokens): a yes/no
-    decision gets «Да» / «Нет» / «Позже», an action «Сделал» / «Позже»; a press is relayed into
-    the thread and the agent acts on it. A text reply to the page goes into the thread. The
+  - **ask**: only when the thread is blocked until the owner acts or decides. Conditional,
+    optional or advisory text («если…», «можешь…», tips, status) is never paged, and without a
+    model no ask is paged at all. One page «🙋 Нужен ты» with a one-line ask about what the
+    owner decides or physically does in plain words, never the agent's mechanical step (no
+    commands, labels or approval tokens). A decision gets its real options as buttons, a
+    physical step «Готово»; a press is relayed into the thread and the agent acts on it.
+    `thread_link` adds a link; leave it empty unless the link is known to open for the owner.
+  - **Noise budget**: at most one ask or stall page per thread per hour and
+    `watchdog_max_per_day` overall; the rest is held for the daily summary.
+    `watchdog_only` limits the watchdog to listed threads for a test setup. A text reply to the page goes into the thread. The
     same ask repeated in later runs, with no message from the owner in between, is not paged
     again.
   - **promise**: when the thread then stays idle for `stall_after` (no run, no pending

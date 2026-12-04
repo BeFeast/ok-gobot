@@ -672,6 +672,18 @@ func (s *Store) Watched(now time.Time) (map[string]bool, error) {
 	return out, rows.Err()
 }
 
+// WatchdogSent counts ask and stall pages sent (or being sent) for a thread
+// since threadSince, and overall since daySince.
+func (s *Store) WatchdogSent(threadID string, threadSince, daySince time.Time) (int, int, error) {
+	var thread, day int
+	err := s.db.QueryRow(`SELECT
+		COALESCE(SUM(CASE WHEN thread_id = ? AND sent_at >= ? THEN 1 ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN sent_at >= ? THEN 1 ELSE 0 END), 0)
+		FROM t3pager_pages WHERE level IN (?, ?) AND status IN (?, ?)`,
+		threadID, unix(threadSince), unix(daySince), LevelAsk, LevelStall, PageSent, PageSending).Scan(&thread, &day)
+	return thread, day, err
+}
+
 // PageByMessage finds the page shown in a Telegram message.
 func (s *Store) PageByMessage(chatID int64, messageID int) (Page, error) {
 	return s.pageWhere(`chat_id = ? AND message_id = ? ORDER BY id LIMIT 1`, chatID, messageID)

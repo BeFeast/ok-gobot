@@ -157,6 +157,8 @@ t3_pager:
   watchdog_model: ""           # empty: ai.interaction_model, then ai.model
   stall_after: "15m"
   watchdog_backfill: "2h"
+  watchdog_only: []             # test setup: only these thread IDs
+  watchdog_max_per_day: 6       # and at most one page per thread per hour
   watchdog_exclude: []
   thread_link: ""              # e.g. "https://t3.example.lan/<environment-id>/{thread}"
 

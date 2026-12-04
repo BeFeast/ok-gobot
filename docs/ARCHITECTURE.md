@@ -1269,6 +1269,21 @@ single source of truth for configuration keys, types, defaults, and descriptions
           "default": "2h",
           "description": "At startup, turn endings older than this are not checked."
         },
+        "watchdog_only": {
+          "type": "array",
+          "default": [],
+          "description": "Limits the watchdog to these thread IDs (a test setup); empty follows every eligible top-level thread.",
+          "items": {
+            "type": "string",
+            "default": "",
+            "description": "Thread ID"
+          }
+        },
+        "watchdog_max_per_day": {
+          "type": "integer",
+          "default": 6,
+          "description": "Cap on watchdog ask and stall pages per 24 hours (and never more than one per thread per hour); the rest waits for the daily summary."
+        },
         "watchdog_exclude": {
           "type": "array",
           "default": [],
