@@ -332,11 +332,19 @@ auth:
 
 | Mode | Description |
 |------|-------------|
-| `pairing` | Users pair via 6-digit code (recommended). Brute-force protected with lockout. |
-| `allowlist` | Only explicitly listed user IDs can interact. |
-| `open` | Anyone can use the bot (development only). |
+| `pairing` | Users pair via a 6-digit code from the admin. Five failed guesses lock that user out of pairing for 15 minutes. |
+| `allowlist` | The admin, configured `allowed_users`, and users authorized in the database can interact. |
+| `open` | Any Telegram user can interact. Requires `auth.allow_open: true`; startup warns. |
 
-Unknown/misconfigured modes are denied (fail-closed).
+`onboard` and `config init` generate `allowlist` configs. Pass `--admin-id` to set
+your Telegram user ID, or start the bot and DM it to get your ID from the denial
+reply. Set `auth.admin_id` and restart. This ID alone grants the admin access in
+both restricted modes, including access to `/auth pair` on a fresh install.
+
+When upgrading an existing config with no `auth.mode`, set `auth.mode` to
+`allowlist` or `pairing` before restarting. Without an explicit opt-in to open
+access, startup refuses both a missing mode and `mode: open`, including in a
+last-good snapshot. Auth changes require a restart.
 
 ### Control Server (TUI/Web UI)
 

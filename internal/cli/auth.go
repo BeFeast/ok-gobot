@@ -91,8 +91,12 @@ func newAuthAnthropicLoginCommand(cfg *config.Config) *cobra.Command {
 				if err != nil {
 					return fmt.Errorf("failed to resolve config path: %w", err)
 				}
-				if _, err := ensureDefaultConfig(configPath, cfg.GetSoulPath()); err != nil {
+				created, err := ensureDefaultConfig(configPath, cfg.GetSoulPath(), 0)
+				if err != nil {
 					return fmt.Errorf("failed to initialize config: %w", err)
+				}
+				if created && cfg.Auth.Mode == "open" && !cfg.Auth.AllowOpen {
+					cfg.Auth.Mode = "allowlist"
 				}
 				cfg.ConfigPath = configPath
 			}

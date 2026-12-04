@@ -1,0 +1,36 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestValidateOpenAuthRequiresOptIn(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte("telegram: {token: test-token}\nai: {provider: chatgpt}\nauth: {mode: open}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadFrom(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "auth.allow_open") {
+		t.Fatalf("Validate() = %v, want error naming auth.allow_open", err)
+	}
+	cfg.Auth.AllowOpen = true
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("explicit opt-in rejected: %v", err)
+	}
+	if err := cfg.Save(); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := LoadFrom(cfg.ConfigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Auth.Mode != "open" || !loaded.Auth.AllowOpen {
+		t.Fatalf("explicit opt-in did not survive save/load: %+v", loaded.Auth)
+	}
+}

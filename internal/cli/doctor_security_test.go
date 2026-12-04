@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"strings"
 	"testing"
 
 	"ok-gobot/internal/config"
@@ -19,8 +20,8 @@ func TestCheckSecuritySettings_OpenAuthNoRemote(t *testing.T) {
 	if found == nil {
 		t.Fatal("expected Auth mode result")
 	}
-	if !found.warning {
-		t.Error("expected warning for open auth mode")
+	if !found.required || found.passed || found.warning || !strings.Contains(found.message, "auth.allow_open") {
+		t.Errorf("expected a required failure naming auth.allow_open, got %+v", found)
 	}
 }
 
@@ -28,6 +29,7 @@ func TestCheckSecuritySettings_OpenAuthWithAPI(t *testing.T) {
 	t.Parallel()
 	cfg := &config.Config{}
 	cfg.Auth.Mode = "open"
+	cfg.Auth.AllowOpen = true
 	cfg.API.Enabled = true
 
 	results := checkSecuritySettings(cfg)

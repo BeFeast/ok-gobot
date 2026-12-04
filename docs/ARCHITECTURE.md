@@ -363,7 +363,7 @@ single source of truth for configuration keys, types, defaults, and descriptions
     "auth": {
       "type": "object",
       "default": {},
-      "description": "Authorization and operator controls.",
+      "description": "Telegram access policy. Startup refuses missing or open mode unless allow_open is explicitly enabled.",
       "properties": {
         "mode": {
           "type": "string",
@@ -373,12 +373,17 @@ single source of truth for configuration keys, types, defaults, and descriptions
             "allowlist",
             "pairing"
           ],
-          "description": "Access mode for incoming users."
+          "description": "Access mode. Generated configs use allowlist; open mode requires allow_open."
+        },
+        "allow_open": {
+          "type": "boolean",
+          "default": false,
+          "description": "Explicitly permit open mode, which allows any Telegram user to interact."
         },
         "allowed_users": {
           "type": "array",
           "default": [],
-          "description": "Telegram user IDs allowed in allowlist mode.",
+          "description": "Additional Telegram user IDs allowed in allowlist mode.",
           "items": {
             "type": "integer",
             "default": 0,
@@ -388,7 +393,7 @@ single source of truth for configuration keys, types, defaults, and descriptions
         "admin_id": {
           "type": "integer",
           "default": 0,
-          "description": "Telegram user ID allowed to manage auth."
+          "description": "Telegram user ID granted access and admin privileges. Zero leaves the admin unset."
         }
       }
     },
