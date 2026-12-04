@@ -2,11 +2,13 @@ package tools
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestLocalCommandExecuteFailsClosedWithoutApproval(t *testing.T) {
@@ -32,7 +34,7 @@ func TestLocalCommandExecuteDoesNotRunWhenApprovalDenied(t *testing.T) {
 	marker := filepath.Join(t.TempDir(), "must-not-exist")
 	command := fmt.Sprintf("printf executed > %q", marker)
 	local := &LocalCommand{
-		ApprovalFunc: func(got string) (bool, error) {
+		ApprovalFunc: func(_ context.Context, _ int64, got string) (bool, error) {
 			if got != command {
 				t.Fatalf("approval command = %q, want %q", got, command)
 			}
@@ -49,5 +51,17 @@ func TestLocalCommandExecuteDoesNotRunWhenApprovalDenied(t *testing.T) {
 	}
 	if _, statErr := os.Stat(marker); !os.IsNotExist(statErr) {
 		t.Fatalf("denied command executed; marker stat error = %v", statErr)
+	}
+}
+
+func TestLocalCommandStopsShellAndChildrenAtDeadline(t *testing.T) {
+	local := &LocalCommand{WorkDir: t.TempDir()}
+	start := time.Now()
+	_, err := local.run(t.Context(), "sleep 30 & wait", 100*time.Millisecond)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("run error = %v, want deadline exceeded", err)
+	}
+	if elapsed := time.Since(start); elapsed >= time.Second {
+		t.Fatalf("shell descendants held the output pipe open for %s", elapsed)
 	}
 }

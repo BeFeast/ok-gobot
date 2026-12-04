@@ -1,6 +1,9 @@
 package bot
 
 import (
+	"context"
+	"crypto/rand"
+	"errors"
 	"fmt"
 	"log"
 	"sort"
@@ -23,11 +26,12 @@ type ApprovalManager struct {
 
 // PendingApproval represents a command awaiting approval
 type PendingApproval struct {
-	ChatID    int64
-	Command   string
-	ResultCh  chan bool
-	CreatedAt time.Time
-	ExpiresAt time.Time
+	ChatID      int64
+	RequesterID int64
+	Command     string
+	ResultCh    chan bool
+	CreatedAt   time.Time
+	ctx         context.Context
 }
 
 // PendingApprovalSnapshot is a read-only view of an approval that has not yet
@@ -41,15 +45,10 @@ type PendingApprovalSnapshot struct {
 
 // NewApprovalManager creates a new approval manager
 func NewApprovalManager(bot *telebot.Bot) *ApprovalManager {
-	am := &ApprovalManager{
+	return &ApprovalManager{
 		bot:              bot,
 		pendingApprovals: make(map[string]*PendingApproval),
 	}
-
-	// Start cleanup goroutine for expired approvals
-	go am.cleanupExpiredApprovals()
-
-	return am
 }
 
 // dangerousPatterns contains patterns that require user approval
@@ -139,58 +138,26 @@ func (am *ApprovalManager) IsDangerous(command string) bool {
 	return false
 }
 
-// RequestApproval sends an approval request to the user with the default
-// 60-second TTL.
-// Returns a channel that will receive the approval result and a request ID.
-func (am *ApprovalManager) RequestApproval(chatID int64, command string) (chan bool, string) {
-	return am.RequestApprovalWithTimeout(chatID, command, 60*time.Second)
-}
+const approvalTimeout = time.Minute
 
-// RequestApprovalWithTimeout sends an approval request that auto-denies after
-// the given TTL. The exec tool uses a longer TTL (5 min) than the legacy
-// local-command path so an operator has time to review a host operation.
-func (am *ApprovalManager) RequestApprovalWithTimeout(chatID int64, command string, timeout time.Duration) (chan bool, string) {
-	if timeout <= 0 {
-		timeout = 60 * time.Second
+// RequestApproval sends the inline prompt and waits for the decision or cancellation.
+func (am *ApprovalManager) RequestApproval(ctx context.Context, chatID, requesterID int64, command string) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, approvalTimeout)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	requestID := rand.Text()
+	pending := &PendingApproval{
+		ChatID:      chatID,
+		RequesterID: requesterID,
+		Command:     command,
+		ResultCh:    make(chan bool, 1),
+		CreatedAt:   time.Now(),
+		ctx:         ctx,
 	}
 	am.mu.Lock()
-	defer am.mu.Unlock()
-
-	// Generate unique request ID
-	requestID := fmt.Sprintf("%d_%d", chatID, time.Now().UnixNano())
-
-	// Create result channel
-	resultCh := make(chan bool, 1)
-
-	// Store pending approval
-	now := time.Now()
-	am.pendingApprovals[requestID] = &PendingApproval{
-		ChatID:    chatID,
-		Command:   command,
-		ResultCh:  resultCh,
-		CreatedAt: now,
-		ExpiresAt: now.Add(timeout),
-	}
-
-	// Create inline keyboard with approval buttons
-	keyboard := &telebot.ReplyMarkup{}
-	btnApprove := keyboard.Data("✅ Approve", "approve", requestID)
-	btnDeny := keyboard.Data("❌ Deny", "deny", requestID)
-	keyboard.Inline(keyboard.Row(btnApprove, btnDeny))
-
-	// Send approval request message
-	msg := fmt.Sprintf("⚠️ *Command Approval Required*\n\n"+
-		"Command: `%s`\n\n"+
-		"This command runs on the host. Approve within %.0f min?",
-		command, timeout.Minutes())
-
-	chat := &telebot.Chat{ID: chatID}
-	am.bot.Send(chat, msg, &telebot.SendOptions{
-		ParseMode:   telebot.ModeMarkdown,
-		ReplyMarkup: keyboard,
-	})
-
-	// Emit approval.request event to WebSocket clients.
+	am.pendingApprovals[requestID] = pending
 	if am.controlHub != nil {
 		am.controlHub.Emit(control.EvtApprovalRequest, control.ApprovalRequestPayload{
 			ApprovalID: requestID,
@@ -198,47 +165,90 @@ func (am *ApprovalManager) RequestApprovalWithTimeout(chatID int64, command stri
 			Command:    command,
 		})
 	}
+	am.mu.Unlock()
+	defer func() {
+		am.mu.Lock()
+		defer am.mu.Unlock()
+		if am.pendingApprovals[requestID] != nil {
+			am.resolveLocked(requestID, false)
+		}
+	}()
 
-	// Auto-deny after the TTL elapses.
-	go am.autoTimeout(requestID, timeout)
+	keyboard := &telebot.ReplyMarkup{}
+	btnApprove := keyboard.Data("✅ Approve", approveEndpoint, requestID)
+	btnDeny := keyboard.Data("❌ Deny", denyEndpoint, requestID)
+	keyboard.Inline(keyboard.Row(btnApprove, btnDeny))
 
-	return resultCh, requestID
+	msg := fmt.Sprintf("⚠️ Command Approval Required\n\n"+
+		"Command: %s\n\nThis command runs on the host. Approve within %s?", command, approvalTimeout)
+	sent := make(chan error, 1)
+	go func() {
+		_, err := am.bot.Send(telebot.ChatID(chatID), msg, &telebot.SendOptions{
+			ParseMode:             telebot.ModeDefault,
+			ReplyMarkup:           keyboard,
+			DisableWebPagePreview: true,
+		})
+		sent <- err
+	}()
+	select {
+	case err := <-sent:
+		if err != nil {
+			return false, fmt.Errorf("send approval prompt: %w", err)
+		}
+	case <-ctx.Done():
+		return false, fmt.Errorf("approval wait ended: %w", ctx.Err())
+	}
+
+	select {
+	case approved := <-pending.ResultCh:
+		return approved, nil
+	case <-ctx.Done():
+		return false, fmt.Errorf("approval wait ended: %w", ctx.Err())
+	}
 }
 
-// HandleCallback processes approval/denial from inline keyboard
-func (am *ApprovalManager) HandleCallback(callbackID string, approved bool) error {
+var (
+	errApprovalExpired   = errors.New("approval request not found or expired")
+	errApprovalForbidden = errors.New("only the requester or bot admin can answer this approval")
+)
+
+func (am *ApprovalManager) resolveTelegram(id string, approved bool, chatID, senderID, adminID int64) error {
 	am.mu.Lock()
 	defer am.mu.Unlock()
-
-	pending, exists := am.pendingApprovals[callbackID]
-	if !exists {
-		return fmt.Errorf("approval request not found or expired")
+	pending := am.pendingApprovals[id]
+	if pending == nil || pending.ctx.Err() != nil || pending.ChatID != chatID {
+		return errApprovalExpired
 	}
-
-	// Send result to channel
-	select {
-	case pending.ResultCh <- approved:
-	default:
+	if senderID == 0 || (senderID != pending.RequesterID && senderID != adminID) {
+		return errApprovalForbidden
 	}
+	am.resolveLocked(id, approved)
+	return nil
+}
 
-	if approved {
-		log.Printf("[approval] approved: requestID=%s chatID=%d command=%q", callbackID, pending.ChatID, pending.Command)
-	} else {
-		log.Printf("[approval] denied: requestID=%s chatID=%d command=%q", callbackID, pending.ChatID, pending.Command)
+// Resolve handles decisions from the authenticated control server.
+func (am *ApprovalManager) Resolve(id string, approved bool) error {
+	am.mu.Lock()
+	defer am.mu.Unlock()
+	if pending := am.pendingApprovals[id]; pending == nil || pending.ctx.Err() != nil {
+		return errApprovalExpired
 	}
+	am.resolveLocked(id, approved)
+	return nil
+}
 
-	// Remove from pending map
-	delete(am.pendingApprovals, callbackID)
+func (am *ApprovalManager) resolveLocked(id string, approved bool) {
+	pending := am.pendingApprovals[id]
+	delete(am.pendingApprovals, id)
+	pending.ResultCh <- approved
+	log.Printf("[approval] resolved: chatID=%d approved=%t", pending.ChatID, approved)
 
-	// Emit approval.resolved event to WebSocket clients.
 	if am.controlHub != nil {
 		am.controlHub.Emit(control.EvtApprovalResolved, control.ApprovalResolvedPayload{
-			ApprovalID: callbackID,
+			ApprovalID: id,
 			Approved:   approved,
 		})
 	}
-
-	return nil
 }
 
 // CancelAllPending denies every unresolved approval at once. It is invoked
@@ -252,70 +262,12 @@ func (am *ApprovalManager) CancelAllPending(reason string) int {
 	defer am.mu.Unlock()
 
 	n := 0
-	for id, pending := range am.pendingApprovals {
-		if pending == nil {
-			delete(am.pendingApprovals, id)
-			continue
-		}
-		select {
-		case pending.ResultCh <- false:
-		default:
-		}
-		log.Printf("[approval] cancelled: requestID=%s chatID=%d reason=%q", id, pending.ChatID, reason)
-		if am.controlHub != nil {
-			am.controlHub.Emit(control.EvtApprovalResolved, control.ApprovalResolvedPayload{
-				ApprovalID: id,
-				Approved:   false,
-			})
-		}
-		delete(am.pendingApprovals, id)
+	for id := range am.pendingApprovals {
+		am.resolveLocked(id, false)
 		n++
 	}
+	if n > 0 {
+		log.Printf("[approval] cancelled %d pending requests: %s", n, reason)
+	}
 	return n
-}
-
-// autoTimeout automatically denies a request after the specified duration
-func (am *ApprovalManager) autoTimeout(requestID string, timeout time.Duration) {
-	time.Sleep(timeout)
-
-	am.mu.Lock()
-	defer am.mu.Unlock()
-
-	pending, exists := am.pendingApprovals[requestID]
-	if !exists {
-		return // Already handled
-	}
-
-	// Send timeout denial
-	select {
-	case pending.ResultCh <- false:
-	default:
-	}
-
-	log.Printf("[approval] timeout: requestID=%s chatID=%d command=%q — auto-denied", requestID, pending.ChatID, pending.Command)
-
-	// Notify user
-	chat := &telebot.Chat{ID: pending.ChatID}
-	am.bot.Send(chat, "⏱️ Command approval timed out. Request denied.")
-
-	// Remove from pending map
-	delete(am.pendingApprovals, requestID)
-}
-
-// cleanupExpiredApprovals periodically removes expired approvals
-func (am *ApprovalManager) cleanupExpiredApprovals() {
-	ticker := time.NewTicker(5 * time.Minute)
-	defer ticker.Stop()
-
-	for range ticker.C {
-		am.mu.Lock()
-		now := time.Now()
-		for id, pending := range am.pendingApprovals {
-			// Remove approvals past their TTL (with a small grace period).
-			if !pending.ExpiresAt.IsZero() && now.After(pending.ExpiresAt.Add(1*time.Minute)) {
-				delete(am.pendingApprovals, id)
-			}
-		}
-		am.mu.Unlock()
-	}
 }
