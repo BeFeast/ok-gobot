@@ -354,13 +354,12 @@ Disabled by default for security. Enable when you need TUI or web UI access:
 control:
   enabled: true
   port: 8787
-  token: "a-strong-random-token"
-  allow_loopback_without_token: true
+  token: ""  # Empty provisions a random token on first startup
 ```
 
 - Binds to `127.0.0.1` only
 - Origin header validated (CSWSH protection)
-- Constant-time token comparison
+- The TUI and web CLI read the generated `control-token` file beside the config. If `ok-gobot web --no-browser` is used, open the single-use URL printed by the command.
 
 ### TTS (Text-to-Speech)
 

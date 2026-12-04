@@ -36,29 +36,29 @@ ok-gobot is a Telegram-first AI agent that runs tools on the operator's machine.
 - Subject to the same approval flow as local shell.
 
 ### Browser automation (`browser` tool)
-- ChromeDP-based; `file://`, localhost, and internal hostnames are blocked before navigation.
-- Runs in the operator's Chrome profile if configured.
+- Page URLs must use HTTP(S), use an unambiguous hostname or IP, and resolve to public addresses unless a capability policy allows internal networks. The tools recheck the page URL after navigation and browser interactions.
+- Configured CDP endpoints and browser profiles are unaffected. These checks do not cover subresource requests and cannot pin Chrome's destination IPs; use a filtering proxy or firewall where Chrome runs for network isolation.
 
 ### Network fetch (`web_fetch` tool)
-- SSRF protection blocks private/loopback IPs and revalidates on redirects.
-- Scheme restricted to `http` and `https`.
+- Restricted to HTTP(S). Checks every DNS answer, rejects private, loopback, shared, unspecified and NAT64 addresses by default, and applies the same check on redirects.
+- Dials an already-checked IP directly and ignores environment proxies.
 
 ### Memory (`memory_search`, `memory_get` tools)
 - Backed by a local SQLite database and markdown files on disk.
 - Embeddings are sent to the configured embeddings API (default: OpenAI).
-- MCP server, when enabled, binds to loopback by default.
+- The optional MCP server binds to loopback by default and requires a bearer token (`memory.mcp.token`). Its file reads cannot follow symlinks out of the memory root.
 
 ### HTTP API server (`api.*` config)
 - Disabled by default (`api.enabled: false`).
 - When enabled, binds to `127.0.0.1` by default.
-- Requires an API key (`api.api_key`) for all endpoints.
+- Requires an API key (`api.api_key`) for every endpoint except `/api/health`. JSON request bodies require `Content-Type: application/json`.
 - CORS restricted to loopback origins.
 
 ### WebSocket control server (`control.*` config)
 - Disabled by default (`control.enabled: false`).
-- Origin validation accepts only loopback origins; non-browser clients (empty Origin) are allowed.
-- Token auth uses constant-time comparison.
-- `control.allow_loopback_without_token` is true by default for local development; set to `false` and configure `control.token` for hardened setups.
+- `/ws` and `/api/mission/*` require a loopback Host header and a token, even for loopback clients. Mission routes do not enable CORS.
+- If `control.token` is unset, startup provisions a random `control-token` file with mode `0600` beside the config. The TUI and web command read it automatically; `control.allow_loopback_without_token` is ignored.
+- WebSocket browser origins must be loopback HTTP origins with an explicit port. Non-browser clients may omit Origin. Non-raster mission artifacts are sandboxed attachments.
 
 ### DM authorization (`auth.*` config)
 - Default mode is `open` -- any Telegram user can interact.
@@ -100,7 +100,7 @@ Run `ok-gobot doctor` to check for risky configurations. The doctor command warn
 
 1. Set `auth.mode` to `allowlist` or `pairing` and configure `auth.admin_id`.
 2. If enabling `api`, set a strong `api.api_key` and keep `api.bind_addr` as `127.0.0.1`.
-3. If enabling `control`, set `control.token` and set `control.allow_loopback_without_token` to `false`.
+3. If enabling `control`, protect the generated `control-token` file or set a strong `control.token`.
 4. Review tool access per agent via `agents[].capabilities` policies.
 5. Use `/estop on` to disable dangerous tool families when not needed.
 6. For scheduled roles, copy only the roles you need into `roles_path`, set explicit `tools`, and add `max_tool_calls` plus `max_duration`.

@@ -2,19 +2,24 @@ package cli
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/spf13/cobra"
 
 	"ok-gobot/internal/config"
+	"ok-gobot/internal/control"
 	"ok-gobot/web"
 )
 
@@ -29,6 +34,22 @@ func newWebCommand(cfg *config.Config) *cobra.Command {
 		Short: "Launch the web UI",
 		Long:  "Start an HTTP server serving the ok-gobot web UI and open it in the default browser.",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			host, _, err := net.SplitHostPort(addr)
+			if err != nil || (host != "127.0.0.1" && host != "localhost") {
+				return fmt.Errorf("web UI must listen on 127.0.0.1 or localhost with an explicit port")
+			}
+			token, err := control.ResolveToken(cfg.Control.Token, cfg.ConfigPath, false)
+			if err != nil {
+				return fmt.Errorf("read control token (start the control server first): %w", err)
+			}
+			listener, err := net.Listen("tcp", addr)
+			if err != nil {
+				return err
+			}
+			defer listener.Close()
+			addr = listener.Addr().String()
+			origin := "http://" + addr
+			ticket := rand.Text()
 			// Inject the control server port so the JS connects to the
 			// correct WebSocket regardless of which port serves the web UI.
 			controlPort := cfg.Control.Port
@@ -41,8 +62,10 @@ func newWebCommand(cfg *config.Config) *cobra.Command {
 				1)
 
 			mux := http.NewServeMux()
+			mux.HandleFunc("POST /api/control-token", controlTokenHandler(origin, ticket, token))
 			mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				w.Header().Set("Referrer-Policy", "no-referrer")
 				w.Write([]byte(html))
 			})
 			mux.HandleFunc("GET /api/models", func(w http.ResponseWriter, r *http.Request) {
@@ -72,14 +95,16 @@ func newWebCommand(cfg *config.Config) *cobra.Command {
 				signal.Stop(sigCh)
 			}()
 
-			url := fmt.Sprintf("http://%s", addr)
-			log.Printf("[web] starting server on %s", url)
+			log.Printf("[web] starting server on %s", origin)
+			launchURL := origin + "/#" + ticket
 
-			if !noBrowser {
-				go openBrowser(url)
+			if noBrowser {
+				fmt.Fprintln(cmd.OutOrStdout(), launchURL)
+			} else if err := openBrowser(launchURL); err != nil {
+				fmt.Fprintln(cmd.OutOrStdout(), launchURL)
 			}
 
-			err := srv.ListenAndServe()
+			err = srv.Serve(listener)
 			close(quit) // unblock signal goroutine if server exited on its own
 			if err != nil && err != http.ErrServerClosed {
 				return err
@@ -92,4 +117,24 @@ func newWebCommand(cfg *config.Config) *cobra.Command {
 	cmd.Flags().BoolVar(&noBrowser, "no-browser", false, "don't open browser automatically")
 
 	return cmd
+}
+
+func controlTokenHandler(origin, ticket, token string) http.HandlerFunc {
+	var mu sync.Mutex
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		if r.Host != strings.TrimPrefix(origin, "http://") || r.Header.Get("Origin") != origin {
+			http.Error(w, "forbidden origin", http.StatusForbidden)
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if ticket == "" || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+ticket)) != 1 {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		ticket = ""
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(token)
+	}
 }

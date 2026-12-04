@@ -6,11 +6,42 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"ok-gobot/internal/config"
 )
+
+func TestEmptyAPIKeyDeniesNonHealthRoutes(t *testing.T) {
+	handler := authMiddleware("")(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	for _, path := range []string{"/api/health", "/api/send", "/api/status", "/api/webhook"} {
+		want := http.StatusUnauthorized
+		if path == "/api/health" {
+			want = http.StatusOK
+		}
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, path, nil))
+		if recorder.Code != want {
+			t.Errorf("%s: got %d, want %d", path, recorder.Code, want)
+		}
+	}
+}
+
+func TestAPIPostsRequireJSON(t *testing.T) {
+	server := NewAPIServer(config.APIConfig{}, nil)
+	for path, handler := range map[string]http.HandlerFunc{"/api/send": server.handleSend, "/api/webhook": server.handleWebhook} {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{}`))
+		req.Header.Set("Content-Type", "text/plain")
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, req)
+		if recorder.Code != http.StatusUnsupportedMediaType {
+			t.Errorf("%s: got %d, want 415", path, recorder.Code)
+		}
+	}
+}
 
 func TestHealthEndpoint(t *testing.T) {
 	cfg := config.APIConfig{

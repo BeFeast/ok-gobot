@@ -120,9 +120,9 @@ func startServerWithHandle(t *testing.T, state control.StateProvider) (*control.
 	t.Helper()
 	port := freePort(t)
 	cfg := control.Config{
-		Enabled:                   true,
-		Port:                      port,
-		AllowLoopbackWithoutToken: true,
+		Enabled: true,
+		Port:    port,
+		Token:   testControlToken,
 	}
 	srv := control.New(cfg, state)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -149,9 +149,9 @@ func startServerWithStore(t *testing.T, state control.StateProvider, store *stor
 	t.Helper()
 	port := freePort(t)
 	cfg := control.Config{
-		Enabled:                   true,
-		Port:                      port,
-		AllowLoopbackWithoutToken: true,
+		Enabled: true,
+		Port:    port,
+		Token:   testControlToken,
 	}
 	srv := control.New(cfg, state)
 	srv.SetStore(store)

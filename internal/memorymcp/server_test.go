@@ -2,6 +2,8 @@ package memorymcp
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +14,36 @@ import (
 
 	"ok-gobot/internal/agent"
 )
+
+func TestMCPBearerRequired(t *testing.T) {
+	handler := requireBearer("test-memory-token", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	for auth, status := range map[string]int{"": 401, "Bearer wrong-token": 401, "Bearer test-memory-token": 204} {
+		req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+		req.Header.Set("Authorization", auth)
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, req)
+		if recorder.Code != status {
+			t.Errorf("got %d, want %d", recorder.Code, status)
+		}
+	}
+}
+
+func TestMCPMemoryGetRejectsSymlinkOutsideRoot(t *testing.T) {
+	base := t.TempDir()
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outside, "note.md"), []byte("outside"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(base, "linked")); err != nil {
+		t.Fatal(err)
+	}
+	server := New(Config{}, nil, agent.NewMemory(base))
+	if _, _, err := server.readMemoryFile("linked/note.md", ""); err == nil {
+		t.Fatal("memory_get followed a symlink outside its root")
+	}
+}
 
 func TestMCPServerRegistersExpectedToolsAndSupportsMemoryGet(t *testing.T) {
 	tmpDir := t.TempDir()

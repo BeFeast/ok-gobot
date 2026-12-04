@@ -173,9 +173,9 @@ See [INSTALL.md](docs/INSTALL.md) for detailed provider setup.
 - **DM authorization** -- open, allowlist, or pairing code modes (`/auth`, `/pair`)
 - **Group activation** -- active or standby with mention detection (`/activate`, `/standby`)
 - **Rate limiting** -- per-chat debouncing and request throttling
-- **SSRF protection** -- blocks private IPs and redirect chains in web_fetch
+- **SSRF protection** -- `web_fetch` validates and pins its destination IPs; browser tools validate page URLs before and after navigation
 - **Symlink escape prevention** -- path resolution blocks symlinks escaping workspace
-- **CORS restriction** -- loopback-only origins for API and control server
+- **Local control** -- WebSocket and mission routes require a token on loopback; mission endpoints do not enable CORS
 - **Log redaction** -- masks API keys and tokens in logs
 - **XSS protection** -- DOMPurify sanitization in web UI
 

@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -377,64 +376,22 @@ func HostMatchesAllowlist(host string, allowlist []string) bool {
 	return false
 }
 
-// CheckNetworkTarget validates that the given URL is permitted by the policy.
-// It checks scheme, host allowlist, and private-IP restrictions.
-// Returns a *ToolDenial on violation or nil if allowed.
+// CheckNetworkTarget validates an HTTP URL against the baseline network safety
+// rules and any additional capability policy.
 func CheckNetworkTarget(toolName, rawURL string, policy *CapabilityPolicy) *ToolDenial {
-	if policy == nil {
-		return nil
-	}
+	return checkNetworkTarget(context.Background(), toolName, rawURL, policy)
+}
 
-	parsed, err := url.Parse(rawURL)
+func checkNetworkTarget(ctx context.Context, toolName, rawURL string, policy *CapabilityPolicy) *ToolDenial {
+	return checkNetworkTargetWithLoopback(ctx, toolName, rawURL, policy, false)
+}
+
+func checkNetworkTargetWithLoopback(ctx context.Context, toolName, rawURL string, policy *CapabilityPolicy, allowLoopback bool) *ToolDenial {
+	host, err := httpTargetHost(rawURL)
 	if err != nil {
-		return &ToolDenial{
-			ToolName:    toolName,
-			Family:      "network",
-			Reason:      fmt.Sprintf("invalid URL: %v", err),
-			Remediation: "Provide a valid http/https URL.",
-		}
+		return &ToolDenial{ToolName: toolName, Family: "network", Reason: err.Error(), Remediation: "Provide a valid http/https URL."}
 	}
-
-	scheme := strings.ToLower(parsed.Scheme)
-	if scheme == "file" {
-		return &ToolDenial{
-			ToolName:    toolName,
-			Family:      "network",
-			Reason:      "file:// URLs are not allowed",
-			Remediation: "Use an http or https URL instead.",
-		}
-	}
-
-	if scheme == "" {
-		return &ToolDenial{
-			ToolName:    toolName,
-			Family:      "network",
-			Reason:      "URL must include an http or https scheme",
-			Remediation: "Use a full URL such as https://example.com/.",
-		}
-	}
-
-	if scheme != "http" && scheme != "https" {
-		return &ToolDenial{
-			ToolName:    toolName,
-			Family:      "network",
-			Reason:      fmt.Sprintf("unsupported URL scheme: %s", scheme),
-			Remediation: "Use an http or https URL.",
-		}
-	}
-
-	host := strings.ToLower(parsed.Hostname())
-	if host == "" {
-		return &ToolDenial{
-			ToolName:    toolName,
-			Family:      "network",
-			Reason:      "URL is missing a hostname",
-			Remediation: "Use a full http or https URL with a hostname.",
-		}
-	}
-
-	// Allowlist check.
-	if len(policy.NetworkAllowlist) > 0 && !HostMatchesAllowlist(host, policy.NetworkAllowlist) {
+	if policy != nil && len(policy.NetworkAllowlist) > 0 && !HostMatchesAllowlist(strings.TrimSuffix(host, "."), policy.NetworkAllowlist) {
 		return &ToolDenial{
 			ToolName:    toolName,
 			Family:      "network",
@@ -442,19 +399,11 @@ func CheckNetworkTarget(toolName, rawURL string, policy *CapabilityPolicy) *Tool
 			Remediation: "Ask the operator to add this host to network_allowlist in the capability policy.",
 		}
 	}
-
-	// Private/loopback IP check — unless AllowInternalNetworks is set.
-	if !policy.AllowInternalNetworks {
-		if isHostPrivateOrLoopback(host) {
-			return &ToolDenial{
-				ToolName:    toolName,
-				Family:      "network",
-				Reason:      fmt.Sprintf("host %q resolves to a private/loopback address", host),
-				Remediation: "Ask the operator to enable allow_internal_networks in the capability policy.",
-			}
+	if (policy == nil || !policy.AllowInternalNetworks) && !(allowLoopback && isLoopbackTarget(host)) {
+		if _, err := publicTargetAddrs(ctx, host); err != nil {
+			return &ToolDenial{ToolName: toolName, Family: "network", Reason: err.Error(), Remediation: "Use a resolvable public host."}
 		}
 	}
-
 	return nil
 }
 
@@ -476,40 +425,6 @@ func browserTaskAllowlistDenial() *ToolDenial {
 	}
 }
 
-// isHostPrivateOrLoopback checks if the hostname is a known loopback name or
-// resolves to a private/loopback IP address.
-//
-// NOTE: This is used as a pre-flight check in CheckNetworkTarget. For HTTP
-// requests made via web_fetch, the real enforcement happens at the transport
-// layer via SSRFSafeTransport, which inspects the resolved IP at dial time
-// to eliminate the DNS-rebinding TOCTOU window.
-func isHostPrivateOrLoopback(host string) bool {
-	lower := strings.ToLower(host)
-	if lower == "localhost" || lower == "0.0.0.0" || lower == "::1" || lower == "[::1]" {
-		return true
-	}
-	if strings.HasSuffix(lower, ".internal") || strings.HasSuffix(lower, ".local") {
-		return true
-	}
-
-	// Try parsing as an IP literal first.
-	if ip := net.ParseIP(host); ip != nil {
-		return isPrivateIP(ip)
-	}
-
-	// DNS resolution — check all resolved addresses.
-	ips, err := net.LookupIP(host)
-	if err != nil {
-		return false // can't resolve = not private
-	}
-	for _, ip := range ips {
-		if isPrivateIP(ip) {
-			return true
-		}
-	}
-	return false
-}
-
 // SSRFSafeTransport returns an *http.Transport with a custom DialContext that
 // checks every resolved IP address against the private/loopback blocklist
 // immediately before connecting. This eliminates the DNS-rebinding TOCTOU
@@ -518,28 +433,50 @@ func isHostPrivateOrLoopback(host string) bool {
 // When allowInternal is true, the IP check is skipped (matching the behaviour
 // of AllowInternalNetworks in CapabilityPolicy).
 func SSRFSafeTransport(allowInternal bool) *http.Transport {
+	return ssrfSafeTransport(allowInternal, false)
+}
+
+func ssrfSafeTransport(allowInternal, allowLoopback bool) *http.Transport {
 	dialer := &net.Dialer{Timeout: 10 * time.Second}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil
 	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		host, port, err := net.SplitHostPort(addr)
 		if err != nil {
 			return nil, fmt.Errorf("invalid address %q: %w", addr, err)
 		}
 		if !allowInternal {
-			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+			host, err := strictNetworkHost(host)
 			if err != nil {
-				return nil, fmt.Errorf("DNS resolution failed for %q: %w", host, err)
+				return nil, err
 			}
-			for _, ipAddr := range ips {
-				if isPrivateIP(ipAddr.IP) {
-					return nil, fmt.Errorf("connection to private/loopback IP %s blocked (SSRF protection)", ipAddr.IP)
+			if allowLoopback && isLoopbackTarget(host) {
+				if host != "localhost" {
+					return dialer.DialContext(ctx, network, net.JoinHostPort(host, port))
 				}
+				// Dial resolved loopback IPs directly, including an IPv4 fallback
+				// when localhost resolves to IPv6 but the dev server is IPv4-only.
+				ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+				if err != nil {
+					return nil, err
+				}
+				lastErr := fmt.Errorf("localhost resolved to no loopback addresses")
+				for _, ip := range ips {
+					if ip.Unmap().IsLoopback() {
+						conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+						if err == nil {
+							return conn, nil
+						}
+						lastErr = err
+					}
+				}
+				return nil, lastErr
 			}
-			// Connect to the first resolved IP directly to prevent
-			// a second resolution from hitting a different record.
-			if len(ips) > 0 {
-				addr = net.JoinHostPort(ips[0].IP.String(), port)
+			ips, err := publicTargetAddrs(ctx, host)
+			if err != nil {
+				return nil, err
 			}
+			addr = net.JoinHostPort(ips[0].String(), port)
 		}
 		return dialer.DialContext(ctx, network, addr)
 	}
@@ -584,7 +521,8 @@ func (g *networkPolicyGuard) checkExecArgs(args []string) *ToolDenial {
 			}
 		}
 	case "frontend_verify":
-		if len(args) > 0 {
+		// FrontendVerifyTool validates URLs after resolving the browser profile.
+		if _, handlesTarget := g.tool.(*FrontendVerifyTool); !handlesTarget && len(args) > 0 {
 			return CheckNetworkTarget(name, args[0], g.policy)
 		}
 	case "search":
@@ -643,8 +581,8 @@ func (g *networkPolicyGuardWithJSON) checkJSONParams(params map[string]string) *
 			}
 		}
 	case "frontend_verify":
-		if u := params["url"]; u != "" {
-			return CheckNetworkTarget(name, u, g.policy)
+		if _, handlesTarget := g.tool.(*FrontendVerifyTool); !handlesTarget && params["url"] != "" {
+			return CheckNetworkTarget(name, params["url"], g.policy)
 		}
 	case "browser_task":
 		// browser_task delegates to a subagent that uses browser; the task is

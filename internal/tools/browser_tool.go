@@ -7,13 +7,14 @@ import (
 
 	"encoding/json"
 	"fmt"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/chromedp/cdproto/cdp"
+	"github.com/chromedp/cdproto/target"
 	"github.com/chromedp/chromedp"
 	"ok-gobot/internal/browser"
 	"ok-gobot/internal/logger"
@@ -487,47 +488,20 @@ func requireVisibleCSSSelector(tabCtx context.Context, op, selector string) erro
 	return nil
 }
 
-// validateBrowserURL blocks dangerous URL schemes and private/loopback destinations.
-// The network allowlist is enforced by the networkPolicyGuard wrapper before
-// Execute is called, so this function only handles baseline SSRF protection.
-// When allowInternal is true (via AllowInternalNetworks in the capability
-// policy), loopback/private/internal hostname checks are skipped.
 func validateBrowserURL(rawURL string, allowInternal bool) error {
-	parsed, err := url.Parse(rawURL)
-	if err != nil {
-		return fmt.Errorf("invalid URL: %w", err)
-	}
-	scheme := strings.ToLower(parsed.Scheme)
-	if scheme == "file" {
-		return fmt.Errorf("file:// URLs are not allowed in the browser tool")
-	}
-	if scheme == "" {
-		return fmt.Errorf("browser navigation requires an http or https URL")
-	}
-	if scheme != "http" && scheme != "https" {
-		return fmt.Errorf("unsupported URL scheme: %s", scheme)
-	}
-	hostname := strings.ToLower(parsed.Hostname())
-	if hostname == "" {
-		return fmt.Errorf("invalid URL: missing hostname")
-	}
-	if !allowInternal {
-		if isHostPrivateOrLoopback(hostname) {
-			return fmt.Errorf("navigation to private/loopback/link-local hosts is not allowed")
-		}
+	return checkBrowserURL(context.Background(), rawURL, &CapabilityPolicy{AllowInternalNetworks: allowInternal})
+}
+
+func checkBrowserURL(ctx context.Context, rawURL string, policy *CapabilityPolicy) error {
+	if denial := checkNetworkTarget(ctx, "browser", rawURL, policy); denial != nil {
+		return denial
 	}
 	return nil
 }
 
 func (b *browserSession) navigate(ctx context.Context, navURL string) (string, error) {
-	if policy := NetworkPolicyFromContext(ctx); policy != nil {
-		if denial := CheckNetworkTarget("browser", navURL, policy); denial != nil {
-			return "", denial
-		}
-	} else {
-		if err := validateBrowserURL(navURL, false); err != nil {
-			return "", err
-		}
+	if err := checkBrowserURL(ctx, navURL, NetworkPolicyFromContext(ctx)); err != nil {
+		return "", err
 	}
 
 	tabCtx, err := b.ensureRunning(ctx)
@@ -543,29 +517,68 @@ func (b *browserSession) navigate(ctx context.Context, navURL string) (string, e
 		if err := chromedp.Run(navCtx, chromedp.WaitReady("body")); err != nil {
 			logger.Debugf("Browser: WaitReady after navigate: %v", err)
 		}
+		if err := checkBrowserTab(ctx, tabCtx); err != nil {
+			return "", err
+		}
 		return fmt.Sprintf("Navigated to %s", navURL), nil
 	}
 
-	href, textLen, inspectErr := inspectNavigatedPage(tabCtx)
-	return navigateOutcome(navURL, navErr, href, textLen, inspectErr)
+	if !errors.Is(navErr, context.DeadlineExceeded) {
+		return navigateOutcome(navURL, navErr, "", 0, nil)
+	}
+
+	href, inspectErr := browserTabURL(tabCtx)
+	var text string
+	if inspectErr == nil {
+		if err := checkBrowserLocation(ctx, href); err != nil {
+			return "", err
+		}
+		if !strings.HasPrefix(href, "chrome-error://") {
+			text, inspectErr = readPageText(tabCtx)
+		}
+	}
+	return navigateOutcome(navURL, navErr, href, len(text), inspectErr)
 }
 
-func inspectNavigatedPage(tabCtx context.Context) (string, int, error) {
-	ctx, cancel := context.WithTimeout(tabCtx, pageTextTimeout)
+func checkBrowserTab(ctx, tabCtx context.Context) error {
+	href, err := browserTabURL(tabCtx)
+	if err != nil {
+		return err
+	}
+	return checkBrowserLocation(ctx, href)
+}
+
+func browserTabURL(tabCtx context.Context) (string, error) {
+	locationCtx, cancel := context.WithTimeout(tabCtx, pageTextTimeout)
 	defer cancel()
-	var info struct {
-		Href    string `json:"href"`
-		TextLen int    `json:"textLen"`
+	var href string
+	if err := chromedp.Run(locationCtx, chromedp.ActionFunc(func(ctx context.Context) error {
+		tab := chromedp.FromContext(ctx)
+		info, err := target.GetTargetInfo().WithTargetID(tab.Target.TargetID).Do(cdp.WithExecutor(ctx, tab.Browser))
+		if err != nil {
+			return err
+		}
+		href = info.URL
+		return nil
+	})); err != nil {
+		return "", fmt.Errorf("cannot verify browser page URL: %w", err)
 	}
-	js := `(() => {
-		const root = document.body || document.documentElement;
-		const t = (root && root.innerText) || '';
-		return {href: String(location.href || ''), textLen: String(t).length};
-	})()`
-	if err := chromedp.Run(ctx, chromedp.Evaluate(js, &info)); err != nil {
-		return "", 0, err
+	return href, nil
+}
+
+func checkBrowserLocation(ctx context.Context, href string) error {
+	if href == "about:blank" || strings.HasPrefix(href, "chrome-error://") {
+		return nil
 	}
-	return info.Href, info.TextLen, nil
+	return checkBrowserURL(ctx, href, NetworkPolicyFromContext(ctx))
+}
+
+func (b *browserSession) checkedTab(ctx context.Context) (context.Context, error) {
+	tabCtx, err := b.ensureRunning(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return tabCtx, checkBrowserTab(ctx, tabCtx)
 }
 
 func navigateOutcome(requested string, navErr error, href string, textLen int, inspectErr error) (string, error) {
@@ -587,11 +600,11 @@ func isLoadedDocumentURL(href string) bool {
 		return false
 	}
 	lower := strings.ToLower(trimmed)
-	return lower != "about:blank" && !strings.HasPrefix(lower, "chrome://")
+	return lower != "about:blank" && !strings.HasPrefix(lower, "chrome://") && !strings.HasPrefix(lower, "chrome-error://")
 }
 
 func (b *browserSession) snapshot(ctx context.Context) (string, error) {
-	tabCtx, err := b.ensureRunning(ctx)
+	tabCtx, err := b.checkedTab(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -607,6 +620,9 @@ func (b *browserSession) snapshot(ctx context.Context) (string, error) {
 
 	if axErr != nil && (textErr != nil || strings.TrimSpace(text) == "") {
 		return "", fmt.Errorf("failed to create snapshot: accessibility tree: %v; page text: %v", axErr, textErr)
+	}
+	if err := checkBrowserTab(ctx, tabCtx); err != nil {
+		return "", err
 	}
 
 	return encodeBrowserSnapshot(snapshotID, nodes, text, axErr)
@@ -644,24 +660,30 @@ func readPageText(tabCtx context.Context) (string, error) {
 }
 
 func (b *browserSession) clickByRef(ctx context.Context, snapshotID, ref string) (string, error) {
-	tabCtx, err := b.ensureRunning(ctx)
+	tabCtx, err := b.checkedTab(ctx)
 	if err != nil {
 		return "", err
 	}
-	ctx, cancel := browserOpCtx(tabCtx)
+	opCtx, cancel := browserOpCtx(tabCtx)
 	defer cancel()
-	if err := b.manager.ClickByRef(ctx, snapshotID, ref); err != nil {
+	if err := b.manager.ClickByRef(opCtx, snapshotID, ref); err != nil {
 		return "", fmt.Errorf("click failed: %w", err)
+	}
+	if err := checkBrowserTab(ctx, tabCtx); err != nil {
+		return "", err
 	}
 	return fmt.Sprintf("Clicked ref %s (snapshot %s)", ref, snapshotID), nil
 }
 
 func (b *browserSession) clickCSS(ctx context.Context, selector string) (string, error) {
-	tabCtx, err := b.ensureRunning(ctx)
+	tabCtx, err := b.checkedTab(ctx)
 	if err != nil {
 		return "", err
 	}
 	if err := clickCSSOnTab(tabCtx, selector); err != nil {
+		return "", err
+	}
+	if err := checkBrowserTab(ctx, tabCtx); err != nil {
 		return "", err
 	}
 	return fmt.Sprintf("Clicked %s", selector), nil
@@ -680,46 +702,55 @@ func clickCSSOnTab(tabCtx context.Context, selector string) error {
 }
 
 func (b *browserSession) typeByRef(ctx context.Context, snapshotID, ref, value string) (string, error) {
-	tabCtx, err := b.ensureRunning(ctx)
+	tabCtx, err := b.checkedTab(ctx)
 	if err != nil {
 		return "", err
 	}
-	ctx, cancel := browserOpCtx(tabCtx)
+	opCtx, cancel := browserOpCtx(tabCtx)
 	defer cancel()
-	if err := b.manager.TypeByRef(ctx, snapshotID, ref, value); err != nil {
+	if err := b.manager.TypeByRef(opCtx, snapshotID, ref, value); err != nil {
 		return "", fmt.Errorf("type failed: %w", err)
+	}
+	if err := checkBrowserTab(ctx, tabCtx); err != nil {
+		return "", err
 	}
 	return fmt.Sprintf("Typed into ref %s (snapshot %s)", ref, snapshotID), nil
 }
 
 func (b *browserSession) fillCSS(ctx context.Context, selector, value string) (string, error) {
-	tabCtx, err := b.ensureRunning(ctx)
+	tabCtx, err := b.checkedTab(ctx)
 	if err != nil {
 		return "", err
 	}
 	if err := requireVisibleCSSSelector(tabCtx, "fill", selector); err != nil {
 		return "", fmt.Errorf("failed to fill: %w", err)
 	}
-	ctx, cancel := browserOpCtx(tabCtx)
+	opCtx, cancel := browserOpCtx(tabCtx)
 	defer cancel()
-	if err := chromedp.Run(ctx, chromedp.SendKeys(selector, value, chromedp.ByQuery)); err != nil {
+	if err := chromedp.Run(opCtx, chromedp.SendKeys(selector, value, chromedp.ByQuery)); err != nil {
 		return "", fmt.Errorf("failed to fill %q: %w", selector, err)
+	}
+	if err := checkBrowserTab(ctx, tabCtx); err != nil {
+		return "", err
 	}
 	return fmt.Sprintf("Filled %s", selector), nil
 }
 
 func (b *browserSession) screenshotCmd(ctx context.Context) (string, error) {
-	tabCtx, err := b.ensureRunning(ctx)
+	tabCtx, err := b.checkedTab(ctx)
 	if err != nil {
 		return "", err
 	}
 
-	ctx, cancel := browserOpCtx(tabCtx)
+	opCtx, cancel := browserOpCtx(tabCtx)
 	defer cancel()
 
 	var buf []byte
-	if err := chromedp.Run(ctx, chromedp.CaptureScreenshot(&buf)); err != nil {
+	if err := chromedp.Run(opCtx, chromedp.CaptureScreenshot(&buf)); err != nil {
 		return "", fmt.Errorf("failed to take screenshot: %w", err)
+	}
+	if err := checkBrowserTab(ctx, tabCtx); err != nil {
+		return "", err
 	}
 
 	dir := b.screenshotDir
@@ -764,7 +795,7 @@ func (b *browserSession) waitDuration(ctx context.Context, secondsParam string) 
 }
 
 func (b *browserSession) wait(ctx context.Context, selector string) (string, error) {
-	tabCtx, err := b.ensureRunning(ctx)
+	tabCtx, err := b.checkedTab(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -780,7 +811,7 @@ func (b *browserSession) wait(ctx context.Context, selector string) (string, err
 }
 
 func (b *browserSession) getText(ctx context.Context, selector string) (string, error) {
-	tabCtx, err := b.ensureRunning(ctx)
+	tabCtx, err := b.checkedTab(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -790,18 +821,24 @@ func (b *browserSession) getText(ctx context.Context, selector string) (string, 
 		if err != nil {
 			return "", fmt.Errorf("failed to get page text: %w", err)
 		}
+		if err := checkBrowserTab(ctx, tabCtx); err != nil {
+			return "", err
+		}
 		return text, nil
 	}
 	if err := requireVisibleCSSSelector(tabCtx, "text", selector); err != nil {
 		return "", fmt.Errorf("failed to get text: %w", err)
 	}
 
-	ctx, cancel := browserOpCtx(tabCtx)
+	opCtx, cancel := browserOpCtx(tabCtx)
 	defer cancel()
 
 	var text string
-	if err := chromedp.Run(ctx, chromedp.Text(selector, &text, chromedp.ByQuery)); err != nil {
+	if err := chromedp.Run(opCtx, chromedp.Text(selector, &text, chromedp.ByQuery)); err != nil {
 		return "", fmt.Errorf("failed to get text %q: %w", selector, err)
+	}
+	if err := checkBrowserTab(ctx, tabCtx); err != nil {
+		return "", err
 	}
 
 	return text, nil
@@ -853,6 +890,9 @@ func (b *browserSession) focusTab(ctx context.Context, targetID string) (string,
 	if entry, ok := b.tabs[targetID]; ok && entry.ctx.Err() == nil {
 		b.active = targetID
 		b.mu.Unlock()
+		if err := checkBrowserTab(ctx, entry.ctx); err != nil {
+			return "", err
+		}
 		return fmt.Sprintf("Focused tab %s", targetID), nil
 	}
 	b.mu.Unlock()
@@ -872,11 +912,15 @@ func (b *browserSession) focusTab(ctx context.Context, targetID string) (string,
 	}
 	if entry, ok := b.tabs[targetID]; ok && entry.ctx.Err() == nil {
 		cancel()
+		tabCtx = entry.ctx
 	} else {
 		b.tabs[targetID] = &tabEntry{ctx: tabCtx, cancel: cancel}
 	}
 	b.active = targetID
 	b.mu.Unlock()
+	if err := checkBrowserTab(ctx, tabCtx); err != nil {
+		return "", err
+	}
 
 	return fmt.Sprintf("Focused tab %s", targetID), nil
 }

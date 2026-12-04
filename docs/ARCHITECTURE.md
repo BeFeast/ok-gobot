@@ -442,12 +442,12 @@ single source of truth for configuration keys, types, defaults, and descriptions
         "token": {
           "type": "string",
           "default": "",
-          "description": "Bearer token for control endpoints."
+          "description": "Bearer token for control endpoints. Empty provisions a local token file."
         },
         "allow_loopback_without_token": {
           "type": "boolean",
           "default": true,
-          "description": "Allow unauthenticated loopback access when token is empty."
+          "description": "Deprecated and ignored; loopback clients always authenticate."
         }
       }
     },
@@ -747,6 +747,19 @@ single source of truth for configuration keys, types, defaults, and descriptions
           "type": "boolean",
           "default": false,
           "description": "Enable semantic memory index and tools."
+        },
+        "mcp": {
+          "type": "object",
+          "default": {},
+          "description": "Optional MCP server for memory operations.",
+          "properties": {
+            "enabled": {"type": "boolean", "default": false, "description": "Enable the MCP listener."},
+            "token": {"type": "string", "default": "", "description": "Bearer token, required when MCP is enabled."},
+            "host": {"type": "string", "default": "127.0.0.1", "description": "MCP listener bind host."},
+            "port": {"type": "integer", "default": 9233, "description": "MCP listener port."},
+            "endpoint": {"type": "string", "default": "/mcp", "description": "MCP HTTP endpoint path."},
+            "allow_writes": {"type": "boolean", "default": false, "description": "Permit the memory_capture tool to write notes."}
+          }
         },
         "mode": {
           "type": "string",

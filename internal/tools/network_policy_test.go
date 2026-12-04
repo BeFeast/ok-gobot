@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"reflect"
 	"strings"
 	"testing"
 )
@@ -72,8 +71,8 @@ func TestCheckNetworkTarget(t *testing.T) {
 		wantNil bool
 	}{
 		{
-			"nil policy allows all",
-			"https://evil.com",
+			"nil policy allows public IPs",
+			"https://192.0.2.1",
 			nil,
 			true,
 		},
@@ -108,8 +107,8 @@ func TestCheckNetworkTarget(t *testing.T) {
 			false,
 		},
 		{
-			"empty allowlist allows all hosts",
-			"https://anything.com",
+			"empty allowlist permits public IPs",
+			"https://192.0.2.1",
 			&CapabilityPolicy{Network: true},
 			true,
 		},
@@ -858,16 +857,14 @@ func TestApplyPolicy_NetworkAllowlistWrapsTools(t *testing.T) {
 // SSRFSafeTransport — transport-layer IP enforcement
 // ---------------------------------------------------------------------------
 
-func TestSSRFSafeTransport_PreservesProxyConfiguration(t *testing.T) {
+func TestSSRFSafeTransport_DisablesEnvironmentProxy(t *testing.T) {
+	t.Setenv("HTTPS_PROXY", "http://192.0.2.1:3128")
 	transport := SSRFSafeTransport(false)
-	if transport.Proxy == nil {
-		t.Fatal("expected SSRFSafeTransport to preserve ProxyFromEnvironment")
+	if transport.Proxy != nil {
+		t.Fatal("expected SSRFSafeTransport to bypass environment proxies")
 	}
-
-	got := reflect.ValueOf(transport.Proxy).Pointer()
-	want := reflect.ValueOf(http.ProxyFromEnvironment).Pointer()
-	if got != want {
-		t.Fatal("expected SSRFSafeTransport proxy to use http.ProxyFromEnvironment")
+	if _, err := transport.DialContext(context.Background(), "tcp", "100.100.100.100:443"); err == nil || !strings.Contains(err.Error(), "private IP") {
+		t.Fatalf("expected dial to check the target, got %v", err)
 	}
 }
 
@@ -887,7 +884,7 @@ func TestSSRFSafeTransport_BlocksLoopbackAtDialTime(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected SSRFSafeTransport to block loopback connection")
 	}
-	if !strings.Contains(err.Error(), "private/loopback") {
+	if !strings.Contains(err.Error(), "private IP") {
 		t.Errorf("expected private/loopback error, got: %v", err)
 	}
 }

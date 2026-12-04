@@ -298,11 +298,29 @@ marked.setOptions({
 function safeMarkdown(md) { return DOMPurify.sanitize(marked.parse(md)); }
 
 // ─── WebSocket ───────────────────────────────────────────────────────
+let controlToken = '';
+async function startControl() {
+  const ticket = location.hash.slice(1);
+  if (ticket) {
+    history.replaceState(null, '', location.pathname + location.search);
+    try {
+      const response = await fetch('/api/control-token', {method: 'POST', headers: {Authorization: `Bearer ${ticket}`}});
+      if (response.ok) sessionStorage.setItem('control-token', await response.json());
+    } catch (_) {}
+  }
+  controlToken = sessionStorage.getItem('control-token') || '';
+  if (!controlToken) {
+    setStatus('restart ok-gobot web to connect');
+    return;
+  }
+  connect();
+}
+
 function connect() {
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
   const host = location.hostname || '127.0.0.1';
   const port = window.CONTROL_PORT || location.port || '8787';
-  ws = new WebSocket(`${proto}://${host}:${port}/ws`);
+  ws = new WebSocket(`${proto}://${host}:${port}/ws?token=${encodeURIComponent(controlToken)}`);
 
   ws.onopen = () => {
     setStatus('connected');
@@ -637,11 +655,11 @@ function artifactKind(a) {
 function artifactHref(href) {
   if (!href) return '';
   if (/^(https?:|data:image\/)/i.test(href)) return href;
-  if (href.startsWith('/')) {
+  if (/^\/api\/mission\/artifacts\/\d+\/content$/.test(href)) {
     const proto = location.protocol === 'https:' ? 'https' : 'http';
     const host = location.hostname || '127.0.0.1';
     const port = window.CONTROL_PORT || location.port || '8787';
-    return `${proto}://${host}:${port}${href}`;
+    return `${proto}://${host}:${port}${href}?token=${encodeURIComponent(controlToken)}`;
   }
   return '';
 }
@@ -880,7 +898,7 @@ function setStatus(state) {
   dot.className = '';
   dot.id = 'status-dot';
   if (state === 'connected') { dot.classList.add('connected'); text.textContent = 'connected'; }
-  else { text.textContent = 'disconnected'; }
+  else { text.textContent = state; }
 }
 
 function esc(s) {
@@ -937,7 +955,7 @@ setInterval(() => {
 }, 5000);
 
 // Init
-connect();
+startControl();
 </script>
 </body>
 </html>

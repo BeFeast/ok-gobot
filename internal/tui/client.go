@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/http"
 	"time"
 
 	"github.com/gobwas/ws"
@@ -20,11 +21,15 @@ type wsConn struct {
 }
 
 // dialWS establishes a WebSocket connection to the control server.
-func dialWS(addr string) (*wsConn, error) {
+func dialWS(addr, token string) (*wsConn, error) {
 	url := fmt.Sprintf("ws://%s/ws", addr)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	conn, _, _, err := ws.DefaultDialer.Dial(ctx, url)
+	dialer := ws.DefaultDialer
+	if token != "" {
+		dialer.Header = ws.HandshakeHeaderHTTP(http.Header{"Authorization": {"Bearer " + token}})
+	}
+	conn, _, _, err := dialer.Dial(ctx, url)
 	if err != nil {
 		return nil, fmt.Errorf("could not connect to ok-gobot server at %s — is it running? (%w)", addr, err)
 	}
