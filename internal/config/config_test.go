@@ -138,7 +138,11 @@ func TestSavePersistsChatGPTCodexAuthSettings(t *testing.T) {
 			},
 		},
 	}
-	if err := cfg.Save(); err != nil {
+	if err := cfg.Save(
+		Edit{Key: "ai.chatgpt.auth_file", Value: cfg.AI.ChatGPT.AuthFile},
+		Edit{Key: "ai.chatgpt.codex_home", Value: cfg.AI.ChatGPT.CodexHome},
+		Edit{Key: "ai.chatgpt.binary_path", Value: cfg.AI.ChatGPT.BinaryPath},
+	); err != nil {
 		t.Fatalf("Save() error = %v", err)
 	}
 	loaded, err := LoadFrom(configPath)
@@ -510,7 +514,12 @@ func TestSavePersistsObsidianAndMediaServiceConfig(t *testing.T) {
 		},
 		Maestro: MaestroConfig{ReadyLabel: "ready"},
 	}
-	if err := cfg.Save(); err != nil {
+	if err := cfg.Save(
+		Edit{Key: "obsidian.vault_dir", Value: cfg.Obsidian.VaultDir},
+		Edit{Key: "video_summary.scribe_url", Value: cfg.VideoSummary.ScribeURL},
+		Edit{Key: "video_summary.summary_prompt", Value: cfg.VideoSummary.SummaryPrompt},
+		Edit{Key: "youtube_karaoke.base_url", Value: cfg.YouTubeKaraoke.BaseURL},
+	); err != nil {
 		t.Fatalf("Save: %v", err)
 	}
 	data, err := os.ReadFile(configPath)
@@ -518,10 +527,13 @@ func TestSavePersistsObsidianAndMediaServiceConfig(t *testing.T) {
 		t.Fatalf("read saved config: %v", err)
 	}
 	text := string(data)
-	for _, want := range []string{"vault_dir: /vault", "scribe_url: https://scribe.example", "base_url: https://karaoke.example", "summary_prompt: Detailed"} {
-		if !strings.Contains(text, want) {
-			t.Fatalf("saved config missing %q:\n%s", want, text)
-		}
+	loaded, err := LoadFrom(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Obsidian.VaultDir != cfg.Obsidian.VaultDir || loaded.VideoSummary.ScribeURL != cfg.VideoSummary.ScribeURL ||
+		loaded.VideoSummary.SummaryPrompt != cfg.VideoSummary.SummaryPrompt || loaded.YouTubeKaraoke.BaseURL != cfg.YouTubeKaraoke.BaseURL {
+		t.Fatalf("saved config lost media settings:\n%s", text)
 	}
 	if strings.Contains(text, "legacy-should-not-be-written") {
 		t.Fatalf("saved config retained deprecated video_summary.vault_dir:\n%s", text)
@@ -563,7 +575,12 @@ func TestSavePersistsMaestroConfig(t *testing.T) {
 		},
 	}
 
-	if err := cfg.Save(); err != nil {
+	if err := cfg.Save(
+		Edit{Key: "maestro.repo", Value: cfg.Maestro.Repo},
+		Edit{Key: "maestro.ready_label", Value: cfg.Maestro.ReadyLabel},
+		Edit{Key: "maestro.hard_exclude_labels", Value: cfg.Maestro.HardExcludeLabels},
+		Edit{Key: "maestro.limit", Value: cfg.Maestro.Limit},
+	); err != nil {
 		t.Fatalf("Save: %v", err)
 	}
 	loaded, err := LoadFrom(configPath)

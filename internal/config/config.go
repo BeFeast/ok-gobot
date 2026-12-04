@@ -755,7 +755,7 @@ func Load() (*Config, error) {
 	// Migrate legacy openai config to ai config
 	var legacyOpenAI OpenAIConfig
 	if err := v.UnmarshalKey("openai", &legacyOpenAI); err == nil {
-		if legacyOpenAI.APIKey != "" && cfg.AI.APIKey == "" {
+		if legacyOpenAI.APIKey != "" && cfg.AI.APIKey == "" && !strings.EqualFold(strings.TrimSpace(cfg.AI.Provider), "anthropic") {
 			cfg.AI.APIKey = legacyOpenAI.APIKey
 			cfg.AI.Provider = "openai"
 			if legacyOpenAI.Model != "" {
@@ -929,7 +929,7 @@ func LoadFrom(configPath string) (*Config, error) {
 	// Migrate legacy openai config to ai config
 	var legacyOpenAI OpenAIConfig
 	if err := v.UnmarshalKey("openai", &legacyOpenAI); err == nil {
-		if legacyOpenAI.APIKey != "" && cfg.AI.APIKey == "" {
+		if legacyOpenAI.APIKey != "" && cfg.AI.APIKey == "" && !strings.EqualFold(strings.TrimSpace(cfg.AI.Provider), "anthropic") {
 			cfg.AI.APIKey = legacyOpenAI.APIKey
 			cfg.AI.Provider = "openai"
 			if legacyOpenAI.Model != "" {
@@ -959,7 +959,7 @@ func (c *Config) Validate() error {
 
 	// Check AI configuration
 	provider := strings.ToLower(strings.TrimSpace(c.AI.Provider))
-	usesProviderOwnedAuth := provider == "droid" || provider == "chatgpt" || provider == "openai-codex"
+	usesProviderOwnedAuth := provider == "droid" || provider == "chatgpt" || provider == "openai-codex" || provider == "anthropic"
 	if c.AI.APIKey == "" && !usesProviderOwnedAuth {
 		return fmt.Errorf("ai.api_key is required")
 	}
@@ -1142,7 +1142,6 @@ func (c *Config) Validate() error {
 	return nil
 }
 
-// Save writes the current configuration to file
 // validateDeepThink checks ai.deep_think against runtime.cost_tiers. The
 // zero value passes: the feature is off until configured.
 func (c *Config) validateDeepThink(validCostTiers map[string]bool) error {
@@ -1193,158 +1192,6 @@ func (c *Config) validateDeepThink(validCostTiers map[string]bool) error {
 		return fmt.Errorf("ai.deep_think.escalation.enabled is true but no tiers or models are allowed")
 	}
 	return nil
-}
-
-func (c *Config) Save() error {
-	if c.ConfigPath == "" {
-		return fmt.Errorf("config path not set")
-	}
-
-	v := viper.New()
-	v.SetConfigFile(c.ConfigPath)
-
-	// Set values
-	v.Set("telegram.token", c.Telegram.Token)
-	v.Set("telegram.webhook", c.Telegram.Webhook)
-	v.Set("ai.provider", c.AI.Provider)
-	v.Set("ai.api_key", c.AI.APIKey)
-	v.Set("ai.model", c.AI.Model)
-	v.Set("ai.base_url", c.AI.BaseURL)
-	v.Set("ai.fallback_models", c.AI.FallbackModels)
-	v.Set("ai.droid.binary_path", c.AI.Droid.BinaryPath)
-	v.Set("ai.droid.auto_level", c.AI.Droid.AutoLevel)
-	v.Set("ai.droid.work_dir", c.AI.Droid.WorkDir)
-	v.Set("ai.chatgpt.auth_file", c.AI.ChatGPT.AuthFile)
-	v.Set("ai.chatgpt.codex_home", c.AI.ChatGPT.CodexHome)
-	v.Set("ai.chatgpt.binary_path", c.AI.ChatGPT.BinaryPath)
-	v.Set("ai.interaction_model", c.AI.InteractionModel)
-	v.Set("ai.interaction_thinking", c.AI.InteractionThinking)
-	v.Set("ai.deep_think.triggers", c.AI.DeepThink.Triggers)
-	v.Set("ai.deep_think.tier", c.AI.DeepThink.Tier)
-	v.Set("ai.deep_think.thinking", c.AI.DeepThink.Thinking)
-	v.Set("ai.deep_think.escalation.enabled", c.AI.DeepThink.Escalation.Enabled)
-	v.Set("ai.deep_think.escalation.tiers", c.AI.DeepThink.Escalation.Tiers)
-	v.Set("ai.deep_think.escalation.models", c.AI.DeepThink.Escalation.Models)
-	v.Set("ai.deep_think.escalation.on_request_models", c.AI.DeepThink.Escalation.OnRequestModels)
-	v.Set("auth.mode", c.Auth.Mode)
-	v.Set("auth.allowed_users", c.Auth.AllowedUsers)
-	v.Set("auth.admin_id", c.Auth.AdminID)
-	v.Set("groups.default_mode", c.Groups.DefaultMode)
-	v.Set("api.enabled", c.API.Enabled)
-	v.Set("api.port", c.API.Port)
-	v.Set("api.bind_addr", c.API.BindAddr)
-	v.Set("api.api_key", c.API.APIKey)
-	v.Set("api.webhook_chat", c.API.WebhookChat)
-	v.Set("artifacts.roots", c.Artifacts.Roots)
-	v.Set("skills.trust_workspace_scripts", c.Skills.TrustWorkspaceScripts)
-	v.Set("obsidian.vault_dir", c.Obsidian.VaultDir)
-	v.Set("obsidian.read_only", c.Obsidian.ReadOnly)
-	v.Set("tessera.enabled", c.Tessera.Enabled)
-	v.Set("tessera.endpoint", c.Tessera.Endpoint)
-	v.Set("tessera.token_file", c.Tessera.TokenFile)
-	v.Set("tessera.connector_id", c.Tessera.ConnectorID)
-	v.Set("tessera.workspace", c.Tessera.Workspace)
-	v.Set("tessera.instance_id", c.Tessera.InstanceID)
-	v.Set("tessera.account_id", c.Tessera.AccountID)
-	v.Set("tessera.actor_id", c.Tessera.ActorID)
-	v.Set("tessera.sender_id", c.Tessera.SenderID)
-	v.Set("tessera.routes", c.Tessera.Routes)
-	v.Set("tessera.poll_seconds", c.Tessera.PollSeconds)
-	v.Set("gmail_triage", c.GmailTriage)
-	v.Set("t3_pager", c.T3Pager)
-	v.Set("video_summary.scribe_url", c.VideoSummary.ScribeURL)
-	v.Set("video_summary.api_token", c.VideoSummary.APIToken)
-	v.Set("video_summary.summary_prompt", c.VideoSummary.SummaryPrompt)
-	v.Set("video_summary.notes_dir", c.VideoSummary.NotesDir)
-	v.Set("video_summary.poll_interval", c.VideoSummary.PollInterval)
-	v.Set("video_summary.timeout", c.VideoSummary.Timeout)
-	v.Set("video_summary.audio_summary_skill", c.VideoSummary.AudioSummarySkill)
-	if c.VideoSummary.VaultNotes != nil {
-		v.Set("video_summary.vault_notes", *c.VideoSummary.VaultNotes)
-	}
-	v.Set("video_summary.handoff_chat", c.VideoSummary.HandoffChat)
-	v.Set("video_summary.summary_skill", c.VideoSummary.SummarySkill)
-	v.Set("youtube_karaoke.base_url", c.YouTubeKaraoke.BaseURL)
-	v.Set("youtube_karaoke.api_token", c.YouTubeKaraoke.APIToken)
-	v.Set("youtube_karaoke.output_dir", c.YouTubeKaraoke.OutputDir)
-	v.Set("youtube_karaoke.poll_interval", c.YouTubeKaraoke.PollInterval)
-	v.Set("youtube_karaoke.timeout", c.YouTubeKaraoke.Timeout)
-	v.Set("image_gen.model", c.ImageGen.Model)
-	v.Set("image_gen.size", c.ImageGen.Size)
-	v.Set("image_gen.quality", c.ImageGen.Quality)
-	v.Set("tts.provider", c.TTS.Provider)
-	v.Set("tts.default_voice", c.TTS.DefaultVoice)
-	v.Set("memory.enabled", c.Memory.Enabled)
-	v.Set("memory.mode", c.Memory.Mode)
-	v.Set("memory.backend", c.Memory.Backend)
-	v.Set("memory.embeddings_base_url", c.Memory.EmbeddingsBaseURL)
-	v.Set("memory.embeddings_api_key", c.Memory.EmbeddingsAPIKey)
-	v.Set("memory.embeddings_model", c.Memory.EmbeddingsModel)
-	v.Set("memory.extra_paths", c.Memory.ExtraPaths)
-	v.Set("memory.metadata_extraction", c.Memory.MetadataExtraction)
-	v.Set("memory.metadata_model", c.Memory.MetadataModel)
-	v.Set("memory.qmd.binary_path", c.Memory.QMD.BinaryPath)
-	v.Set("memory.qmd.index", c.Memory.QMD.Index)
-	v.Set("memory.qmd.index_path", c.Memory.QMD.IndexPath)
-	v.Set("memory.qmd.search_mode", c.Memory.QMD.SearchMode)
-	v.Set("memory.qmd.timeout", c.Memory.QMD.Timeout)
-	v.Set("memory.qmd.fallback_cooldown", c.Memory.QMD.FallbackCooldown)
-	v.Set("memory.qmd.collections.workspace", c.Memory.QMD.Collections.Workspace)
-	v.Set("memory.qmd.collections.daily_notes", c.Memory.QMD.Collections.DailyNotes)
-	v.Set("memory.qmd.collections.session_transcripts", c.Memory.QMD.Collections.SessionTranscripts)
-	v.Set("memory.qmd.collections.extra_paths", c.Memory.QMD.Collections.ExtraPaths)
-	v.Set("memory.mcp.enabled", c.Memory.MCP.Enabled)
-	v.Set("memory.mcp.host", c.Memory.MCP.Host)
-	v.Set("memory.mcp.port", c.Memory.MCP.Port)
-	v.Set("memory.mcp.endpoint", c.Memory.MCP.Endpoint)
-	v.Set("memory.mcp.allow_writes", c.Memory.MCP.AllowWrites)
-	v.Set("memory.active.enabled", c.Memory.Active.Enabled)
-	v.Set("memory.active.timeout_ms", c.Memory.Active.TimeoutMS)
-	v.Set("memory.active.max_snippets", c.Memory.Active.MaxSnippets)
-	v.Set("memory.active.max_chars", c.Memory.Active.MaxChars)
-	v.Set("memory.active.history_turns", c.Memory.Active.HistoryTurns)
-	v.Set("memory.sessions.enabled", c.Memory.Sessions.Enabled)
-	v.Set("memory.sessions.include_groups", c.Memory.Sessions.IncludeGroups)
-	v.Set("memory.sessions.max_messages_per_session", c.Memory.Sessions.MaxMessagesPerSession)
-	v.Set("memory.curation.enabled", c.Memory.Curation.Enabled)
-	v.Set("memory.curation.schedule", c.Memory.Curation.Schedule)
-	v.Set("memory.curation.days", c.Memory.Curation.Days)
-	v.Set("storage_path", c.StoragePath)
-	v.Set("soul_path", c.SoulPath)
-	v.Set("roles_path", c.RolesPath)
-	v.Set("log_level", c.LogLevel)
-	v.Set("runtime.session_queue_limit", c.Runtime.SessionQueueLimit)
-	if len(c.Runtime.CostTiers) > 0 {
-		v.Set("runtime.cost_tiers", c.Runtime.CostTiers)
-	}
-	if len(c.Runtime.Roles) > 0 {
-		v.Set("runtime.roles", c.Runtime.Roles)
-	}
-	v.Set("session.dm_scope", c.Session.DMScope)
-	v.Set("maestro.repo", c.Maestro.Repo)
-	v.Set("maestro.ready_label", c.Maestro.ReadyLabel)
-	v.Set("maestro.hard_exclude_labels", c.Maestro.HardExcludeLabels)
-	v.Set("maestro.limit", c.Maestro.Limit)
-
-	// Persist fields that were previously omitted causing lossy round-trips.
-	if len(c.Models) > 0 {
-		v.Set("models", c.Models)
-	}
-	if len(c.ModelAliases) > 0 {
-		v.Set("model_aliases", c.ModelAliases)
-	}
-	if len(c.Contacts) > 0 {
-		v.Set("contacts", c.Contacts)
-	}
-	v.Set("control.enabled", c.Control.Enabled)
-	v.Set("control.port", c.Control.Port)
-	v.Set("control.token", c.Control.Token)
-	v.Set("control.allow_loopback_without_token", c.Control.AllowLoopbackWithoutToken)
-	if len(c.Agents) > 0 {
-		v.Set("agents", c.Agents)
-	}
-
-	return v.WriteConfig()
 }
 
 // GetSoulPath returns the soul path, checking env var first

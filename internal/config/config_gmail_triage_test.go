@@ -47,7 +47,7 @@ func TestLoadAndSaveGmailTriage(t *testing.T) {
 		t.Fatalf("profile = %+v", p)
 	}
 
-	if err := cfg.Save(); err != nil {
+	if err := cfg.Save(Edit{Key: "log_level", Value: "debug"}); err != nil {
 		t.Fatalf("Save: %v", err)
 	}
 	again, err := LoadFrom(configPath)
