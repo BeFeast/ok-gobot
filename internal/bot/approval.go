@@ -1,6 +1,7 @@
 package bot
 
 import (
+	"crypto/rand"
 	"fmt"
 	"log"
 	"sort"
@@ -156,8 +157,7 @@ func (am *ApprovalManager) RequestApprovalWithTimeout(chatID int64, command stri
 	am.mu.Lock()
 	defer am.mu.Unlock()
 
-	// Generate unique request ID
-	requestID := fmt.Sprintf("%d_%d", chatID, time.Now().UnixNano())
+	requestID := rand.Text()
 
 	// Create result channel
 	resultCh := make(chan bool, 1)

@@ -165,22 +165,21 @@ func TestCheckSecuritySettings_ControlWithToken(t *testing.T) {
 	}
 }
 
-func TestCheckSecuritySettings_ControlLoopbackWithoutToken(t *testing.T) {
+func TestCheckSecuritySettings_NonLoopbackMemoryMCP(t *testing.T) {
 	t.Parallel()
 	cfg := &config.Config{}
 	cfg.Auth.Mode = "allowlist"
-	cfg.Control.Enabled = true
-	cfg.Control.Token = "token"
-	cfg.Control.AllowLoopbackWithoutToken = true
+	cfg.Memory.MCP.Enabled = true
+	cfg.Memory.MCP.Host = "0.0.0.0"
 
 	results := checkSecuritySettings(cfg)
 
-	found := findResult(results, "Control server loopback auth")
+	found := findResult(results, "Memory MCP bind address")
 	if found == nil {
-		t.Fatal("expected Control server loopback auth result")
+		t.Fatal("expected Memory MCP bind address result")
 	}
 	if !found.warning {
-		t.Error("expected warning for allow_loopback_without_token")
+		t.Error("expected warning for non-loopback memory MCP")
 	}
 }
 

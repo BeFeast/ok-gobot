@@ -2,10 +2,12 @@ package cli
 
 import (
 	"fmt"
+	"net"
 
 	"github.com/spf13/cobra"
 
 	"ok-gobot/internal/config"
+	"ok-gobot/internal/control"
 	"ok-gobot/internal/tui"
 )
 
@@ -47,6 +49,14 @@ In-chat commands:
 			if serverAddr == "" {
 				serverAddr = defaultControlServerAddr
 			}
+			host, _, err := net.SplitHostPort(serverAddr)
+			if err != nil || (host != "127.0.0.1" && host != "localhost") {
+				return fmt.Errorf("control server must be a loopback host and port (use a local tunnel for remote servers)")
+			}
+			token, err := control.ResolveToken(cfg.Control.Token, cfg.ConfigPath, false)
+			if err != nil {
+				return fmt.Errorf("read control token (start the control server first): %w", err)
+			}
 
 			// CLI --models flag takes priority, then config, then default.
 			ml := modelList
@@ -56,6 +66,7 @@ In-chat commands:
 
 			return tui.Run(tui.Options{
 				ServerAddr: serverAddr,
+				Token:      token,
 				ModelList:  ml,
 				STTBaseURL: cfg.STT.BaseURL,
 				STTAPIKey:  cfg.STT.APIKey,

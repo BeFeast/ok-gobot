@@ -425,7 +425,6 @@ control:
   enabled: true
   port: 8787
   token: ""
-  allow_loopback_without_token: true
 ```
 
 Disabled by default. Binds to `127.0.0.1` only.
@@ -436,13 +435,13 @@ Disabled by default. Binds to `127.0.0.1` only.
 ws://127.0.0.1:8787/ws
 ```
 
-Authentication (when `token` is set):
+Authentication is required for `/ws` and `/api/mission/*`:
 - Header: `Authorization: Bearer <token>`
-- Query: `?token=<token>`
+- Browser-compatible query: `?token=<token>` (WebSocket and mission artifact downloads only)
 
-Loopback connections skip token check when `allow_loopback_without_token: true`.
+When `token` is empty, the server provisions a random token in the `0600` file `control-token` next to the config. The TUI and `ok-gobot web` use that token automatically. `allow_loopback_without_token` no longer has any effect.
 
-Origin header is validated to prevent cross-site WebSocket hijacking.
+The Host header must be `127.0.0.1:<control port>` or `localhost:<control port>`. WebSocket Origin, when present, must be a loopback HTTP origin with an explicit port. Mission routes do not enable CORS.
 
 ## Message Format
 

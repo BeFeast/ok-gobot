@@ -39,7 +39,7 @@ type ControlConfig struct {
 	Enabled                   bool   `mapstructure:"enabled"`
 	Port                      int    `mapstructure:"port"`
 	Token                     string `mapstructure:"token"`
-	AllowLoopbackWithoutToken bool   `mapstructure:"allow_loopback_without_token"`
+	AllowLoopbackWithoutToken bool   `mapstructure:"allow_loopback_without_token"` // Deprecated; ignored, loopback clients always authenticate
 }
 
 // RuntimeConfig holds runtime mailbox configuration.
@@ -538,6 +538,7 @@ type MemoryQMDCollectionsConfig struct {
 // MemoryMCPConfig holds memory MCP server configuration
 type MemoryMCPConfig struct {
 	Enabled     bool   `mapstructure:"enabled"`      // Enable memory MCP server
+	Token       string `mapstructure:"token"`        // Required bearer token when serving MCP
 	Host        string `mapstructure:"host"`         // Bind host (default loopback only)
 	Port        int    `mapstructure:"port"`         // MCP server port
 	Endpoint    string `mapstructure:"endpoint"`     // MCP endpoint path
@@ -655,6 +656,7 @@ func Load() (*Config, error) {
 	v.SetDefault("memory.qmd.fallback_cooldown", "1m")
 	v.SetDefault("memory.qmd.collections.extra_paths", []string{})
 	v.SetDefault("memory.mcp.enabled", false)
+	v.SetDefault("memory.mcp.token", "")
 	v.SetDefault("memory.mcp.host", "127.0.0.1")
 	v.SetDefault("memory.mcp.port", 9233)
 	v.SetDefault("memory.mcp.endpoint", "/mcp")
@@ -848,6 +850,7 @@ func LoadFrom(configPath string) (*Config, error) {
 	v.SetDefault("memory.qmd.fallback_cooldown", "1m")
 	v.SetDefault("memory.qmd.collections.extra_paths", []string{})
 	v.SetDefault("memory.mcp.enabled", false)
+	v.SetDefault("memory.mcp.token", "")
 	v.SetDefault("memory.mcp.host", "127.0.0.1")
 	v.SetDefault("memory.mcp.port", 9233)
 	v.SetDefault("memory.mcp.endpoint", "/mcp")
@@ -1294,6 +1297,7 @@ func (c *Config) Save() error {
 	v.Set("memory.qmd.collections.session_transcripts", c.Memory.QMD.Collections.SessionTranscripts)
 	v.Set("memory.qmd.collections.extra_paths", c.Memory.QMD.Collections.ExtraPaths)
 	v.Set("memory.mcp.enabled", c.Memory.MCP.Enabled)
+	v.Set("memory.mcp.token", c.Memory.MCP.Token)
 	v.Set("memory.mcp.host", c.Memory.MCP.Host)
 	v.Set("memory.mcp.port", c.Memory.MCP.Port)
 	v.Set("memory.mcp.endpoint", c.Memory.MCP.Endpoint)

@@ -237,6 +237,7 @@ memory:
       extra_paths: []
   mcp:
     enabled: false       # Optional MCP server for cross-tool memory access
+    token: ""            # Required if enabled; set a strong bearer token
     host: "127.0.0.1"    # Local-only by default
     port: 9233
     endpoint: "/mcp"

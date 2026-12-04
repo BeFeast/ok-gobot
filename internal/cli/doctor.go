@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 	"ok-gobot/internal/ai"
 	"ok-gobot/internal/browser"
 	"ok-gobot/internal/config"
+	"ok-gobot/internal/control"
 )
 
 // ANSI color codes
@@ -550,29 +552,31 @@ func checkSecuritySettings(cfg *config.Config) []checkResult {
 
 	// Control server checks.
 	if cfg.Control.Enabled {
-		if cfg.Control.Token == "" {
+		if _, err := control.ResolveToken(cfg.Control.Token, cfg.ConfigPath, false); err != nil {
 			results = append(results, checkResult{
 				name:     "Control server token",
 				required: true,
 				warning:  true,
-				message: "control.enabled is true but control.token is empty.\n" +
-					"  Harden: set control.token to a strong secret.",
+				message:  "Control token unavailable; start the server to provision it or set control.token.",
 			})
 		} else {
 			results = append(results, checkResult{
 				name:    "Control server token",
 				passed:  true,
-				message: "control.token is set",
+				message: "Control token is available",
 			})
 		}
 
-		if cfg.Control.AllowLoopbackWithoutToken {
+	}
+	if cfg.Memory.MCP.Enabled {
+		host := cfg.Memory.MCP.Host
+		ip, _ := netip.ParseAddr(host)
+		if host != "" && host != "localhost" && !ip.Unmap().IsLoopback() {
 			results = append(results, checkResult{
-				name:     "Control server loopback auth",
+				name:     "Memory MCP bind address",
 				required: true,
 				warning:  true,
-				message: "control.allow_loopback_without_token is true -- loopback clients skip token auth.\n" +
-					"  Harden: set control.allow_loopback_without_token to false.",
+				message:  "memory.mcp.host is not loopback; keep the MCP bearer token off untrusted networks.",
 			})
 		}
 	}

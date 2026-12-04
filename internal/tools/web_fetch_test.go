@@ -89,8 +89,8 @@ func TestValidateURL(t *testing.T) {
 		{"Localhost HTTP", "http://localhost", true, "localhost"},
 		{"Localhost HTTPS", "https://localhost", true, "localhost"},
 		{"Localhost with port", "http://localhost:8080", true, "localhost"},
-		{"0.0.0.0", "http://0.0.0.0", true, "localhost"},
-		{"0.0.0.0 with port", "http://0.0.0.0:8080", true, "localhost"},
+		{"0.0.0.0", "http://0.0.0.0", true, "private IP"},
+		{"0.0.0.0 with port", "http://0.0.0.0:8080", true, "private IP"},
 
 		// Loopback IPs
 		{"127.0.0.1", "http://127.0.0.1", true, "private IP"},

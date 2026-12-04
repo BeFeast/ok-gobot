@@ -1,6 +1,8 @@
 package api
 
 import (
+	"crypto/subtle"
+	"mime"
 	"net/http"
 	"strings"
 )
@@ -27,7 +29,7 @@ func authMiddleware(apiKey string) func(http.Handler) http.Handler {
 			}
 
 			// Validate API key
-			if providedKey != apiKey {
+			if apiKey == "" || subtle.ConstantTimeCompare([]byte(providedKey), []byte(apiKey)) != 1 {
 				writeJSONError(w, "Unauthorized: invalid or missing API key", http.StatusUnauthorized)
 				return
 			}
@@ -35,6 +37,15 @@ func authMiddleware(apiKey string) func(http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 		})
 	}
+}
+
+func requireJSON(w http.ResponseWriter, r *http.Request) bool {
+	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || mediaType != "application/json" {
+		writeJSONError(w, "Content-Type must be application/json", http.StatusUnsupportedMediaType)
+		return false
+	}
+	return true
 }
 
 // loggingMiddleware logs HTTP requests

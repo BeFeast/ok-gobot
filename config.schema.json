@@ -414,7 +414,7 @@
       "properties": {
         "allow_loopback_without_token": {
           "default": true,
-          "description": "Allow unauthenticated loopback access when token is empty.",
+          "description": "Deprecated and ignored; loopback clients always authenticate.",
           "type": "boolean"
         },
         "enabled": {
@@ -429,7 +429,7 @@
         },
         "token": {
           "default": "",
-          "description": "Bearer token for control endpoints.",
+          "description": "Bearer token for control endpoints. Empty provisions a local token file.",
           "type": "string"
         }
       },
@@ -777,6 +777,44 @@
             "type": "object"
           },
           "type": "array"
+        },
+        "mcp": {
+          "additionalProperties": false,
+          "default": {},
+          "description": "Optional MCP server for memory operations.",
+          "properties": {
+            "allow_writes": {
+              "default": false,
+              "description": "Permit the memory_capture tool to write notes.",
+              "type": "boolean"
+            },
+            "enabled": {
+              "default": false,
+              "description": "Enable the MCP listener.",
+              "type": "boolean"
+            },
+            "endpoint": {
+              "default": "/mcp",
+              "description": "MCP HTTP endpoint path.",
+              "type": "string"
+            },
+            "host": {
+              "default": "127.0.0.1",
+              "description": "MCP listener bind host.",
+              "type": "string"
+            },
+            "port": {
+              "default": 9233,
+              "description": "MCP listener port.",
+              "type": "integer"
+            },
+            "token": {
+              "default": "",
+              "description": "Bearer token, required when MCP is enabled.",
+              "type": "string"
+            }
+          },
+          "type": "object"
         },
         "mode": {
           "default": "eager",

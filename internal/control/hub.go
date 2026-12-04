@@ -17,6 +17,7 @@ type client struct {
 	hub          *Hub
 	conn         net.Conn
 	send         chan []byte
+	dropped      uint64
 	done         chan struct{}
 	wmu          sync.Mutex // serialises all writes to conn
 	tuiConnected bool
@@ -71,18 +72,21 @@ func (h *Hub) Run() {
 				close(c.send)
 			}
 			h.mu.Unlock()
-			log.Printf("[control/hub] client disconnected (%s)", c.conn.RemoteAddr())
+			log.Printf("[control/hub] client disconnected (%s, dropped=%d)", c.conn.RemoteAddr(), c.dropped)
 
 		case msg := <-h.broadcast:
-			h.mu.RLock()
+			h.mu.Lock()
 			for c := range h.clients {
 				select {
 				case c.send <- msg:
 				default:
-					// Slow client — drop the message rather than block.
+					c.dropped++
+					if c.dropped == 1 {
+						log.Printf("[control/hub] dropping messages for slow client (%s)", c.conn.RemoteAddr())
+					}
 				}
 			}
-			h.mu.RUnlock()
+			h.mu.Unlock()
 		}
 	}
 }

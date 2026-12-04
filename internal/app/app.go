@@ -494,6 +494,7 @@ func (a *App) Start(ctx context.Context) error {
 	if a.config.Memory.MCP.Enabled {
 		mcpCfg := memorymcp.Config{
 			Enabled:     a.config.Memory.MCP.Enabled,
+			Token:       a.config.Memory.MCP.Token,
 			Host:        a.config.Memory.MCP.Host,
 			Port:        a.config.Memory.MCP.Port,
 			Endpoint:    a.config.Memory.MCP.Endpoint,
@@ -642,11 +643,14 @@ func (a *App) Start(ctx context.Context) error {
 
 	// Initialize and start control server if enabled
 	if a.config.Control.Enabled {
+		token, err := control.ResolveToken(a.config.Control.Token, a.config.ConfigPath, true)
+		if err != nil {
+			return fmt.Errorf("control token: %w", err)
+		}
 		ctrlCfg := control.Config{
-			Enabled:                   a.config.Control.Enabled,
-			Port:                      a.config.Control.Port,
-			Token:                     a.config.Control.Token,
-			AllowLoopbackWithoutToken: a.config.Control.AllowLoopbackWithoutToken,
+			Enabled: a.config.Control.Enabled,
+			Port:    a.config.Control.Port,
+			Token:   token,
 		}
 		adapter := &stateAdapter{b: a.bot, cfg: a.config}
 		a.controlServer = control.New(ctrlCfg, adapter)

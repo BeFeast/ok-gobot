@@ -142,6 +142,7 @@ func TestFrontendVerifyTool_URLTimeout(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
+	ctx = ContextWithNetworkPolicy(ctx, &CapabilityPolicy{Network: true, AllowInternalNetworks: true})
 	result, err := tool.ExecuteJSON(ctx, map[string]string{
 		"url":          "http://127.0.0.1:19876", // unlikely to be in use
 		"wait_timeout": "1",                      // 1 second timeout
@@ -239,7 +240,8 @@ func TestFrontendVerifyTool_ExecuteJSONMissingDevCommandClearFailure(t *testing.
 	tool := NewFrontendVerifyTool("", "", "", nil)
 	tool.lookPath = func(string) (string, error) { return "", os.ErrNotExist }
 
-	_, err := tool.ExecuteJSON(context.Background(), map[string]string{
+	ctx := ContextWithNetworkPolicy(context.Background(), &CapabilityPolicy{Network: true, AllowInternalNetworks: true, Shell: true})
+	_, err := tool.ExecuteJSON(ctx, map[string]string{
 		"url":        "http://127.0.0.1:19876",
 		"work_dir":   dir,
 		"auto_start": "true",
@@ -279,7 +281,8 @@ func TestFrontendVerifyTool_ScreenshotNoAI(t *testing.T) {
 	tool := NewFrontendVerifyTool("", "", "", nil)
 	tool.screenshotDir = dir
 
-	result, err := tool.ExecuteJSON(context.Background(), map[string]string{
+	ctx := ContextWithNetworkPolicy(context.Background(), &CapabilityPolicy{Network: true, AllowInternalNetworks: true})
+	result, err := tool.ExecuteJSON(ctx, map[string]string{
 		"url":          srv.URL,
 		"wait_timeout": "5",
 		"max_retries":  "1",
@@ -353,9 +356,25 @@ func TestFrontendVerifyTool_WaitForURL_Success(t *testing.T) {
 
 	tool := NewFrontendVerifyTool("", "", "", nil)
 	ctx := context.Background()
+	ctx = ContextWithNetworkPolicy(ctx, &CapabilityPolicy{Network: true, AllowInternalNetworks: true})
 	err := tool.waitForURL(ctx, srv.URL, 5*time.Second)
 	if err != nil {
 		t.Errorf("expected no error, got: %v", err)
+	}
+}
+
+func TestFrontendVerifyDeniesUnsafeTargetAndShellStart(t *testing.T) {
+	tool := NewFrontendVerifyTool("", "", "", nil)
+	if _, err := tool.ExecuteJSON(context.Background(), map[string]string{"url": "http://127.0.0.1"}); err == nil {
+		t.Fatal("loopback must be denied without a policy override")
+	}
+	ctx := ContextWithNetworkPolicy(context.Background(), &CapabilityPolicy{Network: true, AllowInternalNetworks: true})
+	for key, value := range map[string]string{"command": "exit 0", "auto_start": "true", "work_dir": "."} {
+		_, err := tool.ExecuteJSON(ctx, map[string]string{"url": "http://127.0.0.1", key: value})
+		denial, ok := IsToolDenial(err)
+		if !ok || denial.Family != "shell" {
+			t.Errorf("%s: expected shell denial, got %v", key, err)
+		}
 	}
 }
 
