@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"sort"
 	"strings"
-	"time"
 
 	"ok-gobot/internal/logger"
 )
@@ -35,7 +34,6 @@ var (
 // OpenAI Responses API SSE format, authenticated from the Codex-owned auth cache.
 type ChatGPTClient struct {
 	config       ProviderConfig
-	httpClient   *http.Client
 	streamClient *http.Client
 	auth         *chatGPTAuthManager
 }
@@ -54,11 +52,8 @@ func NewChatGPTClient(config ProviderConfig) *ChatGPTClient {
 		config.Model = "gpt-5.6-sol"
 	}
 	return &ChatGPTClient{
-		config: config,
-		httpClient: &http.Client{
-			Timeout: 180 * time.Second,
-		},
-		streamClient: &http.Client{},
+		config:       config,
+		streamClient: streamHTTPClient(config.StreamTimeouts),
 		auth:         newChatGPTAuthManager(config),
 	}
 }
@@ -456,16 +451,13 @@ func (c *ChatGPTClient) Complete(ctx context.Context, messages []Message) (strin
 		return "", fmt.Errorf("failed to marshal request: %w", err)
 	}
 
-	resp, err := c.doRequest(ctx, jsonData, c.httpClient)
+	stream := newStreamWatchdog(ctx, c.config)
+	defer stream.close()
+	resp, err := c.doRequest(stream.ctx, jsonData, c.streamClient)
 	if err != nil {
 		return "", err
 	}
 	defer resp.Body.Close()
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", fmt.Errorf("failed to read response: %w", err)
-	}
 
 	if resp.StatusCode != http.StatusOK {
 		return "", &BackendHTTPError{Provider: "ChatGPT", StatusCode: resp.StatusCode}
@@ -474,18 +466,28 @@ func (c *ChatGPTClient) Complete(ctx context.Context, messages []Message) (strin
 	// API returns SSE stream even for Complete — collect all text delta chunks
 	var text strings.Builder
 	var completedText string
-	scanner := bufio.NewScanner(bytes.NewReader(body))
+	stream.start()
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	completed := false
 	for scanner.Scan() {
-		line := scanner.Text()
-		if !strings.HasPrefix(line, "data: ") {
+		if err := stream.readError(nil); err != nil {
+			return "", err
+		}
+		data, ok := streamData(scanner.Text())
+		if !ok {
 			continue
 		}
-		data := strings.TrimPrefix(line, "data: ")
 		if data == "[DONE]" {
+			completed = true
 			break
 		}
 		var evt map[string]interface{}
-		if err := json.Unmarshal([]byte(data), &evt); err != nil {
+		ok, err := stream.parse(data, &evt)
+		if err != nil {
+			return "", err
+		}
+		if !ok {
 			continue
 		}
 		if evtType, _ := evt["type"].(string); evtType == "response.output_text.delta" {
@@ -497,15 +499,26 @@ func (c *ChatGPTClient) Complete(ctx context.Context, messages []Message) (strin
 			if err := json.Unmarshal([]byte(data), &completed); err == nil {
 				completedText = completedChatGPTText(completed)
 			}
+			return firstChatGPTText(text.String(), completedText), nil
 		}
 	}
-
-	if text.Len() == 0 {
-		text.WriteString(completedText)
+	if err := stream.readError(scanner.Err()); err != nil {
+		return "", fmt.Errorf("ChatGPT API stream read error: %w", err)
 	}
+	if !completed {
+		return "", errChatGPTStreamEndedEarly
+	}
+
 	content := text.String()
 	logger.Debugf("ChatGPT Complete response: len=%d", len(content))
 	return content, nil
+}
+
+func firstChatGPTText(streamed, completed string) string {
+	if streamed != "" {
+		return streamed
+	}
+	return completed
 }
 
 // CompleteWithTools sends messages with tool definitions and returns the full response.
@@ -540,7 +553,9 @@ func (c *ChatGPTClient) CompleteWithTools(ctx context.Context, messages []ChatMe
 		return nil, fmt.Errorf("failed to marshal request: %w", err)
 	}
 
-	resp, err := c.doRequest(ctx, jsonData, c.streamClient)
+	stream := newStreamWatchdog(ctx, c.config)
+	defer stream.close()
+	resp, err := c.doRequest(stream.ctx, jsonData, c.streamClient)
 	if err != nil {
 		return nil, err
 	}
@@ -555,18 +570,22 @@ func (c *ChatGPTClient) CompleteWithTools(ctx context.Context, messages []ChatMe
 	var toolCalls []ToolCall
 	toolCallsMap := make(map[int]*ToolCall)
 	var terminalErr error
+	completedResponse := false
 
 	scanner := bufio.NewScanner(resp.Body)
 	// Increase buffer size for large SSE events
 	buf := make([]byte, 0, 64*1024)
 	scanner.Buffer(buf, 1024*1024)
 
+	stream.start()
 	for scanner.Scan() {
-		line := scanner.Text()
-		if !strings.HasPrefix(line, "data: ") {
+		if err := stream.readError(nil); err != nil {
+			return nil, err
+		}
+		data, ok := streamData(scanner.Text())
+		if !ok {
 			continue
 		}
-		data := strings.TrimPrefix(line, "data: ")
 		if data == "[DONE]" {
 			break
 		}
@@ -574,7 +593,11 @@ func (c *ChatGPTClient) CompleteWithTools(ctx context.Context, messages []ChatMe
 		var event struct {
 			Type string `json:"type"`
 		}
-		if err := json.Unmarshal([]byte(data), &event); err != nil {
+		ok, err := stream.parse(data, &event)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
 			continue
 		}
 
@@ -651,6 +674,7 @@ func (c *ChatGPTClient) CompleteWithTools(ctx context.Context, messages []ChatMe
 		case "response.completed":
 			var completed chatGPTResponseCompleted
 			if err := json.Unmarshal([]byte(data), &completed); err == nil {
+				completedResponse = true
 				if fullText.Len() == 0 {
 					fullText.WriteString(completedChatGPTText(completed))
 				}
@@ -663,16 +687,19 @@ func (c *ChatGPTClient) CompleteWithTools(ctx context.Context, messages []ChatMe
 		case "response.failed", "response.incomplete":
 			terminalErr = chatGPTTerminalError([]byte(data), event.Type)
 		}
-		if terminalErr != nil {
+		if terminalErr != nil || completedResponse {
 			break
 		}
 	}
 
-	if err := scanner.Err(); err != nil {
+	if err := stream.readError(scanner.Err()); err != nil {
 		return nil, fmt.Errorf("ChatGPT API stream read error: %w", err)
 	}
 	if terminalErr != nil {
 		return nil, terminalErr
+	}
+	if !completedResponse {
+		return nil, errChatGPTStreamEndedEarly
 	}
 	if len(toolCalls) == 0 {
 		toolCalls = orderedChatGPTToolCalls(toolCallsMap)
@@ -734,7 +761,9 @@ func (c *ChatGPTClient) CompleteStream(ctx context.Context, messages []Message) 
 			return
 		}
 
-		resp, err := c.doRequest(ctx, jsonData, c.streamClient)
+		stream := newStreamWatchdog(ctx, c.config)
+		defer stream.close()
+		resp, err := c.doRequest(stream.ctx, jsonData, c.streamClient)
 		if err != nil {
 			ch <- StreamChunk{Error: err}
 			return
@@ -752,19 +781,19 @@ func (c *ChatGPTClient) CompleteStream(ctx context.Context, messages []Message) 
 		streamedText := false
 		var terminalErr error
 
+		stream.start()
 		for scanner.Scan() {
 			select {
-			case <-ctx.Done():
-				ch <- StreamChunk{Error: ctx.Err(), Done: true}
+			case <-stream.ctx.Done():
+				ch <- StreamChunk{Error: context.Cause(stream.ctx), Done: true}
 				return
 			default:
 			}
 
-			line := scanner.Text()
-			if !strings.HasPrefix(line, "data: ") {
+			data, ok := streamData(scanner.Text())
+			if !ok {
 				continue
 			}
-			data := strings.TrimPrefix(line, "data: ")
 			if data == "[DONE]" {
 				break
 			}
@@ -772,7 +801,12 @@ func (c *ChatGPTClient) CompleteStream(ctx context.Context, messages []Message) 
 			var event struct {
 				Type string `json:"type"`
 			}
-			if err := json.Unmarshal([]byte(data), &event); err != nil {
+			ok, err := stream.parse(data, &event)
+			if err != nil {
+				ch <- StreamChunk{Error: err, Done: true}
+				return
+			}
+			if !ok {
 				continue
 			}
 
@@ -815,7 +849,7 @@ func (c *ChatGPTClient) CompleteStream(ctx context.Context, messages []Message) 
 			}
 		}
 
-		if err := scanner.Err(); err != nil {
+		if err := stream.readError(scanner.Err()); err != nil {
 			ch <- StreamChunk{Error: fmt.Errorf("stream read error: %w", err)}
 			return
 		}
@@ -875,7 +909,9 @@ func (c *ChatGPTClient) CompleteStreamWithTools(ctx context.Context, messages []
 			return
 		}
 
-		resp, err := c.doRequest(ctx, jsonData, c.streamClient)
+		stream := newStreamWatchdog(ctx, c.config)
+		defer stream.close()
+		resp, err := c.doRequest(stream.ctx, jsonData, c.streamClient)
 		if err != nil {
 			ch <- StreamChunk{Error: err}
 			return
@@ -899,19 +935,19 @@ func (c *ChatGPTClient) CompleteStreamWithTools(ctx context.Context, messages []
 		eventsSeen, unhandledEvents := 0, 0
 		lastEventType := ""
 
+		stream.start()
 		for scanner.Scan() {
 			select {
-			case <-ctx.Done():
-				ch <- StreamChunk{Error: ctx.Err(), Done: true}
+			case <-stream.ctx.Done():
+				ch <- StreamChunk{Error: context.Cause(stream.ctx), Done: true}
 				return
 			default:
 			}
 
-			line := scanner.Text()
-			if !strings.HasPrefix(line, "data: ") {
+			data, ok := streamData(scanner.Text())
+			if !ok {
 				continue
 			}
-			data := strings.TrimPrefix(line, "data: ")
 			if data == "[DONE]" {
 				lastEventType = "[DONE]"
 				break
@@ -920,7 +956,12 @@ func (c *ChatGPTClient) CompleteStreamWithTools(ctx context.Context, messages []
 			var event struct {
 				Type string `json:"type"`
 			}
-			if err := json.Unmarshal([]byte(data), &event); err != nil {
+			ok, err := stream.parse(data, &event)
+			if err != nil {
+				ch <- StreamChunk{Error: err, Done: true}
+				return
+			}
+			if !ok {
 				continue
 			}
 			eventsSeen++
@@ -1055,7 +1096,7 @@ func (c *ChatGPTClient) CompleteStreamWithTools(ctx context.Context, messages []
 			}
 		}
 
-		if err := scanner.Err(); err != nil {
+		if err := stream.readError(scanner.Err()); err != nil {
 			ch <- StreamChunk{Error: fmt.Errorf("stream read error: %w", err)}
 			return
 		}

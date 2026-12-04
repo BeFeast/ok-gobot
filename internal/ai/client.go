@@ -59,6 +59,7 @@ type ProviderConfig struct {
 	// OAuthStorePath is used by providers with refreshable OAuth credentials (Anthropic).
 	// Empty means provider defaults are used.
 	OAuthStorePath string
+	StreamTimeouts StreamTimeouts
 }
 
 // OpenAICompatibleClient implements Client for OpenAI-compatible APIs
@@ -354,6 +355,8 @@ func (c *OpenAICompatibleClient) CompleteStream(ctx context.Context, messages []
 
 	go func() {
 		defer close(ch)
+		stream := newStreamWatchdog(ctx, c.config)
+		defer stream.close()
 
 		reqBody := chatCompletionRequest{
 			Model:           c.config.Model,
@@ -369,7 +372,7 @@ func (c *OpenAICompatibleClient) CompleteStream(ctx context.Context, messages []
 		}
 
 		req, err := http.NewRequestWithContext(
-			ctx,
+			stream.ctx,
 			"POST",
 			c.config.BaseURL+"/chat/completions",
 			bytes.NewBuffer(jsonData),
@@ -388,17 +391,20 @@ func (c *OpenAICompatibleClient) CompleteStream(ctx context.Context, messages []
 			req.Header.Set("X-Title", "ok-gobot")
 		}
 
-		// Use a client without timeout for streaming
-		streamClient := &http.Client{}
-		resp, err := streamClient.Do(req)
+		resp, err := streamHTTPClient(c.config.StreamTimeouts).Do(req)
 		if err != nil {
 			ch <- StreamChunk{Error: fmt.Errorf("request failed: %w", err)}
 			return
 		}
 		defer resp.Body.Close()
+		stream.start()
 
 		if resp.StatusCode != http.StatusOK {
-			body, _ := io.ReadAll(resp.Body)
+			body, err := io.ReadAll(resp.Body)
+			if err := stream.readError(err); err != nil {
+				ch <- StreamChunk{Error: err, Done: true}
+				return
+			}
 			ch <- StreamChunk{Error: fmt.Errorf("API error (status %d): %s", resp.StatusCode, string(body))}
 			return
 		}
@@ -407,29 +413,29 @@ func (c *OpenAICompatibleClient) CompleteStream(ctx context.Context, messages []
 		scanner.Buffer(make([]byte, 0, sseInitialBufferBytes), sseMaxLineBytes)
 		for scanner.Scan() {
 			select {
-			case <-ctx.Done():
-				ch <- StreamChunk{Error: ctx.Err(), Done: true}
+			case <-stream.ctx.Done():
+				ch <- StreamChunk{Error: context.Cause(stream.ctx), Done: true}
 				return
 			default:
 			}
 
-			line := scanner.Text()
-			if line == "" {
+			data, ok := streamData(scanner.Text())
+			if !ok {
 				continue
 			}
 
-			if !strings.HasPrefix(line, "data: ") {
-				continue
-			}
-
-			data := strings.TrimPrefix(line, "data: ")
 			if data == "[DONE]" {
 				ch <- StreamChunk{Done: true}
 				return
 			}
 
 			var chunk streamChunkResponse
-			if err := json.Unmarshal([]byte(data), &chunk); err != nil {
+			ok, err := stream.parse(data, &chunk)
+			if err != nil {
+				ch <- StreamChunk{Error: err, Done: true}
+				return
+			}
+			if !ok {
 				continue
 			}
 
@@ -440,12 +446,17 @@ func (c *OpenAICompatibleClient) CompleteStream(ctx context.Context, messages []
 					FinishReason: choice.FinishReason,
 					Done:         choice.FinishReason != "",
 				}
+				if choice.FinishReason != "" {
+					return
+				}
 			}
 		}
 
-		if err := scanner.Err(); err != nil {
-			ch <- StreamChunk{Error: fmt.Errorf("stream read error: %w", err)}
+		if err := stream.readError(scanner.Err()); err != nil {
+			ch <- StreamChunk{Error: fmt.Errorf("stream read error: %w", err), Done: true}
+			return
 		}
+		ch <- StreamChunk{Done: true, FinishReason: "incomplete"}
 	}()
 
 	return ch
@@ -482,6 +493,8 @@ func (c *OpenAICompatibleClient) CompleteStreamWithTools(ctx context.Context, me
 
 	go func() {
 		defer close(ch)
+		stream := newStreamWatchdog(ctx, c.config)
+		defer stream.close()
 
 		reqBody := ChatCompletionRequest{
 			Model:           c.config.Model,
@@ -498,7 +511,7 @@ func (c *OpenAICompatibleClient) CompleteStreamWithTools(ctx context.Context, me
 		}
 
 		req, err := http.NewRequestWithContext(
-			ctx,
+			stream.ctx,
 			"POST",
 			c.config.BaseURL+"/chat/completions",
 			bytes.NewBuffer(jsonData),
@@ -517,17 +530,20 @@ func (c *OpenAICompatibleClient) CompleteStreamWithTools(ctx context.Context, me
 			req.Header.Set("X-Title", "ok-gobot")
 		}
 
-		// Use a client without timeout for streaming
-		streamClient := &http.Client{}
-		resp, err := streamClient.Do(req)
+		resp, err := streamHTTPClient(c.config.StreamTimeouts).Do(req)
 		if err != nil {
 			ch <- StreamChunk{Error: fmt.Errorf("request failed: %w", err)}
 			return
 		}
 		defer resp.Body.Close()
+		stream.start()
 
 		if resp.StatusCode != http.StatusOK {
-			body, _ := io.ReadAll(resp.Body)
+			body, err := io.ReadAll(resp.Body)
+			if err := stream.readError(err); err != nil {
+				ch <- StreamChunk{Error: err, Done: true}
+				return
+			}
 			ch <- StreamChunk{Error: fmt.Errorf("API error (status %d): %s", resp.StatusCode, string(body))}
 			return
 		}
@@ -535,28 +551,22 @@ func (c *OpenAICompatibleClient) CompleteStreamWithTools(ctx context.Context, me
 		// Track tool calls being built incrementally
 		toolCallsMap := make(map[int]*ToolCall)
 		lastToolCallIdx := 0
-		var contentBuilder strings.Builder
 
 		scanner := bufio.NewScanner(resp.Body)
 		scanner.Buffer(make([]byte, 0, sseInitialBufferBytes), sseMaxLineBytes)
 		for scanner.Scan() {
 			select {
-			case <-ctx.Done():
-				ch <- StreamChunk{Error: ctx.Err(), Done: true}
+			case <-stream.ctx.Done():
+				ch <- StreamChunk{Error: context.Cause(stream.ctx), Done: true}
 				return
 			default:
 			}
 
-			line := scanner.Text()
-			if line == "" {
+			data, ok := streamData(scanner.Text())
+			if !ok {
 				continue
 			}
 
-			if !strings.HasPrefix(line, "data: ") {
-				continue
-			}
-
-			data := strings.TrimPrefix(line, "data: ")
 			if data == "[DONE]" {
 				// Send final chunk with accumulated tool calls if any
 				if marker, ok := toolCallMarkerContent(toolCallsMap); ok {
@@ -571,7 +581,12 @@ func (c *OpenAICompatibleClient) CompleteStreamWithTools(ctx context.Context, me
 			}
 
 			var chunk StreamChunkResponse
-			if err := json.Unmarshal([]byte(data), &chunk); err != nil {
+			ok, err := stream.parse(data, &chunk)
+			if err != nil {
+				ch <- StreamChunk{Error: err, Done: true}
+				return
+			}
+			if !ok {
 				continue
 			}
 
@@ -581,7 +596,6 @@ func (c *OpenAICompatibleClient) CompleteStreamWithTools(ctx context.Context, me
 
 				// Handle content
 				if delta.Content != "" {
-					contentBuilder.WriteString(delta.Content)
 					ch <- StreamChunk{
 						Content:      delta.Content,
 						FinishReason: choice.FinishReason,
@@ -666,13 +680,16 @@ func (c *OpenAICompatibleClient) CompleteStreamWithTools(ctx context.Context, me
 						FinishReason: choice.FinishReason,
 						Done:         true,
 					}
+					return
 				}
 			}
 		}
 
-		if err := scanner.Err(); err != nil {
-			ch <- StreamChunk{Error: fmt.Errorf("stream read error: %w", err)}
+		if err := stream.readError(scanner.Err()); err != nil {
+			ch <- StreamChunk{Error: fmt.Errorf("stream read error: %w", err), Done: true}
+			return
 		}
+		ch <- StreamChunk{Done: true, FinishReason: "incomplete"}
 	}()
 
 	return ch

@@ -26,6 +26,20 @@ func TestLiveStreamEditor_InitialFormat(t *testing.T) {
 	}
 }
 
+func TestLiveStreamEditorReportsWaitingForModelOutput(t *testing.T) {
+	editor := newTestLiveEditor()
+	editor.lastModelOutput = time.Now().Add(-modelSilenceThreshold - time.Second)
+	if text := editor.formatLocked(); !strings.Contains(text, "no model output for") || !strings.Contains(text, "/stop") {
+		t.Fatalf("silent header = %q", text)
+	}
+	editor.AppendDelta("answer")
+	editor.mu.Lock()
+	defer editor.mu.Unlock()
+	if text := editor.formatLocked(); strings.Contains(text, "no model output for") || !strings.Contains(text, "answer") {
+		t.Fatalf("header after new output = %q", text)
+	}
+}
+
 func TestLiveStreamEditor_ToolStarted(t *testing.T) {
 	e := newTestLiveEditor()
 	e.OnToolEvent(agent.ToolEvent{Type: agent.ToolEventStarted, ToolName: "search"})

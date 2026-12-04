@@ -248,6 +248,18 @@ single source of truth for configuration keys, types, defaults, and descriptions
             "description": "Fallback model identifier."
           }
         },
+        "stream_header_timeout_seconds": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 180,
+          "description": "Maximum wait for HTTP response headers from a streaming model. Zero uses the default. Applied at startup (restart required)."
+        },
+        "stream_idle_timeout_seconds": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 300,
+          "description": "Maximum silence between parsed model events, including before the first event after headers. SSE comments do not count as progress. Zero uses the default. Applied at startup (restart required)."
+        },
         "default_thinking": {
           "type": "string",
           "default": "",
@@ -677,6 +689,12 @@ single source of truth for configuration keys, types, defaults, and descriptions
           "type": "integer",
           "default": 100,
           "description": "Per-session queue capacity for chat/jobs mailbox execution."
+        },
+        "turn_timeout_seconds": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 1800,
+          "description": "Overall backstop for chat turns, side queries, and automatically promoted runs. Explicit delegated job budgets remain in force. Zero uses the default. Applied at startup (restart required)."
         }
       }
     },

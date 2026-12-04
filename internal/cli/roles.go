@@ -302,7 +302,12 @@ func newRoleRunSubmitter(cfg *config.Config, store *storage.Store) (rolejob.Agen
 		}
 	}
 
+	streamTimeouts := ai.StreamTimeouts{
+		Header: time.Duration(cfg.AI.StreamHeaderTimeoutSeconds) * time.Second,
+		Idle:   time.Duration(cfg.AI.StreamIdleTimeoutSeconds) * time.Second,
+	}
 	aiClient, err := ai.NewClientWithDroid(ai.ProviderConfig{
+		StreamTimeouts:     streamTimeouts,
 		Name:               provider,
 		APIKey:             apiKey,
 		BaseURL:            cfg.AI.BaseURL,
@@ -371,6 +376,7 @@ func newRoleRunSubmitter(cfg *config.Config, store *storage.Store) (rolejob.Agen
 		Registry:           agentRegistry,
 		DefaultPersonality: personality,
 		AIConfig: agent.AIResolverConfig{
+			StreamTimeouts:     streamTimeouts,
 			Provider:           provider,
 			Model:              cfg.AI.Model,
 			APIKey:             apiKey,
@@ -387,7 +393,7 @@ func newRoleRunSubmitter(cfg *config.Config, store *storage.Store) (rolejob.Agen
 		ToolRegistry: toolRegistry,
 		Router:       modelRouter,
 	}
-	hub := agent.NewRuntimeHub(resolver)
+	hub := agent.NewRuntimeHubWithTimeout(resolver, time.Duration(cfg.Runtime.TurnTimeoutSeconds)*time.Second)
 	resolver.SubagentSubmitter = hub
 	return hub, nil
 }

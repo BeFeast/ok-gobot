@@ -104,6 +104,9 @@ type RunRequest struct {
 	Overrides    *RunOverrides   // optional explicit model/thinking overrides
 	Job          *delegation.Job // optional delegated-run contract
 	IsSubagent   bool            // true = don't inject browser_task into the run
+
+	Detached          bool
+	OnPromotedTimeout func(toolName string)
 	// PreUserSystemNotes are extra system-role messages to inject between the
 	// system prompt and the current user message. Used by Active Memory to
 	// pass recall results as untrusted context.
@@ -114,7 +117,9 @@ type RunRequest struct {
 // runSlot holds the state of a single active run.
 // Using a pointer allows safe identity comparison when cleaning up.
 type runSlot struct {
-	cancel context.CancelFunc
+	cancel   context.CancelFunc
+	chatID   int64
+	detached bool
 }
 
 // RuntimeHub manages concurrent agent runs keyed by canonical session.
@@ -130,18 +135,29 @@ type TaskObserver interface {
 // The hub owns agent creation through its RunResolver, making it the
 // single owner of run lifecycle, tool execution, and session mutation.
 type RuntimeHub struct {
-	mu       sync.Mutex
-	active   map[SessionKey]*runSlot
-	resolver *RunResolver
-	observer TaskObserver // optional: called after each run completes
+	mu          sync.Mutex
+	active      map[SessionKey]*runSlot
+	resolver    *RunResolver
+	observer    TaskObserver // optional: called after each run completes
+	turnTimeout time.Duration
 }
+
+const DefaultTurnTimeout = 30 * time.Minute
 
 // NewRuntimeHub creates a new RuntimeHub with the given resolver.
 // The resolver is used to build tool-calling agents for each run.
 func NewRuntimeHub(resolver *RunResolver) *RuntimeHub {
+	return NewRuntimeHubWithTimeout(resolver, DefaultTurnTimeout)
+}
+
+func NewRuntimeHubWithTimeout(resolver *RunResolver, turnTimeout time.Duration) *RuntimeHub {
+	if turnTimeout <= 0 {
+		turnTimeout = DefaultTurnTimeout
+	}
 	return &RuntimeHub{
-		active:   make(map[SessionKey]*runSlot),
-		resolver: resolver,
+		active:      make(map[SessionKey]*runSlot),
+		resolver:    resolver,
+		turnTimeout: turnTimeout,
 	}
 }
 
@@ -168,6 +184,18 @@ func (h *RuntimeHub) Submit(req RunRequest) <-chan RunEvent {
 	if req.Job != nil {
 		normalized := req.Job.WithDefaults()
 		job = &normalized
+	} else if req.Detached {
+		normalized := (delegation.Job{MaxDuration: h.turnTimeout}).WithDefaults()
+		job = &normalized
+	}
+	timeout := h.turnTimeout
+	if job != nil {
+		timeout = job.MaxDuration
+	}
+	ctx, cancel := context.WithTimeout(req.Context, timeout)
+	slot := &runSlot{cancel: cancel, chatID: req.ChatID, detached: req.Detached}
+	if req.Detached {
+		h.register(req.SessionKey, slot)
 	}
 
 	overrides := req.Overrides
@@ -197,8 +225,12 @@ func (h *RuntimeHub) Submit(req RunRequest) <-chan RunEvent {
 		}
 		recallCtx = &memoryScope
 	}
-	components, err := h.resolver.resolve(req.Context, req.ChatID, overrides, job, recallCtx, req.IsSubagent)
+	components, err := h.resolver.resolve(ctx, req.ChatID, overrides, job, recallCtx, req.IsSubagent)
+	if ctx.Err() != nil {
+		err = ctx.Err()
+	}
 	if err != nil {
+		h.finish(req.SessionKey, slot)
 		events <- RunEvent{Type: RunEventError, Err: err}
 		close(events)
 		return events
@@ -245,18 +277,29 @@ func (h *RuntimeHub) Submit(req RunRequest) <-chan RunEvent {
 		components.Agent.SetToolTimeoutCallback(0, nil)
 	} else {
 		components.Agent.SetToolTimeoutCallback(DefaultToolTimeout, func(toolName, argsJSON string) string {
+			if ctx.Err() != nil {
+				return ctx.Err().Error()
+			}
 			subKey := SessionKey(fmt.Sprintf("subagent:%d:%d", req.ChatID, time.Now().UnixNano()))
 			task := fmt.Sprintf("Execute tool '%s' with arguments: %s", toolName, argsJSON)
 			log.Printf("[hub] tool %s timed out for session %s — spawning subagent %s", toolName, req.SessionKey, subKey)
 
-			h.Submit(RunRequest{
+			events := h.Submit(RunRequest{
 				SessionKey:  subKey,
 				ChatID:      req.ChatID,
 				Content:     task,
 				Context:     context.Background(),
 				IsSubagent:  true,
+				Detached:    true,
 				MemoryScope: timeoutSubagentMemoryScope(req),
 			})
+			if req.OnPromotedTimeout != nil {
+				go func() {
+					if event := <-events; errors.Is(event.Err, context.DeadlineExceeded) {
+						req.OnPromotedTimeout(toolName)
+					}
+				}()
+			}
 
 			return fmt.Sprintf("❳ Tool '%s' exceeded %s — moved to subagent. You'll get a notification when it finishes.", toolName, DefaultToolTimeout)
 		})
@@ -268,24 +311,9 @@ func (h *RuntimeHub) Submit(req RunRequest) <-chan RunEvent {
 		content = job.ContractPrompt(req.Content)
 	}
 
-	var (
-		ctx    context.Context
-		cancel context.CancelFunc
-	)
-	if job != nil && job.MaxDuration > 0 {
-		ctx, cancel = context.WithTimeout(req.Context, job.MaxDuration)
-	} else {
-		ctx, cancel = context.WithCancel(req.Context)
+	if !req.Detached {
+		h.register(req.SessionKey, slot)
 	}
-	slot := &runSlot{cancel: cancel}
-
-	h.mu.Lock()
-	if existing, ok := h.active[req.SessionKey]; ok {
-		log.Printf("[hub] cancelling existing run for session %s", req.SessionKey)
-		existing.cancel()
-	}
-	h.active[req.SessionKey] = slot
-	h.mu.Unlock()
 
 	if req.OnRunStarted != nil {
 		req.OnRunStarted(h.runStartInfo(req, components, profileName))
@@ -294,13 +322,7 @@ func (h *RuntimeHub) Submit(req RunRequest) <-chan RunEvent {
 	go func() {
 		startTime := time.Now()
 		defer func() {
-			h.mu.Lock()
-			// Only remove our slot; a newer Submit may have replaced it already.
-			if h.active[req.SessionKey] == slot {
-				delete(h.active, req.SessionKey)
-			}
-			h.mu.Unlock()
-			cancel()
+			h.finish(req.SessionKey, slot)
 			close(events)
 		}()
 
@@ -326,6 +348,9 @@ func (h *RuntimeHub) Submit(req RunRequest) <-chan RunEvent {
 			log.Printf("[hub] starting run for session %s (agent: %s)", req.SessionKey, profileName)
 		}
 		result, err := components.Agent.ProcessRequestWithContent(ctx, content, req.UserContent, req.Session, history)
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			err = ctx.Err()
+		}
 
 		// Notify the task observer (evolution metrics collection).
 		h.mu.Lock()
@@ -358,6 +383,25 @@ func (h *RuntimeHub) Submit(req RunRequest) <-chan RunEvent {
 	}()
 
 	return events
+}
+
+func (h *RuntimeHub) register(key SessionKey, slot *runSlot) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if existing := h.active[key]; existing != nil {
+		log.Printf("[hub] cancelling existing run for session %s", key)
+		existing.cancel()
+	}
+	h.active[key] = slot
+}
+
+func (h *RuntimeHub) finish(key SessionKey, slot *runSlot) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.active[key] == slot {
+		delete(h.active, key)
+	}
+	slot.cancel()
 }
 
 func (h *RuntimeHub) runStartInfo(req RunRequest, components *RunComponents, profileName string) RunStartInfo {
@@ -399,6 +443,21 @@ func (h *RuntimeHub) Cancel(key SessionKey) {
 		log.Printf("[hub] cancelling run for session %s", key)
 		slot.cancel()
 	}
+}
+
+// CancelChat stops the main run and detached runs in this chat on an explicit stop.
+func (h *RuntimeHub) CancelChat(key SessionKey, chatID int64) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	stopped := false
+	for activeKey, slot := range h.active {
+		if activeKey == key || (slot.detached && slot.chatID == chatID) {
+			log.Printf("[hub] cancelling run for session %s", activeKey)
+			slot.cancel()
+			stopped = true
+		}
+	}
+	return stopped
 }
 
 // IsActive reports whether a run is currently active for the given session key.

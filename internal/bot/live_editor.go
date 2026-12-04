@@ -36,37 +36,39 @@ type LiveStreamEditor struct {
 	bot *telebot.Bot
 	msg *telebot.Message
 
-	mu            sync.Mutex
-	toolLines     []toolStatusLine
-	content       strings.Builder
-	lastEdit      time.Time
-	lastEditLen   int // content length at last edit
-	pendingTokens int // token-appends since last edit
-	pending       bool
-	stopped       bool
-	frame         int            // spinner frame for the running header
-	stopCh        chan struct{}  // closed by Stop; ends the spinner ticker
-	editWG        sync.WaitGroup // tracks in-flight Telegram edits for StopAndDrain
+	mu              sync.Mutex
+	toolLines       []toolStatusLine
+	content         strings.Builder
+	lastEdit        time.Time
+	lastModelOutput time.Time
+	lastEditLen     int // content length at last edit
+	pendingTokens   int // token-appends since last edit
+	pending         bool
+	stopped         bool
+	frame           int            // spinner frame for the running header
+	stopCh          chan struct{}  // closed by Stop; ends the spinner ticker
+	editWG          sync.WaitGroup // tracks in-flight Telegram edits for StopAndDrain
 }
 
 // spinnerInterval advances the running-header spinner. It is intentionally
 // slower than streamEditInterval so idle animation stays well inside
 // Telegram's edit budget.
 const spinnerInterval = 2500 * time.Millisecond
+const modelSilenceThreshold = 30 * time.Second
 
 // NewLiveStreamEditor creates a LiveStreamEditor that updates msg as the run progresses.
 func NewLiveStreamEditor(bot *telebot.Bot, msg *telebot.Message) *LiveStreamEditor {
 	e := &LiveStreamEditor{
-		bot:    bot,
-		msg:    msg,
-		stopCh: make(chan struct{}),
+		bot:             bot,
+		msg:             msg,
+		stopCh:          make(chan struct{}),
+		lastModelOutput: time.Now(),
 	}
 	go e.animate()
 	return e
 }
 
-// animate keeps the spinner moving even when no tokens or tool events arrive,
-// so the placeholder reads as alive during silent thinking phases.
+// animate refreshes the running or waiting header even when no tokens arrive.
 func (e *LiveStreamEditor) animate() {
 	ticker := time.NewTicker(spinnerInterval)
 	defer ticker.Stop()
@@ -122,6 +124,9 @@ func (e *LiveStreamEditor) OnToolEvent(event agent.ToolEvent) {
 // When streamTokenThreshold tokens have accumulated an immediate edit is triggered.
 func (e *LiveStreamEditor) AppendDelta(delta string) {
 	e.mu.Lock()
+	if delta != "" {
+		e.lastModelOutput = time.Now()
+	}
 	e.content.WriteString(delta)
 	e.pendingTokens++
 	if !e.pending && !e.stopped {
@@ -184,6 +189,9 @@ func (e *LiveStreamEditor) HasAny() bool {
 // Must be called with e.mu held.
 func (e *LiveStreamEditor) formatLocked() string {
 	header := runningHeader(e.frame)
+	if silent := time.Since(e.lastModelOutput); !e.lastModelOutput.IsZero() && silent >= modelSilenceThreshold {
+		header = fmt.Sprintf("⏳ Waiting — no model output for %d s. Use /stop to cancel.", silent/time.Second)
+	}
 	statusPart := e.formatStatusLocked()
 	contentPart := e.content.String()
 

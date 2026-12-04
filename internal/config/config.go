@@ -50,7 +50,8 @@ type RuntimeConfig struct {
 	Mode string `mapstructure:"mode"`
 	// SessionQueueLimit is the per-session queue capacity for chat/jobs mailbox execution.
 	// 0 falls back to runtime defaults where applicable for the active runtime path.
-	SessionQueueLimit int `mapstructure:"session_queue_limit"`
+	SessionQueueLimit  int `mapstructure:"session_queue_limit"`
+	TurnTimeoutSeconds int `mapstructure:"turn_timeout_seconds"`
 	// CostTiers defines global execution settings per cost tier.
 	// Keys are tier names: "premium", "standard", "cheap", "local".
 	CostTiers map[string]CostTierEntry `mapstructure:"cost_tiers"`
@@ -292,12 +293,14 @@ type TelegramConfig struct {
 // AIConfig holds AI provider configuration.
 // Supports: openrouter, openai, anthropic, droid, chatgpt (openai-codex), or custom OpenAI-compatible APIs.
 type AIConfig struct {
-	Provider        string   `mapstructure:"provider"` // "openrouter", "openai", "anthropic", "droid", "chatgpt", "openai-codex", "custom"
-	APIKey          string   `mapstructure:"api_key"`
-	Model           string   `mapstructure:"model"`
-	BaseURL         string   `mapstructure:"base_url"`         // For custom providers
-	FallbackModels  []string `mapstructure:"fallback_models"`  // Models to try if primary fails
-	DefaultThinking string   `mapstructure:"default_thinking"` // Default thinking level: "off", "low", "medium", "high", "adaptive"
+	Provider                   string   `mapstructure:"provider"` // "openrouter", "openai", "anthropic", "droid", "chatgpt", "openai-codex", "custom"
+	APIKey                     string   `mapstructure:"api_key"`
+	Model                      string   `mapstructure:"model"`
+	BaseURL                    string   `mapstructure:"base_url"`         // For custom providers
+	FallbackModels             []string `mapstructure:"fallback_models"`  // Models to try if primary fails
+	DefaultThinking            string   `mapstructure:"default_thinking"` // Default thinking level: "off", "low", "medium", "high", "adaptive"
+	StreamHeaderTimeoutSeconds int      `mapstructure:"stream_header_timeout_seconds"`
+	StreamIdleTimeoutSeconds   int      `mapstructure:"stream_idle_timeout_seconds"`
 	// Fast lane for plain text chat replies (perceived performance). Media,
 	// background jobs, /task runs, subagents, and agent profiles with their
 	// own model are unaffected. Explicit session choices via /model and
@@ -589,6 +592,8 @@ func Load() (*Config, error) {
 	v.SetDefault("ai.api_key", "")
 	v.SetDefault("ai.provider", "openrouter")
 	v.SetDefault("ai.model", "moonshotai/kimi-k2.5")
+	v.SetDefault("ai.stream_header_timeout_seconds", 180)
+	v.SetDefault("ai.stream_idle_timeout_seconds", 300)
 	v.SetDefault("ai.droid.binary_path", "droid")
 	v.SetDefault("ai.droid.auto_level", "")
 	v.SetDefault("ai.droid.work_dir", "")
@@ -675,6 +680,7 @@ func Load() (*Config, error) {
 	v.SetDefault("control.token", "")
 	v.SetDefault("control.allow_loopback_without_token", true)
 	v.SetDefault("runtime.session_queue_limit", 100)
+	v.SetDefault("runtime.turn_timeout_seconds", 1800)
 	v.SetDefault("session.dm_scope", "main")
 	v.SetDefault("worktree.base_dir", "")
 	v.SetDefault("worktree.stale_age_days", 7)
@@ -782,6 +788,8 @@ func LoadFrom(configPath string) (*Config, error) {
 	v.SetDefault("ai.api_key", "")
 	v.SetDefault("ai.provider", "openrouter")
 	v.SetDefault("ai.model", "moonshotai/kimi-k2.5")
+	v.SetDefault("ai.stream_header_timeout_seconds", 180)
+	v.SetDefault("ai.stream_idle_timeout_seconds", 300)
 	v.SetDefault("ai.droid.binary_path", "droid")
 	v.SetDefault("ai.droid.auto_level", "")
 	v.SetDefault("ai.droid.work_dir", "")
@@ -868,6 +876,7 @@ func LoadFrom(configPath string) (*Config, error) {
 	v.SetDefault("control.token", "")
 	v.SetDefault("control.allow_loopback_without_token", true)
 	v.SetDefault("runtime.session_queue_limit", 100)
+	v.SetDefault("runtime.turn_timeout_seconds", 1800)
 	v.SetDefault("session.dm_scope", "main")
 	v.SetDefault("worktree.base_dir", "")
 	v.SetDefault("worktree.stale_age_days", 7)
@@ -943,6 +952,18 @@ func LoadFrom(configPath string) (*Config, error) {
 
 // Validate checks if the configuration is valid
 func (c *Config) Validate() error {
+	for _, timeout := range []struct {
+		key     string
+		seconds int
+	}{
+		{"runtime.turn_timeout_seconds", c.Runtime.TurnTimeoutSeconds},
+		{"ai.stream_header_timeout_seconds", c.AI.StreamHeaderTimeoutSeconds},
+		{"ai.stream_idle_timeout_seconds", c.AI.StreamIdleTimeoutSeconds},
+	} {
+		if timeout.seconds < 0 || int64(timeout.seconds) > int64((1<<63-1)/time.Second) {
+			return fmt.Errorf("invalid %s: %d (must be a representable nonnegative duration in seconds)", timeout.key, timeout.seconds)
+		}
+	}
 	if err := c.Tessera.Validate(); err != nil {
 		return err
 	}
@@ -1211,6 +1232,8 @@ func (c *Config) Save() error {
 	v.Set("ai.model", c.AI.Model)
 	v.Set("ai.base_url", c.AI.BaseURL)
 	v.Set("ai.fallback_models", c.AI.FallbackModels)
+	v.Set("ai.stream_header_timeout_seconds", c.AI.StreamHeaderTimeoutSeconds)
+	v.Set("ai.stream_idle_timeout_seconds", c.AI.StreamIdleTimeoutSeconds)
 	v.Set("ai.droid.binary_path", c.AI.Droid.BinaryPath)
 	v.Set("ai.droid.auto_level", c.AI.Droid.AutoLevel)
 	v.Set("ai.droid.work_dir", c.AI.Droid.WorkDir)
@@ -1314,6 +1337,7 @@ func (c *Config) Save() error {
 	v.Set("roles_path", c.RolesPath)
 	v.Set("log_level", c.LogLevel)
 	v.Set("runtime.session_queue_limit", c.Runtime.SessionQueueLimit)
+	v.Set("runtime.turn_timeout_seconds", c.Runtime.TurnTimeoutSeconds)
 	if len(c.Runtime.CostTiers) > 0 {
 		v.Set("runtime.cost_tiers", c.Runtime.CostTiers)
 	}

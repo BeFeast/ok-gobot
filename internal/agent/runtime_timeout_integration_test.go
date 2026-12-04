@@ -107,7 +107,7 @@ func (c *timeoutNotificationAIClient) CompleteWithTools(_ context.Context, messa
 	last := messages[len(messages)-1]
 
 	if last.Role == ai.RoleUser {
-		if strings.HasPrefix(last.Content, "Execute tool '") {
+		if strings.Contains(last.Content, "\nTASK:\nExecute tool '") {
 			select {
 			case c.subagentStarted <- last.Content:
 			default:

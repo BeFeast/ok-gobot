@@ -286,7 +286,6 @@ func (c *ChatGPTClient) doRequest(ctx context.Context, body []byte, client *http
 		return resp, nil
 	}
 
-	_, _ = io.Copy(io.Discard, resp.Body)
 	_ = resp.Body.Close()
 	refreshed, err := c.auth.refreshRejected(ctx, creds.accessToken)
 	if err != nil {

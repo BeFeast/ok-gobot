@@ -12,6 +12,10 @@ ai:
   model: "moonshotai/kimi-k2.5"
   base_url: ""  # For custom providers
   fallback_models: []
+  # Streaming budgets for OpenAI-compatible, Anthropic, and ChatGPT APIs.
+  # 0 uses the default. Restart after changing timeout settings.
+  stream_header_timeout_seconds: 180 # Wait for HTTP response headers
+  stream_idle_timeout_seconds: 300   # Wait for a parsed SSE event, including the first
   default_thinking: ""  # Optional: off, low, medium, high, adaptive (provider/model dependent)
   # Deep-think (optional, off by default). A trigger phrase at the start or
   # end of a message runs that one turn on a stronger tier from
@@ -312,6 +316,7 @@ control:
 # runtime.mode from older configs is ignored; the chat/jobs contract is fixed.
 runtime:
   session_queue_limit: 100  # Per-session queue capacity for the chat/jobs mailbox runtime
+  turn_timeout_seconds: 1800 # Chat turns, /btw and promoted runs; 0 uses the default
   # Cost tiers used by /task --tier, role jobs and ai.deep_think (optional).
   # cost_tiers:
   #   premium:

@@ -275,6 +275,10 @@ func (a *App) Start(ctx context.Context) error {
 	if aiAPIKey != "" || providerName == "droid" || providerName == "chatgpt" || providerName == "openai-codex" {
 		log.Printf("🤖 Initializing AI client (%s)...", a.config.AI.Provider)
 		primaryCfg := ai.ProviderConfig{
+			StreamTimeouts: ai.StreamTimeouts{
+				Header: time.Duration(a.config.AI.StreamHeaderTimeoutSeconds) * time.Second,
+				Idle:   time.Duration(a.config.AI.StreamIdleTimeoutSeconds) * time.Second,
+			},
 			Name:               a.config.AI.Provider,
 			APIKey:             aiAPIKey,
 			Model:              a.config.AI.Model,
@@ -510,6 +514,11 @@ func (a *App) Start(ctx context.Context) error {
 
 	// Initialize bot
 	aiCfg := bot.AIConfig{
+		StreamTimeouts: ai.StreamTimeouts{
+			Header: time.Duration(a.config.AI.StreamHeaderTimeoutSeconds) * time.Second,
+			Idle:   time.Duration(a.config.AI.StreamIdleTimeoutSeconds) * time.Second,
+		},
+		TurnTimeout:        time.Duration(a.config.Runtime.TurnTimeoutSeconds) * time.Second,
 		Provider:           a.config.AI.Provider,
 		Model:              activeAIModel,
 		ModelTier:          "default",

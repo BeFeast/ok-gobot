@@ -267,8 +267,7 @@ func (b *Bot) handleNoteCommand(c telebot.Context) error {
 func (b *Bot) handleStopCommand(c telebot.Context) error {
 	sessionKey := sessionKeyForChat(c.Chat())
 
-	if b.hub.IsActive(sessionKey) {
-		b.hub.Cancel(sessionKey)
+	if b.hub.CancelChat(sessionKey, c.Chat().ID) {
 		return c.Send("🛑 Stopped current run.")
 	}
 	return c.Send("ℹ️ No active run to stop.")
@@ -278,8 +277,7 @@ func (b *Bot) handleStopCommand(c telebot.Context) error {
 func (b *Bot) handleAbortCommand(c telebot.Context) error {
 	sessionKey := sessionKeyForChat(c.Chat())
 
-	if b.hub.IsActive(sessionKey) {
-		b.hub.Cancel(sessionKey)
+	if b.hub.CancelChat(sessionKey, c.Chat().ID) {
 		return c.Send("⛔ Aborted")
 	}
 	return c.Send("ℹ️ No active run to abort.")
