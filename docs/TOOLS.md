@@ -3,7 +3,13 @@
 ## Shell & File Tools
 
 ### local
-Execute local shell commands. Dangerous commands require approval via Telegram inline keyboard.
+Execute local shell commands. Commands matching the built-in danger substrings
+prompt in the originating Telegram chat. Only the requester or the configured bot
+admin can approve or deny. If there is no Telegram chat, no eligible approver,
+delivery fails, the run is cancelled, or the prompt expires after one minute,
+the matching command does not run. Commands outside the list run without a
+prompt; the substring check is a heuristic, not a security boundary. Command
+execution has a separate one-minute limit after the approval check.
 
 ```
 local <command>

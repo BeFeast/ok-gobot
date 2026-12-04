@@ -103,9 +103,11 @@ func (b *Bot) processViaHubWithContent(
 	chatID := delivery.Chat.ID
 	var jobID string
 
-	// Set chat context so the LocalCommand ApprovalFunc can send prompts to the right chat.
-	b.setCurrentChatID(chatID)
-	defer b.setCurrentChatID(0)
+	var requesterID int64
+	if delivery.Message != nil && delivery.Message.Sender != nil {
+		requesterID = delivery.Message.Sender.ID
+	}
+	ctx = context.WithValue(ctx, approvalRequesterKey{}, requesterID)
 
 	// Track which skills are read during this run so scores can be updated on completion.
 	tracker := newSkillTracker()
