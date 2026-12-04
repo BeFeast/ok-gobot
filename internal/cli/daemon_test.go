@@ -5,8 +5,11 @@ import (
 	"testing"
 )
 
-// The systemd unit sets UMask=0077 so runtime state is created owner-only.
-func TestSystemdUnitSetsUMask(t *testing.T) {
+// The unit sets no UMask: exec, local and host_task children inherit the
+// service umask, and files a host task writes (for example under /etc) must
+// keep their usual modes. Bot-private state gets explicit 0600/0700 modes in
+// code instead.
+func TestSystemdUnitLeavesUMaskToChildren(t *testing.T) {
 	content, err := renderServiceFile("linux", &serviceConfig{
 		BinaryPath: "/usr/local/bin/ok-gobot",
 		HomeDir:    "/home/bot",
@@ -16,7 +19,7 @@ func TestSystemdUnitSetsUMask(t *testing.T) {
 	if err != nil {
 		t.Fatalf("renderServiceFile: %v", err)
 	}
-	if !strings.Contains(string(content), "\nUMask=0077\n") {
-		t.Fatalf("systemd unit has no UMask=0077:\n%s", content)
+	if strings.Contains(string(content), "UMask=") {
+		t.Fatalf("systemd unit sets a UMask that host-task children would inherit:\n%s", content)
 	}
 }

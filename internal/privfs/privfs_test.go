@@ -26,16 +26,28 @@ func TestEnsureDirCreatesOwnerOnly(t *testing.T) {
 	}
 }
 
-func TestEnsureDirRefusesOpenMode(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "shared")
+// A directory of our own left 0755/0777 by an older release is narrowed, not
+// refused, so existing installs keep their inbox. CheckDir alone still refuses.
+func TestEnsureDirNarrowsOwnOpenDirectory(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "inbox")
 	if err := os.Mkdir(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Chmod(dir, 0o777); err != nil {
 		t.Fatal(err)
 	}
-	if err := EnsureDir(dir); err == nil {
-		t.Fatal("EnsureDir accepted a 0777 directory")
+	if err := CheckDir(dir); err == nil {
+		t.Fatal("CheckDir accepted a 0777 directory")
+	}
+	if err := EnsureDir(dir); err != nil {
+		t.Fatalf("EnsureDir on our own 0777 directory: %v", err)
+	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := info.Mode().Perm(); got != 0o700 {
+		t.Fatalf("mode after EnsureDir = %#o, want 0700", got)
 	}
 }
 

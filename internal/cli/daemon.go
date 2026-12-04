@@ -60,8 +60,6 @@ Type=simple
 ExecStart={{.BinaryPath}} start
 Restart=on-failure
 RestartSec=10
-# Runtime state (database, inbox, memory, backups) is bot-private.
-UMask=0077
 WorkingDirectory={{.HomeDir}}
 Environment="HOME={{.HomeDir}}"
 Environment="PATH={{.Path}}"
