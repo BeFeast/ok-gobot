@@ -350,7 +350,7 @@ iterationLoop:
 				// Fire PreToolUse lifecycle hook.
 				a.hookRunner.RunPreToolUse(ctx, functionName, arguments)
 
-				// Execute tool with optional timeout-triggered subagent spawn.
+				// Execute tool with optional background handoff.
 				result, err := a.executeToolWithTimeout(ctx, functionName, arguments)
 
 				// Check for structured denial (estop / policy block).
@@ -889,40 +889,39 @@ func (a *ToolCallingAgent) parseToolCall(response string) *ToolCall {
 
 // executeToolWithTimeout can hand off a slow tool's eventual result without
 // cancelling or restarting the invocation.
-func (a *ToolCallingAgent) executeToolWithTimeout(ctx context.Context, toolName, argsJSON string) (out string, err error) {
-	start := time.Now()
-	detached := false
-	defer func() { logToolCall(toolName, start, len(out), err, detached) }()
+func (a *ToolCallingAgent) executeToolWithTimeout(ctx context.Context, toolName, argsJSON string) (string, error) {
 	if ctx.Err() != nil {
 		return "", ctx.Err()
 	}
 
-	execute := func(toolCtx context.Context) (string, error) {
-		output, toolErr := a.executeToolFromJSON(toolCtx, toolName, argsJSON)
-		a.hookRunner.RunPostToolUse(toolCtx, toolName, argsJSON, output, toolErr)
-		return output, toolErr
-	}
-
 	// Tools that manage their own deadline (browser_task via SubmitAndWait,
-	// image_gen via the AI client's internal timeout) declare it through
-	// OwnsTimeout and skip the generic timeout.
+	// image_gen via the AI client's internal timeout) skip handoff.
 	tool, _ := a.tools.Get(toolName)
-	if a.ToolTimeout <= 0 || a.onToolTimeout == nil || tools.OwnsTimeout(tool) {
-		return execute(ctx)
+	toolCtx := ctx
+	var toolCancel context.CancelFunc
+	var foreground <-chan time.Time
+	var capDone <-chan struct{}
+	detached := false
+	if a.ToolTimeout > 0 && a.onToolTimeout != nil && !tools.OwnsTimeout(tool) {
+		toolCtx, toolCancel = context.WithTimeout(context.WithoutCancel(ctx), delegation.DefaultMaxDuration)
+		capDone = toolCtx.Done()
+		defer func() {
+			if !detached {
+				toolCancel()
+			}
+		}()
+		timer := time.NewTimer(a.ToolTimeout)
+		defer timer.Stop()
+		foreground = timer.C
 	}
 
-	toolCtx, toolCancel := context.WithTimeout(context.WithoutCancel(ctx), delegation.DefaultMaxDuration)
-	defer func() {
-		if !detached {
-			toolCancel()
-		}
-	}()
-	foreground := time.NewTimer(a.ToolTimeout)
-	defer foreground.Stop()
-
+	start := time.Now()
 	ch := make(chan toolResult, 1)
 	go func() {
-		output, toolErr := execute(toolCtx)
+		output, toolErr := a.executeToolFromJSON(toolCtx, toolName, argsJSON)
+		a.hookRunner.RunPostToolUse(toolCtx, toolName, argsJSON, output, toolErr)
+		// The run may have returned on cancellation or handed off the tool.
+		logToolCall(toolName, start, len(output), toolErr, false)
 		ch <- toolResult{output, toolErr}
 	}()
 
@@ -932,9 +931,9 @@ func (a *ToolCallingAgent) executeToolWithTimeout(ctx context.Context, toolName,
 			return result.output, result.err
 		case <-ctx.Done():
 			return "", ctx.Err()
-		case <-toolCtx.Done():
+		case <-capDone:
 			return "", toolCtx.Err()
-		case <-foreground.C:
+		case <-foreground:
 			if ctx.Err() != nil {
 				return "", ctx.Err()
 			}
@@ -945,6 +944,7 @@ func (a *ToolCallingAgent) executeToolWithTimeout(ctx context.Context, toolName,
 			}
 			if a.onToolTimeout(toolCtx, toolCancel, toolName, ch) {
 				detached = true
+				logToolCall(toolName, start, 0, nil, true)
 				return fmt.Sprintf("Tool '%s' is still running in the background. The result will arrive separately; do not run it again.", toolName), nil
 			}
 		}

@@ -34,7 +34,7 @@ type OutboxMessage struct {
 // The row lands in 'pending': nobody is sending it yet, so the retry loop is
 // free to claim it.
 func (s *Store) EnqueueOutbox(chatID int64, text, origin string) (int64, error) {
-	return s.enqueueOutbox(chatID, text, origin, "pending")
+	return enqueueOutbox(s.db, chatID, text, origin, "pending")
 }
 
 // EnqueueOutboxSending commits a reply that the caller is about to send itself.
@@ -43,11 +43,32 @@ func (s *Store) EnqueueOutbox(chatID int64, text, origin string) (int64, error) 
 // ReleaseOutbox; a caller that dies instead leaves the row claimed, and
 // ReclaimStaleOutbox recovers it on the next start.
 func (s *Store) EnqueueOutboxSending(chatID int64, text, origin string) (int64, error) {
-	return s.enqueueOutbox(chatID, text, origin, "sending")
+	return enqueueOutbox(s.db, chatID, text, origin, "sending")
 }
 
-func (s *Store) enqueueOutbox(chatID int64, text, origin, state string) (int64, error) {
-	res, err := s.db.Exec(`
+// EnqueueSessionReplySending commits an assistant transcript entry and a
+// claimed delivery in one transaction. The caller settles it after sending.
+func (s *Store) EnqueueSessionReplySending(sessionKey string, chatID int64, text, origin string) (int64, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if err := saveSessionMessageV2(tx, sessionKey, "assistant", text, ""); err != nil {
+		return 0, err
+	}
+	id, err := enqueueOutbox(tx, chatID, text, origin, "sending")
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return id, nil
+}
+
+func enqueueOutbox(db sqlExecutor, chatID int64, text, origin, state string) (int64, error) {
+	res, err := db.Exec(`
 		INSERT INTO outbox (chat_id, text, origin, state)
 		VALUES (?, ?, ?, ?)
 	`, chatID, text, origin, state)
@@ -103,7 +124,7 @@ func (s *Store) ClaimOutbox(id int64) (bool, error) {
 }
 
 // ReclaimStaleOutbox returns rows abandoned mid-send (the process died between
-// claiming and finishing) to 'pending' so they can be retried. Call at startup.
+// claiming and finishing) to 'pending' so they can be retried.
 func (s *Store) ReclaimStaleOutbox(olderThanMinutes int) (int64, error) {
 	if olderThanMinutes <= 0 {
 		olderThanMinutes = 5

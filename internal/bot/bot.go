@@ -619,7 +619,7 @@ func (b *Bot) handleMessage(ctx context.Context, c telebot.Context) error {
 		return err
 	}
 
-	// Check for stop phrase first — cancel any active run before confirming.
+	// Check for stop phrase first — cancel active and handed-off work before confirming.
 	if b.safety.IsStopPhrase(content) {
 		sessionKey := sessionKeyForChat(msg.Chat)
 		b.hub.Cancel(sessionKey)
@@ -1109,7 +1109,7 @@ func (b *Bot) SendMessage(chatID int64, text string) error {
 	return err
 }
 
-// AbortRun cancels the active run for chatID, if any.
+// AbortRun cancels the active run and handed-off tools for chatID.
 // It tries both DM and group session keys.
 func (b *Bot) AbortRun(chatID int64) error {
 	b.hub.Cancel(agent.NewDMSessionKey(chatID))

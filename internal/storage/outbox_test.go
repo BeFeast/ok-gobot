@@ -49,6 +49,25 @@ func TestOutboxSurvivesRestart(t *testing.T) {
 	}
 }
 
+func TestEnqueueSessionReplyRollsBackTranscriptOnOutboxFailure(t *testing.T) {
+	store := newTestStore(t)
+	defer store.Close() //nolint:errcheck
+	if _, err := store.DB().Exec(`
+		CREATE TRIGGER reject_outbox_insert BEFORE INSERT ON outbox
+		BEGIN SELECT RAISE(ABORT, 'outbox insert failed'); END
+	`); err != nil {
+		t.Fatal(err)
+	}
+	const key = "dm:7"
+	if _, err := store.EnqueueSessionReplySending(key, 7, "completed reply", "task"); err == nil {
+		t.Fatal("expected outbox insertion to fail")
+	}
+	history, err := store.GetSessionMessagesV2(key, 10)
+	if err != nil || len(history) != 0 {
+		t.Fatalf("transcript after failed transaction = %+v, %v", history, err)
+	}
+}
+
 func TestOutboxDeliveredExactlyOnce(t *testing.T) {
 	store := newTestStore(t)
 	defer store.Close() //nolint:errcheck

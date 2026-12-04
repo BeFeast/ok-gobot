@@ -109,7 +109,7 @@ func (b *Bot) handleWithQueueMode(ctx context.Context, sessionKey agent.SessionK
 
 	case QueueInterrupt:
 		// Interrupt: cancel the active run via the hub, then let the new message proceed.
-		b.hub.Cancel(sessionKey)
+		b.hub.CancelActiveRun(sessionKey)
 		if ack := b.takeAckHandle(chatID); ack != nil {
 			b.updateAckStatus(ack, jobStatusCancelled, interruptedDetail)
 		}

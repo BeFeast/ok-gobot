@@ -17,6 +17,7 @@ import (
 	"ok-gobot/internal/control"
 	"ok-gobot/internal/logger"
 	"ok-gobot/internal/memory"
+	"ok-gobot/internal/redact"
 	"ok-gobot/internal/tools"
 )
 
@@ -274,19 +275,7 @@ func (b *Bot) processViaHubWithContent(
 		OnDelta:      onDelta,
 		OnDeltaReset: onDeltaReset,
 		OnBackgroundToolResult: func(toolName, output string, err error) {
-			message := fmt.Sprintf("Background tool %s finished.", toolName)
-			if err != nil {
-				message = fmt.Sprintf("Background tool %s failed: %v", toolName, err)
-			}
-			if output != "" {
-				message += "\n\n" + output
-			}
-			for _, chunk := range splitMessage(message, 4000) {
-				if _, sendErr := b.api.Send(delivery.Chat, chunk); sendErr != nil {
-					log.Printf("[bot] failed to deliver background tool result: %v", sendErr)
-					return
-				}
-			}
+			b.deliverBackgroundToolResult(delivery.Chat, sessionKey, toolName, output, err)
 		},
 		OnRunStarted: func(info agent.RunStartInfo) {
 			runInfo = info
@@ -523,6 +512,49 @@ func (b *Bot) processViaHubWithContent(
 
 	log.Printf("[bot] session %s processed (agent: %s)", sessionKey, profileName)
 	return nil
+}
+
+const backgroundToolOutboxOrigin = "background_tool"
+
+func (b *Bot) deliverBackgroundToolResult(chat *telebot.Chat, sessionKey agent.SessionKey, toolName, output string, toolErr error) {
+	message := fmt.Sprintf("Background tool %s finished.", toolName)
+	switch {
+	case errors.Is(toolErr, context.Canceled):
+		message = fmt.Sprintf("Background tool %s cancelled.", toolName)
+		output = ""
+	case toolErr != nil:
+		message = fmt.Sprintf("Background tool %s failed: %v", toolName, toolErr)
+	}
+	if output != "" {
+		message += "\n\n" + output
+	}
+	// Redact before cutting so a cut through a credential cannot expose a fragment.
+	message = tools.TruncateHeadTail(redact.Redact(redact.Assignments(message)), 3500)
+
+	outboxID, enqueueErr := b.store.EnqueueSessionReplySending(string(sessionKey), chat.ID, message, backgroundToolOutboxOrigin)
+	if enqueueErr != nil {
+		log.Printf("[bot] could not persist background tool result: %v", enqueueErr)
+	}
+
+	sent, sendErr := b.api.Send(chat, message, &telebot.SendOptions{})
+	if sendErr != nil {
+		log.Printf("[bot] could not send background tool result: %v", sendErr)
+		if enqueueErr == nil {
+			if err := b.store.RecordOutboxFailure(outboxID, sendErr.Error()); err != nil {
+				log.Printf("[bot] could not record background tool delivery failure id=%d: %v", outboxID, err)
+			}
+		}
+		return
+	}
+	if enqueueErr == nil {
+		var sentID int64
+		if sent != nil {
+			sentID = int64(sent.ID)
+		}
+		if err := b.store.MarkOutboxDelivered(outboxID, sentID); err != nil {
+			log.Printf("[bot] could not mark background tool result delivered id=%d: %v", outboxID, err)
+		}
+	}
 }
 
 // trimHistoryToTokenBudget drops the oldest messages until the total fits within

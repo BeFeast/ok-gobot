@@ -2,9 +2,11 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"ok-gobot/internal/ai"
@@ -106,6 +108,15 @@ func testToolHandoff(t *testing.T, stop bool) {
 			t.Fatal("stop did not reach background invocation")
 		}
 	} else {
+		hub.CancelActiveRun(key)
+		for event := range hub.Submit(RunRequest{SessionKey: key, Context: ctx, Content: "follow-up"}) {
+			if event.Type != RunEventDone {
+				t.Fatalf("follow-up run: %+v", event)
+			}
+		}
+		if toolCtx.Err() != nil {
+			t.Fatalf("interrupt or new Submit cancelled the handed-off tool: %v", toolCtx.Err())
+		}
 		close(tool.release)
 		select {
 		case result := <-results:
@@ -116,9 +127,99 @@ func testToolHandoff(t *testing.T, stop bool) {
 			t.Fatal("background result did not arrive")
 		}
 	}
+	if stop {
+		select {
+		case result := <-results:
+			if result.output != "" || !errors.Is(result.err, context.Canceled) {
+				t.Fatalf("stop notice received %+v", result)
+			}
+		case <-ctx.Done():
+			t.Fatal("stop did not deliver a cancellation notice")
+		}
+	}
 	if count := tool.calls.Load(); count != 1 {
 		t.Fatalf("tool invoked %d times, want 1", count)
 	}
+}
+
+func TestRuntimeHub_BackgroundDeadlineDrainsPartialOutput(t *testing.T) {
+	for _, returnsOutput := range []bool{true, false} {
+		name := "partial output"
+		if !returnsOutput {
+			name = "grace expires"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				hub := NewRuntimeHub(nil)
+				ctx := t.Context()
+				toolCtx, cancel := context.WithTimeout(ctx, time.Second)
+				defer cancel()
+				results := make(chan toolResult, 1)
+				delivered := make(chan toolResult, 1)
+				req := RunRequest{SessionKey: "dm:1", Context: ctx, OnBackgroundToolResult: func(_ string, output string, err error) {
+					delivered <- toolResult{output, err}
+				}}
+				if !hub.trackBackgroundTool(ctx, req, toolCtx, cancel, "local", results) {
+					t.Fatal("tool was not handed off")
+				}
+				<-toolCtx.Done()
+				synctest.Wait()
+				wantOutput := ""
+				if returnsOutput {
+					wantOutput = "partial output"
+					results <- toolResult{output: wantOutput}
+				}
+				select {
+				case got := <-delivered:
+					if got.output != wantOutput || !errors.Is(got.err, context.DeadlineExceeded) {
+						t.Fatalf("background result = %+v, want deadline with output %q", got, wantOutput)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("background tool did not finish within the grace period")
+				}
+			})
+		})
+	}
+}
+
+func TestRuntimeHub_CancelsRunWithoutWaitingForUncooperativeTool(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		resolver := newTestResolver("unused")
+		resolver.AIConfig.DefaultClient = &timeoutNotificationAIClient{}
+		tool := &stubbornTestTool{started: make(chan context.Context, 1), release: make(chan struct{})}
+		resolver.ToolRegistry.Register(tool)
+		defer close(tool.release)
+		hub := NewRuntimeHub(resolver)
+		const key SessionKey = "dm:1"
+		events := hub.Submit(RunRequest{SessionKey: key, Content: "run long command", Context: t.Context()})
+		toolCtx := <-tool.started
+		hub.Cancel(key)
+		synctest.Wait()
+		select {
+		case event := <-events:
+			if event.Type != RunEventError || !errors.Is(event.Err, context.Canceled) {
+				t.Fatalf("run event = %+v, want cancellation", event)
+			}
+		default:
+			t.Fatal("cancelled run is still waiting for the tool to return")
+		}
+		if !errors.Is(toolCtx.Err(), context.Canceled) {
+			t.Fatalf("tool context = %v, want cancellation", toolCtx.Err())
+		}
+	})
+}
+
+type stubbornTestTool struct {
+	started chan context.Context
+	release chan struct{}
+}
+
+func (*stubbornTestTool) Name() string        { return "local" }
+func (*stubbornTestTool) Description() string { return "tool that ignores cancellation" }
+func (tool *stubbornTestTool) Execute(ctx context.Context, _ ...string) (string, error) {
+	tool.started <- ctx
+	<-tool.release
+	return "late tool output", nil
 }
 
 type timeoutNotificationAIClient struct{}
@@ -157,6 +258,9 @@ func (c *timeoutNotificationAIClient) CompleteWithTools(_ context.Context, messa
 	last := messages[len(messages)-1]
 
 	if last.Role == ai.RoleUser {
+		if last.Content == "follow-up" {
+			return timeoutAITextResponse("done"), nil
+		}
 		return timeoutAIToolCallResponse("local", `{"command":"sleep 30"}`), nil
 	}
 

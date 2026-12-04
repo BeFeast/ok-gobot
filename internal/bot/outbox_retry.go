@@ -29,13 +29,6 @@ func (b *Bot) StartOutboxRetry(ctx context.Context) {
 		return
 	}
 	go func() {
-		// Rows left claimed by a process that died mid-send are nobody's until
-		// they are released; without this they would sit as 'sending' forever.
-		if n, err := b.store.ReclaimStaleOutbox(5); err != nil {
-			log.Printf("[outbox] could not reclaim abandoned replies: %v", err)
-		} else if n > 0 {
-			log.Printf("[outbox] reclaimed %d reply(ies) abandoned mid-send", n)
-		}
 		b.drainOutbox()
 		ticker := time.NewTicker(outboxRetryInterval)
 		defer ticker.Stop()
@@ -51,6 +44,13 @@ func (b *Bot) StartOutboxRetry(ctx context.Context) {
 }
 
 func (b *Bot) drainOutbox() {
+	// A recent claim may still be within its lease on the first pass after a
+	// restart. Reclaim it on a later pass once the lease expires.
+	if n, err := b.store.ReclaimStaleOutbox(5); err != nil {
+		log.Printf("[outbox] could not reclaim abandoned replies: %v", err)
+	} else if n > 0 {
+		log.Printf("[outbox] reclaimed %d reply(ies) abandoned mid-send", n)
+	}
 	if _, err := b.store.ReclaimStaleTesseraOutbox(); err != nil {
 		log.Printf("[tessera] could not reclaim abandoned notification: %v", err)
 	}
@@ -85,6 +85,8 @@ func (b *Bot) drainOutbox() {
 		var sendErr error
 		if msg.DeliveryMetadata != "" {
 			sent, sendErr = b.sendTesseraOutbox(msg, text)
+		} else if msg.Origin == backgroundToolOutboxOrigin {
+			sent, sendErr = b.api.Send(recipient, text, &telebot.SendOptions{})
 		} else {
 			sent, sendErr = sendMarkdownWithPlainFallback(b.api, recipient, text)
 		}

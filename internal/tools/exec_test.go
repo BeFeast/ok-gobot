@@ -195,7 +195,7 @@ const execTruncMarker = "bytes omitted from the middle"
 
 func TestTruncateHeadTailShortOutputUntouched(t *testing.T) {
 	for _, s := range []string{"", "hello\n", strings.Repeat("x", 100)} {
-		if got := truncateHeadTail(s, 100); got != s {
+		if got := TruncateHeadTail(s, 100); got != s {
 			t.Errorf("short output changed: %q -> %q", s, got)
 		}
 	}
@@ -211,7 +211,7 @@ func TestTruncateHeadTailKeepsBothEnds(t *testing.T) {
 	s := head + strings.Repeat("m", 10000) + tail
 	const max = 1000
 
-	got := truncateHeadTail(s, max)
+	got := TruncateHeadTail(s, max)
 	if !strings.HasPrefix(got, head) {
 		t.Errorf("head lost: %q", got[:40])
 	}
@@ -242,7 +242,7 @@ func TestTruncateHeadTailMultibyteStaysValidUTF8(t *testing.T) {
 	// inside a rune unless they are moved to a boundary.
 	s := strings.Repeat("Привет мир ", 2000)
 	for _, max := range []int{1001, 1002, 1003, 997, 8000} {
-		got := truncateHeadTail(s, max)
+		got := TruncateHeadTail(s, max)
 		if !utf8.ValidString(got) {
 			t.Fatalf("max=%d: result is not valid UTF-8", max)
 		}

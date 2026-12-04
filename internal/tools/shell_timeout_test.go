@@ -1,3 +1,5 @@
+//go:build unix
+
 package tools
 
 import (
@@ -50,6 +52,17 @@ func TestShellToolsStopCompoundCommands(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+func TestExecReportsParentDeadline(t *testing.T) {
+	t.Parallel()
+	tool := newTestExecTool(t)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	out, err := tool.ExecuteJSON(ctx, map[string]string{"command": "echo started; sleep 30", "timeout": "30"})
+	if err != nil || !strings.Contains(out, "parent deadline exceeded (command killed)\nstarted\n") || strings.Contains(out, "timed out after 30s") {
+		t.Fatalf("exec did not report the parent deadline and partial output: %q, %v", out, err)
 	}
 }
 

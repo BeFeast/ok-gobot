@@ -8,7 +8,6 @@ import (
 	"os/exec"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 )
 
@@ -21,7 +20,7 @@ type Command struct {
 
 func New(ctx context.Context, name string, args ...string) *Command {
 	cmd := &Command{Cmd: exec.CommandContext(ctx, name, args...)}
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	configureProcessGroup(cmd.Cmd)
 	cmd.WaitDelay = 3 * time.Second
 	cmd.Cancel = func() error {
 		err := cmd.KillGroup()
@@ -40,10 +39,7 @@ func (cmd *Command) KillGroup() error {
 		return os.ErrProcessDone
 	}
 	cmd.killOnce.Do(func() {
-		cmd.killErr = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		if errors.Is(cmd.killErr, syscall.ESRCH) {
-			cmd.killErr = os.ErrProcessDone
-		}
+		cmd.killErr = killProcessGroup(cmd.Process)
 	})
 	return cmd.killErr
 }

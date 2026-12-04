@@ -250,10 +250,7 @@ func (h *RuntimeHub) Submit(req RunRequest) <-chan RunEvent {
 	slot := &runSlot{cancel: cancel}
 
 	h.mu.Lock()
-	if existing, ok := h.active[req.SessionKey]; ok {
-		log.Printf("[hub] cancelling existing run for session %s", req.SessionKey)
-		existing.cancel()
-	}
+	h.cancelActiveRunLocked(req.SessionKey)
 	h.active[req.SessionKey] = slot
 	h.mu.Unlock()
 
@@ -393,31 +390,53 @@ func (h *RuntimeHub) trackBackgroundTool(runCtx context.Context, req RunRequest,
 		select {
 		case result = <-results:
 		case <-toolCtx.Done():
-			result.err = toolCtx.Err()
+			if errors.Is(toolCtx.Err(), context.DeadlineExceeded) {
+				// Give the killed tool time to drain its output pipes and report
+				// partial output. Shell commands may spend up to 3s draining.
+				grace := time.NewTimer(4 * time.Second)
+				defer grace.Stop()
+				select {
+				case result = <-results:
+				case <-grace.C:
+				}
+			}
 		}
 
 		h.mu.Lock()
-		cancelled := errors.Is(toolCtx.Err(), context.Canceled) || req.Context.Err() != nil
+		if errors.Is(toolCtx.Err(), context.Canceled) || req.Context.Err() != nil {
+			result = toolResult{err: context.Canceled}
+		} else if result.err == nil {
+			result.err = toolCtx.Err()
+		}
 		delete(h.background[key], slot)
 		if len(h.background[key]) == 0 {
 			delete(h.background, key)
 		}
 		h.mu.Unlock()
-		if !cancelled {
-			req.OnBackgroundToolResult(toolName, result.output, result.err)
-		}
+		req.OnBackgroundToolResult(toolName, result.output, result.err)
 	}()
 	return true
+}
+
+// CancelActiveRun interrupts the foreground run and leaves handed-off tools running.
+func (h *RuntimeHub) CancelActiveRun(key SessionKey) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.cancelActiveRunLocked(key)
+}
+
+func (h *RuntimeHub) cancelActiveRunLocked(key SessionKey) {
+	if slot, ok := h.active[key]; ok {
+		log.Printf("[hub] cancelling run for session %s", key)
+		slot.cancel()
+	}
 }
 
 // Cancel stops the active run and any background tools for the session key.
 func (h *RuntimeHub) Cancel(key SessionKey) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if slot, ok := h.active[key]; ok {
-		log.Printf("[hub] cancelling run for session %s", key)
-		slot.cancel()
-	}
+	h.cancelActiveRunLocked(key)
 	for slot := range h.background[key] {
 		slot.cancel()
 	}

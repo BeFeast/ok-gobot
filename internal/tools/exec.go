@@ -258,7 +258,7 @@ func (t *ExecTool) run(parent context.Context, command, cwd string, timeout time
 		backupNote = t.backup(command, workDir)
 	}
 
-	ctx, cancel := context.WithTimeout(parent, timeout)
+	ctx, cancel := context.WithTimeoutCause(parent, timeout, errExecTimeout)
 	defer cancel()
 
 	start := time.Now()
@@ -280,7 +280,11 @@ func (t *ExecTool) run(parent context.Context, command, cwd string, timeout time
 
 	var b strings.Builder
 	if cmd.TimedOut() {
-		fmt.Fprintf(&b, "⏱️ command timed out after %s (killed)\n", formatDuration(timeout))
+		if errors.Is(context.Cause(ctx), errExecTimeout) {
+			fmt.Fprintf(&b, "⏱️ command timed out after %s (killed)\n", formatDuration(timeout))
+		} else {
+			b.WriteString("⏱️ parent deadline exceeded (command killed)\n")
+		}
 	}
 	b.WriteString(output)
 	if output != "" && !strings.HasSuffix(output, "\n") {
@@ -292,6 +296,8 @@ func (t *ExecTool) run(parent context.Context, command, cwd string, timeout time
 	fmt.Fprintf(&b, "[exec] exit=%d duration=%s backup=%s", rc, formatDuration(dur), backupNote)
 	return b.String(), nil
 }
+
+var errExecTimeout = errors.New("exec timeout")
 
 // takeRunSnapshotOnce captures a restore point exactly once per run, before the
 // first state-changing command. Best-effort: a snapshot failure is logged and
@@ -450,16 +456,16 @@ func (t *ExecTool) truncate(s string) string {
 	if max <= 0 {
 		max = 8000
 	}
-	return truncateHeadTail(s, max)
+	return TruncateHeadTail(s, max)
 }
 
-// truncateHeadTail caps s at max bytes (plus a marker line) by keeping the
+// TruncateHeadTail caps s at max bytes (plus a marker line) by keeping the
 // first quarter and the last three quarters of the budget and dropping the
 // middle. The end of command output usually carries the result or the error
 // (e.g. `cat LONG.md && ./tool` prints its JSON verdict last), so it gets the
 // larger share. Both cuts land on rune boundaries, so multibyte text stays
 // valid UTF-8; rounding only ever shrinks the kept parts, never grows them.
-func truncateHeadTail(s string, max int) string {
+func TruncateHeadTail(s string, max int) string {
 	if max <= 0 || len(s) <= max {
 		return s
 	}
