@@ -220,6 +220,9 @@ func (b *Bot) handleRoleRunCommand(c telebot.Context) error {
 		ArtifactRoots:      b.artifactRoots,
 		Selector:           b.workerSelector,
 	}
+	if sender != nil && chat != nil {
+		opts.ExecAllowed = b.operatorPrivateChat(sender.ID, string(chat.Type))
+	}
 	spec, err := rolejob.JobSpec(m, opts)
 	if err != nil {
 		return c.Send(fmt.Sprintf("Failed to build role job: %v", err))

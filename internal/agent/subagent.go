@@ -17,6 +17,10 @@ type SubagentSpawnRequest struct {
 	OutputSchema string        // Optional output shape/schema hint
 	MemoryPolicy string        // Memory write policy: inherit, read_only, allow_writes
 	Tier         string        // Optional cost tier request: premium, standard, cheap, local, background
+	// ExecAllowed grants the worker host-command tools (RunRequest.ExecAllowed).
+	// The transport sets it only when the operator started the task in a
+	// private chat.
+	ExecAllowed bool
 }
 
 // RawJob returns the delegated-run contract without defaults applied, so

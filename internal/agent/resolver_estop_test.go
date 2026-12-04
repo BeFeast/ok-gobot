@@ -51,7 +51,7 @@ func TestRunResolverBuildToolRegistry_PreservesEstopForJobToolAllowlist(t *testi
 	resolver := &RunResolver{ToolRegistry: base}
 	reg := resolver.buildToolRegistry(0, &AgentProfile{}, false, &delegation.Job{
 		ToolAllowlist: []string{"message"},
-	})
+	}, true)
 
 	_, err := reg.Execute(context.Background(), "message", "ops", "hello")
 	if err == nil {
@@ -77,7 +77,7 @@ func TestRunResolverBuildToolRegistry_PreservesEstopWhenInjectingChatTools(t *te
 		Scheduler:    noopCronScheduler{},
 	}
 
-	reg := resolver.buildToolRegistry(123, &AgentProfile{}, false, nil)
+	reg := resolver.buildToolRegistry(123, &AgentProfile{}, false, nil, true)
 	_, err := reg.Execute(context.Background(), "message", "ops", "hello")
 	if err == nil {
 		t.Fatal("expected estop to block dangerous tool in chat-specific registry")

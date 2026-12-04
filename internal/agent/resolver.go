@@ -114,11 +114,13 @@ type RunComponents struct {
 
 // Resolve creates the tool-calling agent and its dependencies for a chat session.
 // isSubagent prevents injecting browser_task (avoids recursive subagent spawning).
+// Runs resolved here get no host-command tools; the hub passes the run's
+// ExecAllowed through its own path.
 func (r *RunResolver) Resolve(chatID int64, overrides *RunOverrides, job *delegation.Job, isSubagent ...bool) (*RunComponents, error) {
-	return r.resolve(context.Background(), chatID, overrides, job, nil, isSubagent...)
+	return r.resolve(context.Background(), chatID, overrides, job, nil, false, isSubagent...)
 }
 
-func (r *RunResolver) resolve(ctx context.Context, chatID int64, overrides *RunOverrides, job *delegation.Job, recallCtx *memory.RecallContext, isSubagent ...bool) (*RunComponents, error) {
+func (r *RunResolver) resolve(ctx context.Context, chatID int64, overrides *RunOverrides, job *delegation.Job, recallCtx *memory.RecallContext, execAllowed bool, isSubagent ...bool) (*RunComponents, error) {
 	profile := r.resolveProfile(chatID)
 	model := r.resolveModel(chatID, profile, overrides)
 	thinkLevel := r.resolveThinkLevel(chatID, profile, overrides)
@@ -159,7 +161,7 @@ func (r *RunResolver) resolve(ctx context.Context, chatID int64, overrides *RunO
 	aiClient := r.buildAIClient(model, modelTier, thinkLevel)
 	sub := len(isSubagent) > 0 && isSubagent[0]
 	memoryPolicy := r.buildMemoryRecallPolicy(chatID, profile, job, recallCtx)
-	toolReg := r.buildToolRegistryWithMemoryPolicy(chatID, profile, sub, job, memoryPolicy)
+	toolReg := r.buildToolRegistryWithMemoryPolicy(chatID, profile, sub, job, memoryPolicy, execAllowed)
 
 	aliases := r.AIConfig.ModelAliases
 	if aliases == nil {
@@ -450,11 +452,16 @@ func remainingResolverFallbackModels(activeModel, configuredPrimary string, conf
 	return remaining
 }
 
-func (r *RunResolver) buildToolRegistry(chatID int64, profile *AgentProfile, isSubagent bool, job *delegation.Job) *tools.Registry {
-	return r.buildToolRegistryWithMemoryPolicy(chatID, profile, isSubagent, job, nil)
+func (r *RunResolver) buildToolRegistry(chatID int64, profile *AgentProfile, isSubagent bool, job *delegation.Job, execAllowed bool) *tools.Registry {
+	return r.buildToolRegistryWithMemoryPolicy(chatID, profile, isSubagent, job, nil, execAllowed)
 }
 
-func (r *RunResolver) buildToolRegistryWithMemoryPolicy(chatID int64, profile *AgentProfile, isSubagent bool, job *delegation.Job, memoryPolicy *memory.RecallPolicy) *tools.Registry {
+// buildToolRegistryWithMemoryPolicy assembles the tools of one run.
+// execAllowed is the run's host-command permission (RunRequest.ExecAllowed):
+// without it the run gets none of local, exec, ssh, host_task and
+// frontend_verify, and its cron tool refuses jobs of type exec. The profile's
+// allowed_tools also covers the per-chat tools injected here.
+func (r *RunResolver) buildToolRegistryWithMemoryPolicy(chatID int64, profile *AgentProfile, isSubagent bool, job *delegation.Job, memoryPolicy *memory.RecallPolicy, execAllowed bool) *tools.Registry {
 	base := r.ToolRegistry
 
 	// Filter by agent's allowed tools.
@@ -488,8 +495,10 @@ func (r *RunResolver) buildToolRegistryWithMemoryPolicy(chatID int64, profile *A
 				}
 			case "exec":
 				if !isSubagent {
-					// SOUL.md: the main agent never executes. It delegates host ops
-					// via host_task; only sub-agents get exec (chatID-bound below).
+					// The main agent delegates long host work via host_task;
+					// only sub-agents get exec. It keeps `local` for short
+					// commands. All of them exist only in operator runs
+					// (applyExecAccess below).
 					continue
 				}
 			}
@@ -501,18 +510,30 @@ func (r *RunResolver) buildToolRegistryWithMemoryPolicy(chatID int64, profile *A
 			}
 			chatRegistry.Register(tool)
 		}
+		// The injected tools obey allowed_tools like every other tool.
+		inject := func(tool tools.Tool) {
+			if profile.IsToolAllowed(tool.Name()) {
+				chatRegistry.Register(tool)
+			}
+		}
 		if r.Scheduler != nil && chatID != 0 {
-			chatRegistry.Register(tools.NewCronTool(r.Scheduler, chatID))
+			inject(tools.NewCronTool(r.Scheduler, chatID))
 		}
 		if !isSubagent && r.SubagentSubmitter != nil && chatID != 0 {
-			chatRegistry.Register(tools.NewBrowserTaskTool(r.SubagentSubmitter, chatID))
-			chatRegistry.Register(tools.NewHostTaskTool(r.SubagentSubmitter, chatID))
+			inject(tools.NewBrowserTaskTool(r.SubagentSubmitter, chatID))
+			inject(tools.NewHostTaskTool(r.SubagentSubmitter, chatID))
 			if r.DeepThink != nil {
-				chatRegistry.Register(tools.NewDeepThinkTool(r.SubagentSubmitter, chatID, r.DeepThink))
+				inject(tools.NewDeepThinkTool(r.SubagentSubmitter, chatID, r.DeepThink))
 			}
 		}
 		base = chatRegistry
 	}
+
+	// Host-command tools only for the operator. Cron jobs of type exec also
+	// need the profile's shell capability: one cron tool serves reminders
+	// and shell jobs, so the capability policy alone cannot tell them apart.
+	shellCapability := profile.Policy == nil || profile.Policy.Shell
+	base = applyExecAccess(base, execAllowed, execAllowed && shellCapability)
 
 	if job != nil && len(job.ToolAllowlist) > 0 {
 		filtered := base.Child()

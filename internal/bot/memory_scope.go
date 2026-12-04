@@ -49,7 +49,7 @@ func (b *Bot) memoryRecallContext(chatID, userID int64, chatType string, session
 	if chatType == string(telebot.ChatGroup) || chatType == string(telebot.ChatSuperGroup) || chatType == string(telebot.ChatChannel) {
 		allowGroup = b.groupManager != nil && b.groupManager.GetMode(chatID) == ModeActive
 	}
-	allowGlobal := b.adminID != 0 && userID == b.adminID && chatType == string(telebot.ChatPrivate)
+	allowGlobal := b.operatorPrivateChat(userID, chatType)
 
 	return memory.RecallContext{
 		UserID:             userID,
@@ -60,6 +60,20 @@ func (b *Bot) memoryRecallContext(chatID, userID int64, chatType string, session
 		AllowGlobalPrivate: allowGlobal,
 		ExtraPathLabels:    b.memoryExtraPathLabels,
 	}
+}
+
+// operatorPrivateChat reports whether a turn comes from the bot operator
+// (admin_id) in a private chat. Only such turns get global memory and the
+// host-command tools (agent.RunRequest.ExecAllowed).
+func (b *Bot) operatorPrivateChat(userID int64, chatType string) bool {
+	return b.adminID != 0 && userID == b.adminID && chatType == string(telebot.ChatPrivate)
+}
+
+// OperatorChat reports whether chatID is the operator's private chat with the
+// bot. A Telegram private chat has the user's ID, so this is chatID ==
+// admin_id. Scheduled runs use it: they have no sender of their own.
+func (b *Bot) OperatorChat(chatID int64) bool {
+	return b.adminID != 0 && chatID == b.adminID
 }
 
 func senderIDFromMessage(msg *telebot.Message) int64 {

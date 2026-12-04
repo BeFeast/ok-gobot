@@ -61,6 +61,7 @@ func (b *Bot) handleBtwCommand(c telebot.Context) error {
 			History:     history,
 			Context:     context.Background(),
 			MemoryScope: b.memoryRecallContext(chatID, senderIDFromMessage(c.Message()), string(chat.Type), btwKey),
+			ExecAllowed: b.operatorPrivateChat(senderIDFromMessage(c.Message()), string(chat.Type)),
 		})
 
 		var result *agent.AgentResponse

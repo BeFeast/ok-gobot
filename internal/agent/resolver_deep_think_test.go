@@ -137,7 +137,7 @@ func TestBuildToolRegistry_DeepThinkIsMainAgentOnlyAndOptIn(t *testing.T) {
 	profile := &AgentProfile{}
 
 	off := &RunResolver{ToolRegistry: base, MediaSender: &resolverMediaSender{}, SubagentSubmitter: stubSubagentSubmitter{}}
-	if execLaneHasTool(off.buildToolRegistry(123, profile, false, nil), "deep_think") {
+	if execLaneHasTool(off.buildToolRegistry(123, profile, false, nil, true), "deep_think") {
 		t.Error("deep_think registered without a policy (feature must default off)")
 	}
 
@@ -149,13 +149,13 @@ func TestBuildToolRegistry_DeepThinkIsMainAgentOnlyAndOptIn(t *testing.T) {
 			Tiers: []deepthink.TierTarget{{Name: "premium", Model: "gpt-6-sol", Thinking: "high"}},
 		}),
 	}
-	if !execLaneHasTool(on.buildToolRegistry(123, profile, false, nil), "deep_think") {
+	if !execLaneHasTool(on.buildToolRegistry(123, profile, false, nil, true), "deep_think") {
 		t.Error("main agent must have deep_think when the policy is configured")
 	}
-	if execLaneHasTool(on.buildToolRegistry(123, profile, true, nil), "deep_think") {
+	if execLaneHasTool(on.buildToolRegistry(123, profile, true, nil, true), "deep_think") {
 		t.Error("sub-agent must not have deep_think (no recursive escalation)")
 	}
-	if execLaneHasTool(on.buildToolRegistry(0, profile, false, nil), "deep_think") {
+	if execLaneHasTool(on.buildToolRegistry(0, profile, false, nil, true), "deep_think") {
 		t.Error("deep_think must stay chat-bound (chatID 0 gets none)")
 	}
 }

@@ -38,14 +38,21 @@ func logDeniedAccess(senderID int64, username string, chatID int64, chatType str
 	logger.Warnf("[AUDIT] deny %s", data)
 }
 
+// denyUnauthorizedDirectMessage reports (and audits) a message whose sender
+// may not use the bot. Private chats check the sender alone; groups use the
+// same CheckAccess as plain text, so a slash command from a sender who is not
+// allowed is refused in a group too.
 func (b *Bot) denyUnauthorizedDirectMessage(msg *telebot.Message) bool {
 	if msg == nil || msg.Chat == nil || msg.Sender == nil {
 		return false
 	}
-	if msg.Chat.Type != telebot.ChatPrivate {
-		return false
+	var allowed bool
+	if msg.Chat.Type == telebot.ChatPrivate {
+		allowed = b.authManager.CheckDirectMessageAccess(msg.Sender.ID)
+	} else {
+		allowed = b.authManager.CheckAccess(msg.Sender.ID, msg.Chat.ID)
 	}
-	if b.authManager.CheckDirectMessageAccess(msg.Sender.ID) {
+	if allowed {
 		return false
 	}
 

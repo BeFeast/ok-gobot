@@ -48,6 +48,9 @@ type Scheduler struct {
 	native             map[string][]cron.EntryID // in-memory entries by owner group
 	mu                 sync.RWMutex
 	running            bool
+	// execAllowedForChat reports whether runs fired for a job of this chat
+	// may use host-command tools. Nil denies.
+	execAllowedForChat func(chatID int64) bool
 }
 
 // NewScheduler creates a new cron scheduler.
@@ -139,6 +142,22 @@ func (s *Scheduler) SetRoleAgentSubmitter(sub rolejob.AgentSubmitter) {
 	s.mu.Lock()
 	s.roleAgentSubmitter = sub
 	s.mu.Unlock()
+}
+
+// SetExecAllowedForChat wires the rule that decides whether scheduled role
+// runs of a chat get host-command tools: the operator's private chat only.
+// Nil (the default) denies them everywhere.
+func (s *Scheduler) SetExecAllowedForChat(fn func(chatID int64) bool) {
+	s.mu.Lock()
+	s.execAllowedForChat = fn
+	s.mu.Unlock()
+}
+
+func (s *Scheduler) execAllowed(chatID int64) bool {
+	s.mu.RLock()
+	fn := s.execAllowedForChat
+	s.mu.RUnlock()
+	return fn != nil && fn(chatID)
 }
 
 // SetWorkerSelector wires cost-tier resolution for scheduled role jobs.
@@ -336,6 +355,7 @@ func (s *Scheduler) fireRoleDurable(cronJob storage.CronJob, timeout time.Durati
 		ChatID:        cronJob.ChatID,
 		ArtifactRoots: artifactRoots,
 		Selector:      s.getWorkerSelector(),
+		ExecAllowed:   s.execAllowed(cronJob.ChatID),
 	}
 	// Timeout precedence lives in rolejob.JobSpec (explicit > manifest >
 	// tier > fallback). The scheduler only distinguishes an explicit cron

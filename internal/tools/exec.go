@@ -27,10 +27,11 @@ import (
 //     timestamped directory, so config edits and overwrites can be rolled back.
 //   - Every command is logged (redacted) and mirrored to job_events for traceability.
 //
-// Per SOUL.md the main agent never executes: exec is registered only for
-// sub-agents (the resolver drops it from the main-agent registry and gives the
-// main agent the host_task spawner instead). The tool stays ChatScoped so the
-// resolver can bind the owning chatID for audit attribution.
+// exec is registered only for sub-agents: the resolver drops it from the
+// main-agent registry and gives the main agent the host_task spawner instead
+// (the main agent keeps `local` for short commands). Both exist only in runs
+// of the bot operator (admin_id, private chat). The tool stays ChatScoped so
+// the resolver can bind the owning chatID for audit attribution.
 //
 // ExecTool manages its own deadline (OwnsTimeout) so the generic per-tool timeout
 // in the agent loop does not spawn it as a subagent mid-command.

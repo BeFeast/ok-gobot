@@ -291,6 +291,9 @@ func (b *Bot) processViaHubWithContent(
 		},
 		PreUserSystemNotes: preNotes,
 		MemoryScope:        b.memoryRecallContext(chatID, userID, string(delivery.Chat.Type), sessionKey),
+		// Group turns stay non-operator: the debouncer and the steer/collect
+		// queues merge texts per chat, so a group turn has no single sender.
+		ExecAllowed: b.operatorPrivateChat(userID, string(delivery.Chat.Type)),
 	}
 	events := b.hub.Submit(req)
 
