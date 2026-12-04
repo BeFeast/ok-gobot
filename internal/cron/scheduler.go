@@ -657,30 +657,34 @@ func (s *Scheduler) AddExecJob(expression, task string, chatID int64, timeoutSec
 	return jobID, nil
 }
 
-// RemoveJob removes a scheduled job.
+// RemoveJob removes a scheduled job. The row and the cron entry go under one
+// lock, so a concurrent ToggleJob cannot re-add an entry for a deleted row.
 func (s *Scheduler) RemoveJob(jobID int64) error {
 	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if err := s.store.DeleteCronJob(jobID); err != nil {
+		return err
+	}
 	if entryID, ok := s.jobs[jobID]; ok {
 		s.cron.Remove(entryID)
 		delete(s.jobs, jobID)
 	}
-	s.mu.Unlock()
-
-	return s.store.DeleteCronJob(jobID)
+	return nil
 }
 
 // ToggleJob enables or disables a job and keeps the stored row and the
-// in-memory schedule in step. It holds s.mu for the whole update, so two
-// concurrent toggles cannot leave SQLite and the cron entries disagreeing.
+// in-memory schedule in step. It holds s.mu while it reads the row, writes it
+// and updates the cron entry, so a concurrent toggle or remove cannot leave
+// SQLite and the cron entries disagreeing.
 func (s *Scheduler) ToggleJob(jobID int64, enabled bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	job, err := s.findJob(jobID)
 	if err != nil {
 		return err
 	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	if err := s.store.ToggleCronJob(jobID, enabled); err != nil {
 		return err
 	}
