@@ -1,12 +1,14 @@
 package agent
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // writeHookScript writes a bash script to dir/<name>.sh that appends the
@@ -44,11 +46,11 @@ func TestNewHookRunner_ValidDir(t *testing.T) {
 func TestNilHookRunner_NoOp(t *testing.T) {
 	var hr *HookRunner
 	// None of these should panic.
-	hr.RunSessionStart("hello")
-	hr.RunPreToolUse("web_search", `{"query":"test"}`)
-	hr.RunPostToolUse("web_search", `{"query":"test"}`, "result", nil)
-	hr.RunPostToolUse("web_search", `{"query":"test"}`, "result", errors.New("oops"))
-	hr.RunSessionEnd("done", []string{"web_search"})
+	hr.RunSessionStart(t.Context(), "hello")
+	hr.RunPreToolUse(t.Context(), "web_search", `{"query":"test"}`)
+	hr.RunPostToolUse(t.Context(), "web_search", `{"query":"test"}`, "result", nil)
+	hr.RunPostToolUse(t.Context(), "web_search", `{"query":"test"}`, "result", errors.New("oops"))
+	hr.RunSessionEnd(t.Context(), "done", []string{"web_search"})
 }
 
 // TestHookRunner_SessionStart verifies that the session_start hook fires with
@@ -66,7 +68,7 @@ func TestHookRunner_SessionStart(t *testing.T) {
 		t.Fatal("expected non-nil HookRunner")
 	}
 
-	hr.RunSessionStart("hello world")
+	hr.RunSessionStart(t.Context(), "hello world")
 
 	data, err := os.ReadFile(sentinelFile)
 	if err != nil {
@@ -89,7 +91,7 @@ func TestHookRunner_PreToolUse(t *testing.T) {
 	))
 
 	hr := NewHookRunner(dir)
-	hr.RunPreToolUse("web_search", `{"query":"go"}`)
+	hr.RunPreToolUse(t.Context(), "web_search", `{"query":"go"}`)
 
 	data, err := os.ReadFile(sentinelFile)
 	if err != nil {
@@ -112,7 +114,7 @@ func TestHookRunner_PostToolUse_Success(t *testing.T) {
 	))
 
 	hr := NewHookRunner(dir)
-	hr.RunPostToolUse("bash", `{"command":"ls"}`, "file.txt\n", nil)
+	hr.RunPostToolUse(t.Context(), "bash", `{"command":"ls"}`, "file.txt\n", nil)
 
 	data, err := os.ReadFile(sentinelFile)
 	if err != nil {
@@ -136,7 +138,7 @@ func TestHookRunner_PostToolUse_Error(t *testing.T) {
 	))
 
 	hr := NewHookRunner(dir)
-	hr.RunPostToolUse("bash", `{"command":"false"}`, "", errors.New("exit status 1"))
+	hr.RunPostToolUse(t.Context(), "bash", `{"command":"false"}`, "", errors.New("exit status 1"))
 
 	data, err := os.ReadFile(sentinelFile)
 	if err != nil {
@@ -159,7 +161,7 @@ func TestHookRunner_SessionEnd(t *testing.T) {
 	))
 
 	hr := NewHookRunner(dir)
-	hr.RunSessionEnd("all done", []string{"web_search", "bash"})
+	hr.RunSessionEnd(t.Context(), "all done", []string{"web_search", "bash"})
 
 	data, err := os.ReadFile(sentinelFile)
 	if err != nil {
@@ -177,10 +179,10 @@ func TestHookRunner_MissingScript(t *testing.T) {
 	dir := t.TempDir()
 	// No scripts written — all runs should be no-ops.
 	hr := NewHookRunner(dir)
-	hr.RunSessionStart("msg")
-	hr.RunPreToolUse("tool", "{}")
-	hr.RunPostToolUse("tool", "{}", "out", nil)
-	hr.RunSessionEnd("resp", nil)
+	hr.RunSessionStart(t.Context(), "msg")
+	hr.RunPreToolUse(t.Context(), "tool", "{}")
+	hr.RunPostToolUse(t.Context(), "tool", "{}", "out", nil)
+	hr.RunSessionEnd(t.Context(), "resp", nil)
 }
 
 // TestHookRunner_NonZeroExitDoesNotPanic verifies that a hook script that exits
@@ -191,7 +193,38 @@ func TestHookRunner_NonZeroExitDoesNotPanic(t *testing.T) {
 
 	hr := NewHookRunner(dir)
 	// Should not panic even though the script exits non-zero.
-	hr.RunSessionStart("test")
+	hr.RunSessionStart(t.Context(), "test")
+}
+
+func TestHookRunnerBoundsScript(t *testing.T) {
+	for _, useParentDeadline := range []bool{false, true} {
+		name := "hook timeout"
+		if useParentDeadline {
+			name = "parent deadline"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			started := filepath.Join(dir, "started")
+			writeHookScript(t, dir, "pre_tool_use", fmt.Sprintf("touch %q; sleep 60 | cat", started))
+			runner := NewHookRunner(dir)
+			ctx := t.Context()
+			if useParentDeadline {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, 500*time.Millisecond)
+				defer cancel()
+			} else {
+				runner.timeout = 500 * time.Millisecond
+			}
+			start := time.Now()
+			runner.RunPreToolUse(ctx, "local", "{}")
+			if elapsed := time.Since(start); elapsed > 3*time.Second {
+				t.Fatalf("hook took %s to stop", elapsed)
+			}
+			if _, err := os.Stat(started); err != nil {
+				t.Fatalf("hook did not start: %v", err)
+			}
+		})
+	}
 }
 
 // TestTruncate verifies the truncate helper.

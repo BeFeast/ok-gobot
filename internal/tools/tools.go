@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -15,6 +16,7 @@ import (
 	"ok-gobot/internal/browser"
 	"ok-gobot/internal/memory"
 	"ok-gobot/internal/recommend"
+	"ok-gobot/internal/shellcmd"
 )
 
 // ImageGenSettings carries the native image_gen defaults as one typed blob.
@@ -198,13 +200,16 @@ func (l *LocalCommand) Execute(ctx context.Context, args ...string) (string, err
 	}
 
 	// Use bash -c for complex commands
-	cmd := exec.CommandContext(ctx, "bash", "-c", command)
+	cmd := shellcmd.New(ctx, "bash", "-c", command)
 
 	if l.WorkDir != "" {
 		cmd.Dir = l.WorkDir
 	}
 
 	output, err := cmd.CombinedOutput()
+	if errors.Is(err, exec.ErrWaitDelay) {
+		return strings.TrimSuffix(string(output), "\n") + "\n[local] background process detached (output stopped)", nil
+	}
 	return string(output), err
 }
 

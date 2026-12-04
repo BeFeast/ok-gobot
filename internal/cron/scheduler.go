@@ -2,6 +2,7 @@ package cron
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os/exec"
@@ -15,6 +16,7 @@ import (
 	"ok-gobot/internal/role"
 	"ok-gobot/internal/rolejob"
 	"ok-gobot/internal/runtime"
+	"ok-gobot/internal/shellcmd"
 	"ok-gobot/internal/storage"
 )
 
@@ -491,9 +493,7 @@ func (s *Scheduler) fireLegacy(cronJob storage.CronJob, timeout time.Duration) {
 
 // runExec wraps shell execution as a JobRunner for durable jobs.
 func (s *Scheduler) runExec(ctx context.Context, cronJob storage.CronJob) (runtime.JobRunResult, error) {
-	cmd := exec.CommandContext(ctx, "bash", "-c", cronJob.Task)
-	output, err := cmd.CombinedOutput()
-	result := strings.TrimSpace(string(output))
+	result, err := runExecCommand(ctx, cronJob.Task)
 
 	if err != nil {
 		return runtime.JobRunResult{Summary: result}, fmt.Errorf("exec failed: %w", err)
@@ -560,12 +560,20 @@ func (s *Scheduler) deliver(chatID int64, report JobReport) {
 	}
 }
 
+func runExecCommand(ctx context.Context, task string) (string, error) {
+	cmd := shellcmd.New(ctx, "bash", "-c", task)
+	output, err := cmd.CombinedOutput()
+	_ = cmd.KillGroup()
+	result := strings.TrimSpace(string(output))
+	if errors.Is(err, exec.ErrWaitDelay) {
+		return strings.TrimSpace(result + "\n[cron] background process output stopped"), nil
+	}
+	return result, err
+}
+
 // executeExecJob runs a shell command directly without LLM (legacy path).
 func (s *Scheduler) executeExecJob(ctx context.Context, job storage.CronJob) {
-	cmd := exec.CommandContext(ctx, "bash", "-c", job.Task)
-	output, err := cmd.CombinedOutput()
-
-	result := strings.TrimSpace(string(output))
+	result, err := runExecCommand(ctx, job.Task)
 	if err != nil {
 		log.Printf("Cron exec job %d failed: %v\nOutput: %s", job.ID, err, result)
 		if s.notifier != nil && job.ChatID != 0 {

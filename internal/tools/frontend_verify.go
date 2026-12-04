@@ -20,6 +20,7 @@ import (
 	artifactview "ok-gobot/internal/artifacts"
 	"ok-gobot/internal/browser"
 	"ok-gobot/internal/logger"
+	"ok-gobot/internal/shellcmd"
 )
 
 const (
@@ -51,7 +52,7 @@ type FrontendVerifyTool struct {
 }
 
 type devServerProc struct {
-	cmd     *exec.Cmd
+	cmd     *shellcmd.Command
 	cancel  context.CancelFunc
 	done    chan error
 	command string
@@ -309,7 +310,7 @@ func (t *FrontendVerifyTool) ensureDevServer(ctx context.Context, command, workD
 	}
 
 	procCtx, cancel := context.WithCancel(context.Background())
-	cmd := exec.CommandContext(procCtx, "sh", "-c", resolved.Command)
+	cmd := shellcmd.New(procCtx, "sh", "-c", resolved.Command)
 	if workDir != "" {
 		cmd.Dir = workDir
 	}
@@ -325,7 +326,10 @@ func (t *FrontendVerifyTool) ensureDevServer(ctx context.Context, command, workD
 	proc := &devServerProc{cmd: cmd, cancel: cancel, done: make(chan error, 1), command: resolved.Command}
 	t.devServers[key] = proc
 	go func() {
-		proc.done <- cmd.Wait()
+		err := cmd.Wait()
+		_ = cmd.KillGroup()
+		cancel()
+		proc.done <- err
 		close(proc.done)
 	}()
 	logger.Debugf("frontend_verify: started dev server pid=%d command=%q workDir=%q", cmd.Process.Pid, resolved.Command, workDir)

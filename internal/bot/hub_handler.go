@@ -273,6 +273,21 @@ func (b *Bot) processViaHubWithContent(
 		OnToolEvent:  onToolEvent,
 		OnDelta:      onDelta,
 		OnDeltaReset: onDeltaReset,
+		OnBackgroundToolResult: func(toolName, output string, err error) {
+			message := fmt.Sprintf("Background tool %s finished.", toolName)
+			if err != nil {
+				message = fmt.Sprintf("Background tool %s failed: %v", toolName, err)
+			}
+			if output != "" {
+				message += "\n\n" + output
+			}
+			for _, chunk := range splitMessage(message, 4000) {
+				if _, sendErr := b.api.Send(delivery.Chat, chunk); sendErr != nil {
+					log.Printf("[bot] failed to deliver background tool result: %v", sendErr)
+					return
+				}
+			}
+		},
 		OnRunStarted: func(info agent.RunStartInfo) {
 			runInfo = info
 			if b.controlHub == nil {

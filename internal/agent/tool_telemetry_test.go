@@ -34,9 +34,8 @@ func TestLogToolCall(t *testing.T) {
 	if out := captureLog(t, func() { logToolCall("browser", start, 0, errors.New("boom"), false) }); !strings.Contains(out, "ok=false") || !strings.Contains(out, `err="boom"`) {
 		t.Errorf("failure line wrong: %q", out)
 	}
-	// a spawned call is a success for the agent loop, never a failure
-	if out := captureLog(t, func() { logToolCall("browser", start, 0, nil, true) }); !strings.Contains(out, "ok=true") || !strings.Contains(out, "spawned=true") {
-		t.Errorf("spawn line wrong: %q", out)
+	if out := captureLog(t, func() { logToolCall("browser", start, 0, nil, true) }); !strings.Contains(out, "detached=true") || strings.Contains(out, "ok=") {
+		t.Errorf("handoff line wrong: %q", out)
 	}
 	// policy denials must not inflate the failure rate
 	denial := &tools.ToolDenial{Reason: "blocked by e-stop"}

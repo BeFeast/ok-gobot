@@ -16,6 +16,7 @@ import (
 	"unicode/utf8"
 
 	"ok-gobot/internal/redact"
+	"ok-gobot/internal/shellcmd"
 )
 
 // ExecTool runs host shell commands in yolo mode: every command runs immediately,
@@ -261,22 +262,16 @@ func (t *ExecTool) run(parent context.Context, command, cwd string, timeout time
 	defer cancel()
 
 	start := time.Now()
-	cmd := exec.CommandContext(ctx, "bash", "-c", command)
+	cmd := shellcmd.New(ctx, "bash", "-c", command)
 	if workDir != "" {
 		cmd.Dir = workDir
 	}
 	outBytes, runErr := cmd.CombinedOutput()
 	dur := time.Since(start)
 
-	timedOut := errors.Is(ctx.Err(), context.DeadlineExceeded)
-	rc := 0
-	if runErr != nil {
-		var exitErr *exec.ExitError
-		if errors.As(runErr, &exitErr) {
-			rc = exitErr.ExitCode()
-		} else {
-			rc = -1
-		}
+	rc := -1
+	if cmd.ProcessState != nil {
+		rc = cmd.ProcessState.ExitCode()
 	}
 
 	t.audit(command, rc, dur, backupNote)
@@ -284,12 +279,15 @@ func (t *ExecTool) run(parent context.Context, command, cwd string, timeout time
 	output := t.truncate(string(outBytes))
 
 	var b strings.Builder
-	if timedOut {
+	if cmd.TimedOut() {
 		fmt.Fprintf(&b, "⏱️ command timed out after %s (killed)\n", formatDuration(timeout))
 	}
 	b.WriteString(output)
 	if output != "" && !strings.HasSuffix(output, "\n") {
 		b.WriteByte('\n')
+	}
+	if errors.Is(runErr, exec.ErrWaitDelay) {
+		b.WriteString("[exec] background process detached (output stopped)\n")
 	}
 	fmt.Fprintf(&b, "[exec] exit=%d duration=%s backup=%s", rc, formatDuration(dur), backupNote)
 	return b.String(), nil

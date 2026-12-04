@@ -1,12 +1,17 @@
 package agent
 
 import (
+	"context"
 	"log"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
+
+	"ok-gobot/internal/shellcmd"
 )
+
+const hookTimeout = 10 * time.Second
 
 // HookEvent names the lifecycle point at which a hook fires.
 type HookEvent string
@@ -54,7 +59,8 @@ var hookScriptName = map[HookEvent]string{
 // Scripts that exit non-zero are logged but do not abort the agent run.
 // Missing scripts are silently skipped.
 type HookRunner struct {
-	dir string // absolute path to hooks directory
+	dir     string // absolute path to hooks directory
+	timeout time.Duration
 }
 
 // NewHookRunner returns a HookRunner that looks for scripts in dir.
@@ -81,7 +87,7 @@ func NewHookRunner(dir string) *HookRunner {
 		return nil
 	}
 
-	return &HookRunner{dir: abs}
+	return &HookRunner{dir: abs, timeout: hookTimeout}
 }
 
 // RunSessionStart executes the session_start hook if present.
@@ -90,7 +96,7 @@ func NewHookRunner(dir string) *HookRunner {
 //
 //	HOOK_EVENT=session_start
 //	HOOK_MESSAGE=<user message (truncated to 4096 bytes)>
-func (h *HookRunner) RunSessionStart(userMessage string) {
+func (h *HookRunner) RunSessionStart(ctx context.Context, userMessage string) {
 	if h == nil {
 		return
 	}
@@ -98,7 +104,7 @@ func (h *HookRunner) RunSessionStart(userMessage string) {
 		"HOOK_EVENT=session_start",
 		"HOOK_MESSAGE=" + truncate(userMessage, 4096),
 	}
-	h.run(HookSessionStart, env)
+	h.run(ctx, HookSessionStart, env)
 }
 
 // RunPreToolUse executes the pre_tool_use hook if present.
@@ -108,7 +114,7 @@ func (h *HookRunner) RunSessionStart(userMessage string) {
 //	HOOK_EVENT=pre_tool_use
 //	HOOK_TOOL_NAME=<tool name>
 //	HOOK_TOOL_INPUT=<raw JSON arguments>
-func (h *HookRunner) RunPreToolUse(toolName, argsJSON string) {
+func (h *HookRunner) RunPreToolUse(ctx context.Context, toolName, argsJSON string) {
 	if h == nil {
 		return
 	}
@@ -117,7 +123,7 @@ func (h *HookRunner) RunPreToolUse(toolName, argsJSON string) {
 		"HOOK_TOOL_NAME=" + toolName,
 		"HOOK_TOOL_INPUT=" + argsJSON,
 	}
-	h.run(HookPreToolUse, env)
+	h.run(ctx, HookPreToolUse, env)
 }
 
 // RunPostToolUse executes the post_tool_use hook if present.
@@ -129,7 +135,7 @@ func (h *HookRunner) RunPreToolUse(toolName, argsJSON string) {
 //	HOOK_TOOL_INPUT=<raw JSON arguments>
 //	HOOK_TOOL_OUTPUT=<result text (truncated to 4096 bytes)>
 //	HOOK_TOOL_ERROR=<error message, empty if no error>
-func (h *HookRunner) RunPostToolUse(toolName, argsJSON, output string, toolErr error) {
+func (h *HookRunner) RunPostToolUse(ctx context.Context, toolName, argsJSON, output string, toolErr error) {
 	if h == nil {
 		return
 	}
@@ -144,7 +150,7 @@ func (h *HookRunner) RunPostToolUse(toolName, argsJSON, output string, toolErr e
 		"HOOK_TOOL_OUTPUT=" + truncate(output, 4096),
 		"HOOK_TOOL_ERROR=" + errMsg,
 	}
-	h.run(HookPostToolUse, env)
+	h.run(ctx, HookPostToolUse, env)
 }
 
 // RunSessionEnd executes the session_end hook if present.
@@ -154,7 +160,7 @@ func (h *HookRunner) RunPostToolUse(toolName, argsJSON, output string, toolErr e
 //	HOOK_EVENT=session_end
 //	HOOK_RESPONSE=<final response text (truncated to 4096 bytes)>
 //	HOOK_TOOLS_USED=<comma-separated tool names, empty if none>
-func (h *HookRunner) RunSessionEnd(finalResponse string, toolsUsed []string) {
+func (h *HookRunner) RunSessionEnd(ctx context.Context, finalResponse string, toolsUsed []string) {
 	if h == nil {
 		return
 	}
@@ -163,13 +169,13 @@ func (h *HookRunner) RunSessionEnd(finalResponse string, toolsUsed []string) {
 		"HOOK_RESPONSE=" + truncate(finalResponse, 4096),
 		"HOOK_TOOLS_USED=" + strings.Join(toolsUsed, ","),
 	}
-	h.run(HookSessionEnd, env)
+	h.run(ctx, HookSessionEnd, env)
 }
 
 // run executes the script for event, merging env into the process environment.
 // Missing scripts are silently skipped. Non-zero exits are logged but do not
 // propagate — hooks must not abort agent execution.
-func (h *HookRunner) run(event HookEvent, env []string) {
+func (h *HookRunner) run(ctx context.Context, event HookEvent, env []string) {
 	scriptName, ok := hookScriptName[event]
 	if !ok {
 		return
@@ -187,12 +193,15 @@ func (h *HookRunner) run(event HookEvent, env []string) {
 		return
 	}
 
-	cmd := exec.Command("bash", scriptPath)
+	ctx, cancel := context.WithTimeout(ctx, h.timeout)
+	defer cancel()
+	cmd := shellcmd.New(ctx, "bash", scriptPath)
 	// Inherit the current process environment, then layer hook-specific vars on top.
 	cmd.Env = append(os.Environ(), env...)
 
 	log.Printf("[hooks] executing %s", scriptPath)
 	out, err := cmd.CombinedOutput()
+	_ = cmd.KillGroup()
 	if err != nil {
 		log.Printf("[hooks] %s exited with error: %v\n%s", scriptPath, err, string(out))
 		return
