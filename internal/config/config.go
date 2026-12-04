@@ -386,17 +386,27 @@ type AuthConfig struct {
 	AdminID      int64   `mapstructure:"admin_id"`      // Admin user ID who can manage auth
 }
 
+// Validate is the startup gate (start, doctor): a known mode, and open
+// Telegram access only with the explicit auth.allow_open opt-in.
 func (auth AuthConfig) Validate() error {
-	switch auth.Mode {
-	case "open":
-		if !auth.AllowOpen {
-			return fmt.Errorf("open Telegram access requires auth.allow_open: true; set auth.mode to allowlist or pairing and configure auth.admin_id to restrict access")
-		}
-	case "allowlist", "pairing":
-	default:
-		return fmt.Errorf("invalid auth.mode: %q (must be 'open', 'allowlist', or 'pairing')", auth.Mode)
+	if err := auth.ValidateMode(); err != nil {
+		return err
+	}
+	if auth.Mode == "open" && !auth.AllowOpen {
+		return fmt.Errorf("open Telegram access requires auth.allow_open: true; set auth.mode to allowlist or pairing and configure auth.admin_id to restrict access")
 	}
 	return nil
+}
+
+// ValidateMode checks only that auth.mode is a known value. Config.Validate
+// (also used on hot reload) runs this; the open-access opt-in is enforced at
+// startup by Validate, where refusing to run is the right outcome.
+func (auth AuthConfig) ValidateMode() error {
+	switch auth.Mode {
+	case "open", "allowlist", "pairing":
+		return nil
+	}
+	return fmt.Errorf("invalid auth.mode: %q (must be 'open', 'allowlist', or 'pairing')", auth.Mode)
 }
 
 // APIConfig holds HTTP API configuration
@@ -996,7 +1006,7 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("ai.model is required")
 	}
 
-	if err := c.Auth.Validate(); err != nil {
+	if err := c.Auth.ValidateMode(); err != nil {
 		return err
 	}
 
