@@ -10,6 +10,7 @@ import (
 	"gopkg.in/telebot.v4"
 
 	"ok-gobot/internal/ai"
+	"ok-gobot/internal/privfs"
 )
 
 // maxInlineImageBytes bounds one decoded inline image. Telegram refuses photos
@@ -33,8 +34,8 @@ func (b *Bot) deliverInlineImages(chat *telebot.Chat, images []ai.InlineImage) i
 		return 0
 	}
 	dir := filepath.Join(os.TempDir(), "okgobot-inline-images")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		log.Printf("[inline_image] cannot create %s: %v", dir, err)
+	if err := privfs.EnsureDir(dir); err != nil {
+		log.Printf("[inline_image] cannot use %s: %v", dir, err)
 		return 0
 	}
 	delivered := 0

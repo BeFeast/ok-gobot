@@ -9,6 +9,8 @@ import (
 	"unicode/utf8"
 
 	"gopkg.in/telebot.v4"
+
+	"ok-gobot/internal/privfs"
 )
 
 // maxInlineDocumentBytes bounds how much of a text document is pasted into the
@@ -49,13 +51,9 @@ func (b *Bot) saveIncomingDocument(doc *telebot.Document, msgID int) (savedDocum
 		return savedDocument{}, fmt.Errorf("document is too large (max %d bytes)", maxMediaSize)
 	}
 
-	dir := documentInboxDir(b.skillSuggestionSoulPath())
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return savedDocument{}, fmt.Errorf("inbox: %w", err)
-	}
-	path := filepath.Join(dir, fmt.Sprintf("%d-%s", msgID, sanitizeDocumentName(doc.FileName)))
-	if err := os.WriteFile(path, data, 0o644); err != nil {
-		return savedDocument{}, fmt.Errorf("write: %w", err)
+	path, err := storeInboxDocument(documentInboxDir(b.skillSuggestionSoulPath()), msgID, doc.FileName, data)
+	if err != nil {
+		return savedDocument{}, err
 	}
 
 	saved := savedDocument{path: path, size: int64(len(data))}
@@ -65,13 +63,39 @@ func (b *Bot) saveIncomingDocument(doc *telebot.Document, msgID int) (savedDocum
 	return saved, nil
 }
 
-// documentInboxDir is <soul>/inbox, or a temp directory when no soul path is
-// configured.
+// documentInboxDir is <soul>/inbox, or a private directory under the shared
+// temp dir when no soul path is configured.
 func documentInboxDir(soulPath string) string {
 	if strings.TrimSpace(soulPath) != "" {
 		return filepath.Join(soulPath, documentInboxDirName)
 	}
 	return filepath.Join(os.TempDir(), "okgobot-media", documentInboxDirName)
+}
+
+// storeInboxDocument writes an incoming document into dir, owner-only.
+func storeInboxDocument(dir string, msgID int, fileName string, data []byte) (string, error) {
+	if err := ensureInboxDir(dir); err != nil {
+		return "", fmt.Errorf("inbox: %w", err)
+	}
+	path := filepath.Join(dir, fmt.Sprintf("%d-%s", msgID, sanitizeDocumentName(fileName)))
+	if err := os.WriteFile(path, data, privfs.FileMode); err != nil {
+		return "", fmt.Errorf("write: %w", err)
+	}
+	return path, nil
+}
+
+// ensureInboxDir creates the inbox owner-only. Under the soul workspace a
+// directory that already exists keeps its mode (the operator owns that tree);
+// the shared-temp fallback is checked for ownership and mode at every level we
+// rely on, so a directory another local user pre-created is refused.
+func ensureInboxDir(dir string) error {
+	if strings.HasPrefix(dir, filepath.Join(os.TempDir(), "okgobot-media")+string(filepath.Separator)) {
+		if err := privfs.EnsureDir(filepath.Dir(dir)); err != nil {
+			return err
+		}
+		return privfs.EnsureDir(dir)
+	}
+	return os.MkdirAll(dir, privfs.DirMode)
 }
 
 // describeSavedDocument builds the user turn the model sees for a saved

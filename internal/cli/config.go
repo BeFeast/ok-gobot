@@ -209,7 +209,8 @@ func ensureDefaultConfig(configPath, soulPath string) (bool, error) {
 }
 
 func writeDefaultConfig(configPath, soulPath string) error {
-	if err := os.MkdirAll(filepath.Dir(configPath), 0o755); err != nil {
+	// The config dir also holds the database and exec backups: owner-only.
+	if err := os.MkdirAll(filepath.Dir(configPath), 0o700); err != nil {
 		return err
 	}
 

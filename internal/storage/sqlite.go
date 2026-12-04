@@ -30,12 +30,51 @@ const (
 	emergencyStopStateKey = "estop_enabled"
 )
 
+// dbSidecarSuffixes are the files SQLite creates next to the main database.
+// SQLite gives them the main file's mode.
+var dbSidecarSuffixes = []string{"-wal", "-shm", "-journal"}
+
+// ensurePrivateDBFiles creates the database file with mode 0600 before
+// sql.Open (which would otherwise create it under the process umask) and
+// tightens an existing database and its sidecars to 0600, so installs created
+// with 0644 are fixed at startup. In-memory and URI paths are left alone.
+func ensurePrivateDBFiles(dbPath string) error {
+	if dbPath == "" || dbPath == ":memory:" || strings.HasPrefix(dbPath, "file:") || strings.Contains(dbPath, "?") {
+		return nil
+	}
+	f, err := os.OpenFile(dbPath, os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return fmt.Errorf("failed to create database file: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("failed to create database file: %w", err)
+	}
+	for _, p := range append([]string{dbPath}, prefixAll(dbPath, dbSidecarSuffixes)...) {
+		if err := os.Chmod(p, 0o600); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("failed to restrict database file mode: %w", err)
+		}
+	}
+	return nil
+}
+
+func prefixAll(base string, suffixes []string) []string {
+	out := make([]string, 0, len(suffixes))
+	for _, s := range suffixes {
+		out = append(out, base+s)
+	}
+	return out
+}
+
 // New creates a new storage instance
 func New(dbPath string) (*Store, error) {
-	// Ensure directory exists
+	// Ensure directory exists. It is created owner-only: the database holds
+	// transcripts, cron tasks and exec job events.
 	dir := filepath.Dir(dbPath)
-	if err := os.MkdirAll(dir, 0755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("failed to create storage directory: %w", err)
+	}
+	if err := ensurePrivateDBFiles(dbPath); err != nil {
+		return nil, err
 	}
 
 	// Open database

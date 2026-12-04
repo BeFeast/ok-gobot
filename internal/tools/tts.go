@@ -6,11 +6,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -152,14 +154,11 @@ func NewOpenAITTSProvider(apiKey, baseURL string) *OpenAITTSProvider {
 		baseURL = "https://api.openai.com/v1"
 	}
 
-	tempDir := filepath.Join(os.TempDir(), "okgobot-tts")
-	os.MkdirAll(tempDir, 0755)
-
 	return &OpenAITTSProvider{
 		apiKey:  apiKey,
 		baseURL: baseURL,
 		client:  &http.Client{Timeout: 60 * time.Second},
-		tempDir: tempDir,
+		tempDir: ttsTempDir(),
 	}
 }
 
@@ -222,6 +221,9 @@ func (o *OpenAITTSProvider) SynthesizeWithSpeed(ctx context.Context, text, voice
 	}
 
 	// Save the audio file
+	if o.tempDir == "" {
+		return "", fmt.Errorf("no private TTS temp directory available")
+	}
 	filename := fmt.Sprintf("tts_openai_%d.mp3", time.Now().UnixNano())
 	mp3Path := filepath.Join(o.tempDir, filename)
 
@@ -230,7 +232,7 @@ func (o *OpenAITTSProvider) SynthesizeWithSpeed(ctx context.Context, text, voice
 		return "", fmt.Errorf("failed to read audio: %w", err)
 	}
 
-	if err := os.WriteFile(mp3Path, audioData, 0644); err != nil {
+	if err := os.WriteFile(mp3Path, audioData, 0o600); err != nil {
 		return "", fmt.Errorf("failed to save audio: %w", err)
 	}
 
@@ -291,7 +293,27 @@ func convertToOGG(mp3Path string) string {
 	// Clean up MP3
 	os.Remove(mp3Path)
 
+	// ffmpeg creates the file under the process umask; audio is bot-private.
+	_ = os.Chmod(oggPath, 0o600)
 	return oggPath
+}
+
+// ttsTempDirOnce creates one private (0700, random-named) temp directory per
+// process for synthesized audio. A fixed name under the shared temp dir could
+// be pre-created by another local user.
+var ttsTempDirOnce = sync.OnceValues(func() (string, error) {
+	return os.MkdirTemp("", "okgobot-tts-")
+})
+
+// ttsTempDir returns the process's private TTS directory, or "" when it could
+// not be created (synthesis then fails instead of writing elsewhere).
+func ttsTempDir() string {
+	dir, err := ttsTempDirOnce()
+	if err != nil {
+		log.Printf("[tts] cannot create private temp dir: %v", err)
+		return ""
+	}
+	return dir
 }
 
 // GetTempDir returns the temp directory for audio files
@@ -305,7 +327,7 @@ func (t *TTSTool) GetTempDir() string {
 			return edge.tempDir
 		}
 	}
-	return filepath.Join(os.TempDir(), "okgobot-tts")
+	return ttsTempDir()
 }
 
 // GetProvider returns a specific provider by name
