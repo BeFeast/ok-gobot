@@ -26,6 +26,7 @@ const (
 	DefaultTimezone          = "Asia/Jerusalem"
 	DefaultStallAfter        = 15 * time.Minute
 	DefaultWatchdogBackfill  = 2 * time.Hour
+	DefaultWatchdogMaxPerDay = 6
 )
 
 // Config is the t3_pager section of config.yaml.
@@ -90,8 +91,14 @@ type Config struct {
 	// WatchdogBackfill limits, at startup, how old a turn ending may be to
 	// still be checked. Go duration, default 2h.
 	WatchdogBackfill string `json:"watchdog_backfill" mapstructure:"watchdog_backfill" yaml:"watchdog_backfill"`
+	// WatchdogOnly, when set, limits the watchdog to these thread IDs (a
+	// test setup); empty follows every eligible top-level thread.
+	WatchdogOnly []string `json:"watchdog_only" mapstructure:"watchdog_only" yaml:"watchdog_only"`
 	// WatchdogExclude lists thread IDs the watchdog never reads or nudges.
 	WatchdogExclude []string `json:"watchdog_exclude" mapstructure:"watchdog_exclude" yaml:"watchdog_exclude"`
+	// WatchdogMaxPerDay caps ask and stall pages per 24 hours (one per thread
+	// per hour in any case); the rest waits for the daily summary. Default 6.
+	WatchdogMaxPerDay int `json:"watchdog_max_per_day" mapstructure:"watchdog_max_per_day" yaml:"watchdog_max_per_day"`
 	// ThreadLink is a URL template for links to a thread in pages; {thread}
 	// is replaced by the escaped thread ID. Empty shows no link.
 	ThreadLink string `json:"thread_link" mapstructure:"thread_link" yaml:"thread_link"`
@@ -122,6 +129,8 @@ type Settings struct {
 	StallAfter        time.Duration
 	WatchdogBackfill  time.Duration
 	WatchdogExclude   map[string]bool
+	WatchdogOnly      map[string]bool
+	WatchdogMaxPerDay int
 	ThreadLink        string
 }
 
@@ -144,6 +153,8 @@ func (c Config) Resolve() (*Settings, error) {
 		Watchdog:          c.Watchdog,
 		WatchdogModel:     strings.TrimSpace(c.WatchdogModel),
 		WatchdogExclude:   map[string]bool{},
+		WatchdogOnly:      map[string]bool{},
+		WatchdogMaxPerDay: c.WatchdogMaxPerDay,
 		ThreadLink:        strings.TrimSpace(c.ThreadLink),
 	}
 	u, err := url.Parse(s.URL)
@@ -174,8 +185,16 @@ func (c Config) Resolve() (*Settings, error) {
 	if s.WatchdogBackfill, err = duration(c.WatchdogBackfill, DefaultWatchdogBackfill, "watchdog_backfill"); err != nil {
 		return nil, err
 	}
+	if s.WatchdogMaxPerDay <= 0 {
+		s.WatchdogMaxPerDay = DefaultWatchdogMaxPerDay
+	}
 	if s.StallAfter < time.Minute {
 		return nil, errors.New("t3_pager.stall_after must be at least 1m")
+	}
+	for _, id := range c.WatchdogOnly {
+		if id = strings.TrimSpace(id); id != "" {
+			s.WatchdogOnly[id] = true
+		}
 	}
 	for _, id := range c.WatchdogExclude {
 		if id = strings.TrimSpace(id); id != "" {
