@@ -43,7 +43,10 @@ func TestTesseraOutboxInvisibleToOldBinary(t *testing.T) {
 		t.Fatal("reclaim failed")
 	}
 	assertOldCannotDrain()
-	for i := 0; i < 5; i++ {
+	for i := 1; i < outboxMaxAttempts; i++ {
+		if won, err := s.ClaimOutbox(id); err != nil || !won {
+			t.Fatalf("claim after reclaim: %v, %v", won, err)
+		}
 		if err = s.RecordOutboxFailure(id, "synthetic"); err != nil {
 			t.Fatal(err)
 		}
@@ -99,6 +102,9 @@ func TestTesseraFailedDeliveryExplicitRetryKeepsAuthorityAndAttempts(t *testing.
 		t.Fatal(err)
 	}
 	for i := 0; i < 5; i++ {
+		if won, err := s.ClaimOutbox(id); err != nil || !won {
+			t.Fatalf("claim attempt %d: %v, %v", i, won, err)
+		}
 		if err = s.RecordOutboxFailure(id, "lost ack"); err != nil {
 			t.Fatal(err)
 		}

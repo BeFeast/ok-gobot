@@ -34,6 +34,8 @@ type Bot struct {
 	ctx                   context.Context // bot lifetime context, set during Start
 	api                   *telebot.Bot
 	store                 *storage.Store
+	outboxDirectMu        sync.Mutex
+	outboxDirect          map[int64]struct{}
 	ai                    ai.Client
 	streamingAI           ai.StreamingClient
 	aiConfig              AIConfig

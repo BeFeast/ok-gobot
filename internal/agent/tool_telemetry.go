@@ -12,13 +12,9 @@ import (
 // "run done": which tool ran, how long it took and whether it failed was
 // invisible. That blind spot is why a broken browser tool was mistaken three
 // times for a CDP-host problem. One line per tool call closes it.
-//
-// detached marks foreground handoff, not a final result from the tool.
-func logToolCall(name string, start time.Time, outLen int, err error, detached bool) {
+func logToolCall(name string, start time.Time, outLen int, err error) {
 	dur := time.Since(start).Milliseconds()
 	switch {
-	case detached:
-		log.Printf("[tool] name=%s dur=%dms detached=true", name, dur)
 	case err == nil:
 		log.Printf("[tool] name=%s dur=%dms ok=true out=%dB", name, dur, outLen)
 	default:

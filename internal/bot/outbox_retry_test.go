@@ -9,7 +9,9 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"ok-gobot/internal/agent"
@@ -128,9 +130,10 @@ func TestBackgroundToolResultPersistsRedactedHeadAndTailBeforeSending(t *testing
 		sent = append(sent, message)
 		if len(sent) == 1 {
 			var queued string
-			err := store.DB().QueryRow(`SELECT text FROM outbox WHERE state = 'sending'`).Scan(&queued)
-			if err != nil || queued != message {
-				t.Errorf("outbox before first send = %q, %v", queued, err)
+			var attempts int
+			err := store.DB().QueryRow(`SELECT text, attempts FROM outbox WHERE state = 'sending'`).Scan(&queued, &attempts)
+			if err != nil || queued != message || attempts != 1 {
+				t.Errorf("outbox before first send = %q, %d attempts, %v", queued, attempts, err)
 			}
 			history, err := store.GetSessionMessagesV2(string(key), 10)
 			if err != nil || len(history) != 1 || history[0].Role != ai.RoleAssistant || history[0].Content != message {
@@ -149,7 +152,7 @@ func TestBackgroundToolResultPersistsRedactedHeadAndTailBeforeSending(t *testing
 	store = testStore
 	mu.Unlock()
 	output := "first line\nBearer output/example-credential\n" + strings.Repeat("界", 2000) + "\nlast line"
-	b.deliverBackgroundToolResult(&telebot.Chat{ID: chatID}, key, "local", output, fmt.Errorf("password=error-credential"))
+	b.deliverBackgroundToolResult(&telebot.Chat{ID: chatID}, key, true, "local", output, fmt.Errorf("password=error-credential"))
 	pending, err := store.PendingOutbox(10)
 	if err != nil || len(pending) != 1 || pending[0].Attempts != 1 || pending[0].Origin != backgroundToolOutboxOrigin {
 		t.Fatalf("pending after failed send = %+v, %v", pending, err)
@@ -175,7 +178,7 @@ func TestBackgroundToolCancellationSendsShortNotice(t *testing.T) {
 	b, store := newOutboxTestBot(t, tg.server)
 	const chatID int64 = 7
 	key := agent.NewDMSessionKey(chatID)
-	b.deliverBackgroundToolResult(&telebot.Chat{ID: chatID}, key, "local", "discarded partial output", context.Canceled)
+	b.deliverBackgroundToolResult(&telebot.Chat{ID: chatID}, key, true, "local", "discarded partial output", context.Canceled)
 	const want = "Background tool local cancelled."
 	if req, ok := tg.findText(want); !ok || req.Text != want {
 		t.Fatalf("cancellation notification = %+v", req)
@@ -204,5 +207,73 @@ func TestBackgroundToolDeliveryReclaimsClaimAfterItAges(t *testing.T) {
 	b.drainOutbox()
 	if !tg.hasText(message) {
 		t.Fatal("the outbox did not retry an abandoned claim")
+	}
+}
+
+func TestBackgroundToolDeliveryDoesNotReclaimActiveDirectSend(t *testing.T) {
+	started := make(chan struct{})
+	releaseSend := make(chan struct{})
+	var sends atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if sends.Add(1) == 1 {
+			close(started)
+			<-releaseSend
+		}
+		writeTelegramOK(w, &telebot.Message{ID: 99, Chat: &telebot.Chat{ID: 7, Type: telebot.ChatPrivate}})
+	}))
+	defer server.Close()
+	b, store := newOutboxTestBot(t, server)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		b.deliverBackgroundToolResult(&telebot.Chat{ID: 7}, "dm:7", true, "local", "result", nil)
+	}()
+	release := sync.OnceFunc(func() { close(releaseSend) })
+	defer func() { release(); <-done }()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("direct send did not start")
+	}
+	if _, err := store.DB().Exec(`UPDATE outbox SET updated_at = datetime('now', '-6 minutes') WHERE state = 'sending'`); err != nil {
+		t.Fatal(err)
+	}
+	b.drainOutbox()
+	var state string
+	if err := store.DB().QueryRow(`SELECT state FROM outbox`).Scan(&state); err != nil || state != "sending" || sends.Load() != 1 {
+		t.Fatalf("direct claim changed while send was active: state=%q, sends=%d, err=%v", state, sends.Load(), err)
+	}
+	release()
+	<-done
+	b.drainOutbox()
+	if got := sends.Load(); got != 1 {
+		t.Fatalf("direct send was duplicated: %d sends", got)
+	}
+}
+
+func TestBackgroundToolDeliveryWarnsAfterFailedAcknowledgement(t *testing.T) {
+	tg := newFakeTelegramAPI(t)
+	b, store := newOutboxTestBot(t, tg.server)
+	if _, err := store.DB().Exec(`CREATE TRIGGER reject_delivery BEFORE UPDATE OF state ON outbox
+		WHEN NEW.state = 'delivered' BEGIN SELECT RAISE(ABORT, 'acknowledgement failed'); END`); err != nil {
+		t.Fatal(err)
+	}
+	b.deliverBackgroundToolResult(&telebot.Chat{ID: 7}, "dm:7", true, "local", "result", nil)
+	const original = "Background tool local finished.\n\nresult"
+	if got, ok := tg.findText(original); !ok || got.Text != original {
+		t.Fatalf("original delivery = %+v", got)
+	}
+	var state string
+	var attempts int
+	if err := store.DB().QueryRow(`SELECT state, attempts FROM outbox`).Scan(&state, &attempts); err != nil || state != "sending" || attempts != 1 {
+		t.Fatalf("unacknowledged claim = %q, %d attempts, %v", state, attempts, err)
+	}
+	if _, err := store.DB().Exec(`DROP TRIGGER reject_delivery;
+		UPDATE outbox SET updated_at = datetime('now', '-6 minutes') WHERE state = 'sending'`); err != nil {
+		t.Fatal(err)
+	}
+	b.drainOutbox()
+	if !tg.hasText("🔁 Redelivered (this may be a duplicate)\n\n" + original) {
+		t.Fatal("retry did not warn that it might duplicate a successful send")
 	}
 }

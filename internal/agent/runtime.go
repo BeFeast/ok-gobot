@@ -369,12 +369,16 @@ func (h *RuntimeHub) runStartInfo(req RunRequest, components *RunComponents, pro
 // no second agent run, so neither arguments nor tool authority are replayed.
 func (h *RuntimeHub) trackBackgroundTool(runCtx context.Context, req RunRequest, toolCtx context.Context, cancel context.CancelFunc, toolName string, results <-chan toolResult) bool {
 	key := req.SessionKey
-	slot := &runSlot{cancel: cancel}
 	h.mu.Lock()
 	if runCtx.Err() != nil {
 		h.mu.Unlock()
 		return false
 	}
+	stopCtx, stopBackground := context.WithCancel(req.Context)
+	slot := &runSlot{cancel: func() {
+		stopBackground()
+		cancel()
+	}}
 	if h.background[key] == nil {
 		h.background[key] = make(map[*runSlot]struct{})
 	}
@@ -383,7 +387,7 @@ func (h *RuntimeHub) trackBackgroundTool(runCtx context.Context, req RunRequest,
 
 	stop := context.AfterFunc(req.Context, cancel)
 	go func() {
-		defer cancel()
+		defer slot.cancel()
 		defer stop()
 
 		var result toolResult
@@ -397,13 +401,14 @@ func (h *RuntimeHub) trackBackgroundTool(runCtx context.Context, req RunRequest,
 				defer grace.Stop()
 				select {
 				case result = <-results:
+				case <-stopCtx.Done():
 				case <-grace.C:
 				}
 			}
 		}
 
 		h.mu.Lock()
-		if errors.Is(toolCtx.Err(), context.Canceled) || req.Context.Err() != nil {
+		if errors.Is(toolCtx.Err(), context.Canceled) || stopCtx.Err() != nil {
 			result = toolResult{err: context.Canceled}
 		} else if result.err == nil {
 			result.err = toolCtx.Err()

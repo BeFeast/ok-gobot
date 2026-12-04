@@ -182,6 +182,34 @@ func TestRuntimeHub_BackgroundDeadlineDrainsPartialOutput(t *testing.T) {
 	}
 }
 
+func TestRuntimeHub_StopDuringBackgroundDeadlineGrace(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		hub := NewRuntimeHub(nil)
+		ctx := t.Context()
+		toolCtx, cancel := context.WithTimeout(ctx, time.Second)
+		defer cancel()
+		delivered := make(chan toolResult, 1)
+		req := RunRequest{SessionKey: "dm:1", Context: ctx, OnBackgroundToolResult: func(_ string, output string, err error) {
+			delivered <- toolResult{output, err}
+		}}
+		if !hub.trackBackgroundTool(ctx, req, toolCtx, cancel, "local", make(chan toolResult)) {
+			t.Fatal("tool was not handed off")
+		}
+		<-toolCtx.Done()
+		synctest.Wait()
+		hub.Cancel(req.SessionKey)
+		synctest.Wait()
+		select {
+		case got := <-delivered:
+			if got.output != "" || !errors.Is(got.err, context.Canceled) {
+				t.Fatalf("background result = %+v, want cancellation", got)
+			}
+		default:
+			t.Fatal("stop did not interrupt the deadline grace")
+		}
+	})
+}
+
 func TestRuntimeHub_CancelsRunWithoutWaitingForUncooperativeTool(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		resolver := newTestResolver("unused")

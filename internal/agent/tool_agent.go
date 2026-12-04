@@ -921,7 +921,7 @@ func (a *ToolCallingAgent) executeToolWithTimeout(ctx context.Context, toolName,
 		output, toolErr := a.executeToolFromJSON(toolCtx, toolName, argsJSON)
 		a.hookRunner.RunPostToolUse(toolCtx, toolName, argsJSON, output, toolErr)
 		// The run may have returned on cancellation or handed off the tool.
-		logToolCall(toolName, start, len(output), toolErr, false)
+		logToolCall(toolName, start, len(output), toolErr)
 		ch <- toolResult{output, toolErr}
 	}()
 
@@ -944,7 +944,6 @@ func (a *ToolCallingAgent) executeToolWithTimeout(ctx context.Context, toolName,
 			}
 			if a.onToolTimeout(toolCtx, toolCancel, toolName, ch) {
 				detached = true
-				logToolCall(toolName, start, 0, nil, true)
 				return fmt.Sprintf("Tool '%s' is still running in the background. The result will arrive separately; do not run it again.", toolName), nil
 			}
 		}
@@ -1097,7 +1096,7 @@ func stringifyToolArg(value interface{}) string {
 func (a *ToolCallingAgent) executeTool(ctx context.Context, toolCall *ToolCall) (string, error) {
 	start := time.Now()
 	out, err := a.executeToolInner(ctx, toolCall)
-	logToolCall(toolCall.Name, start, len(out), err, false)
+	logToolCall(toolCall.Name, start, len(out), err)
 	return out, err
 }
 

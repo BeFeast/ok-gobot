@@ -21,6 +21,36 @@ const (
 	outboxRetryBatch    = 20
 )
 
+// beginDirectOutbox registers a new claim atomically with respect to reclaim.
+// The caller releases it only after the send and its DB acknowledgement finish.
+func (b *Bot) beginDirectOutbox(enqueue func() (int64, error)) (int64, func(), error) {
+	b.outboxDirectMu.Lock()
+	defer b.outboxDirectMu.Unlock()
+	id, err := enqueue()
+	if err != nil {
+		return 0, nil, err
+	}
+	if b.outboxDirect == nil {
+		b.outboxDirect = make(map[int64]struct{})
+	}
+	b.outboxDirect[id] = struct{}{}
+	return id, func() {
+		b.outboxDirectMu.Lock()
+		delete(b.outboxDirect, id)
+		b.outboxDirectMu.Unlock()
+	}, nil
+}
+
+func (b *Bot) reclaimStaleOutbox() (int64, error) {
+	b.outboxDirectMu.Lock()
+	defer b.outboxDirectMu.Unlock()
+	inFlight := make([]int64, 0, len(b.outboxDirect))
+	for id := range b.outboxDirect {
+		inFlight = append(inFlight, id)
+	}
+	return b.store.ReclaimStaleOutbox(5, inFlight...)
+}
+
 // StartOutboxRetry drains undelivered replies until ctx is done. It runs one
 // pass immediately so a restart delivers straight away rather than after the
 // first tick.
@@ -46,7 +76,7 @@ func (b *Bot) StartOutboxRetry(ctx context.Context) {
 func (b *Bot) drainOutbox() {
 	// A recent claim may still be within its lease on the first pass after a
 	// restart. Reclaim it on a later pass once the lease expires.
-	if n, err := b.store.ReclaimStaleOutbox(5); err != nil {
+	if n, err := b.reclaimStaleOutbox(); err != nil {
 		log.Printf("[outbox] could not reclaim abandoned replies: %v", err)
 	} else if n > 0 {
 		log.Printf("[outbox] reclaimed %d reply(ies) abandoned mid-send", n)
@@ -107,7 +137,7 @@ func (b *Bot) drainOutbox() {
 			log.Printf("[outbox] could not mark delivered id=%d: %v", msg.ID, err)
 			continue
 		}
-		log.Printf("[outbox] redelivered id=%d chat=%d after %d failed attempt(s)",
+		log.Printf("[outbox] redelivered id=%d chat=%d after %d prior attempt(s)",
 			msg.ID, msg.ChatID, msg.Attempts)
 	}
 }

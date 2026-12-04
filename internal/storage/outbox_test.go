@@ -102,6 +102,9 @@ func TestOutboxGivesUpButStaysVisible(t *testing.T) {
 		t.Fatalf("enqueue: %v", err)
 	}
 	for i := 0; i < outboxMaxAttempts; i++ {
+		if won, err := store.ClaimOutbox(id); err != nil || !won {
+			t.Fatalf("claim attempt %d: %v, %v", i, won, err)
+		}
 		if err := store.RecordOutboxFailure(id, "telegram said no"); err != nil {
 			t.Fatalf("record failure %d: %v", i, err)
 		}

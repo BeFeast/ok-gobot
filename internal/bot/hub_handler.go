@@ -262,6 +262,9 @@ func (b *Bot) processViaHubWithContent(
 
 	// Submit to the hub — the hub owns agent resolution, tool execution,
 	// and run lifecycle. We only provide the inbound envelope.
+	foregroundDone := make(chan struct{})
+	transcriptCommitted := false
+	defer close(foregroundDone)
 	req := agent.RunRequest{
 		SessionKey:   sessionKey,
 		ChatID:       chatID,
@@ -275,7 +278,8 @@ func (b *Bot) processViaHubWithContent(
 		OnDelta:      onDelta,
 		OnDeltaReset: onDeltaReset,
 		OnBackgroundToolResult: func(toolName, output string, err error) {
-			b.deliverBackgroundToolResult(delivery.Chat, sessionKey, toolName, output, err)
+			<-foregroundDone
+			b.deliverBackgroundToolResult(delivery.Chat, sessionKey, transcriptCommitted, toolName, output, err)
 		},
 		OnRunStarted: func(info agent.RunStartInfo) {
 			runInfo = info
@@ -495,6 +499,8 @@ func (b *Bot) processViaHubWithContent(
 		// which most providers (Anthropic, etc.) reject as invalid.
 		if err := b.store.SaveSessionMessagePairV2(string(sessionKey), content, result.Message, jobID); err != nil {
 			log.Printf("[bot] failed to persist v2 transcript: %v", err)
+		} else {
+			transcriptCommitted = true
 		}
 	} else {
 		// The reply is synthetic; the question is not. SaveSessionMessagePairV2
@@ -506,6 +512,8 @@ func (b *Bot) processViaHubWithContent(
 		// is the "last good answer" cache.
 		if err := b.store.SaveSessionMessagePairV2(string(sessionKey), content, fallbackTranscriptNote, jobID); err != nil {
 			log.Printf("[bot] failed to persist v2 transcript for fallback response: %v", err)
+		} else {
+			transcriptCommitted = true
 		}
 		log.Printf("[bot] stored the question without the synthetic fallback reply")
 	}
@@ -516,7 +524,9 @@ func (b *Bot) processViaHubWithContent(
 
 const backgroundToolOutboxOrigin = "background_tool"
 
-func (b *Bot) deliverBackgroundToolResult(chat *telebot.Chat, sessionKey agent.SessionKey, toolName, output string, toolErr error) {
+// A turn without a committed transcript can still notify the user, but must not
+// replay an orphaned tool result to the model.
+func (b *Bot) deliverBackgroundToolResult(chat *telebot.Chat, sessionKey agent.SessionKey, transcriptCommitted bool, toolName, output string, toolErr error) {
 	message := fmt.Sprintf("Background tool %s finished.", toolName)
 	switch {
 	case errors.Is(toolErr, context.Canceled):
@@ -531,9 +541,16 @@ func (b *Bot) deliverBackgroundToolResult(chat *telebot.Chat, sessionKey agent.S
 	// Redact before cutting so a cut through a credential cannot expose a fragment.
 	message = tools.TruncateHeadTail(redact.Redact(redact.Assignments(message)), 3500)
 
-	outboxID, enqueueErr := b.store.EnqueueSessionReplySending(string(sessionKey), chat.ID, message, backgroundToolOutboxOrigin)
+	outboxID, release, enqueueErr := b.beginDirectOutbox(func() (int64, error) {
+		if transcriptCommitted {
+			return b.store.EnqueueSessionReplySending(string(sessionKey), chat.ID, message, backgroundToolOutboxOrigin)
+		}
+		return b.store.EnqueueOutboxSending(chat.ID, message, backgroundToolOutboxOrigin)
+	})
 	if enqueueErr != nil {
 		log.Printf("[bot] could not persist background tool result: %v", enqueueErr)
+	} else {
+		defer release()
 	}
 
 	sent, sendErr := b.api.Send(chat, message, &telebot.SendOptions{})
