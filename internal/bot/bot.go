@@ -600,12 +600,9 @@ func (b *Bot) handleMessage(ctx context.Context, c telebot.Context) error {
 	// pair from an unauthorized state). DM messages route exclusively to
 	// agent:main:main — the deny must fire here, before SaveMessage or
 	// processViaHub, so no transcript/session state is touched on rejection.
-	if !strings.HasPrefix(content, "/pair") && !b.authManager.CheckAccess(userID, chatID) {
+	if !isPairCommand(content) && !b.authManager.CheckAccess(userID, chatID) {
 		logDeniedAccess(userID, username, chatID, string(msg.Chat.Type))
-		if msg.Chat.Type == telebot.ChatPrivate {
-			return c.Send(unauthorizedDMReply(userID))
-		}
-		return c.Send(unauthorizedDMMessage)
+		return c.Send(unauthorizedReply(msg.Chat, userID))
 	}
 
 	if handled, err := b.handleTesseraMessage(ctx, c); handled {

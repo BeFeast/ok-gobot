@@ -3,6 +3,7 @@ package bot
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"gopkg.in/telebot.v4"
@@ -14,6 +15,24 @@ const unauthorizedDMMessage = "🔒 Not authorized. Please contact the bot admin
 
 func unauthorizedDMReply(userID int64) string {
 	return fmt.Sprintf("%s Your Telegram user ID: %d", unauthorizedDMMessage, userID)
+}
+
+// unauthorizedReply is the denial text for a chat: the sender's own ID only in
+// a private chat, so a refused command in a group does not post a member's
+// numeric ID to everyone there.
+func unauthorizedReply(chat *telebot.Chat, userID int64) string {
+	if chat != nil && chat.Type == telebot.ChatPrivate {
+		return unauthorizedDMReply(userID)
+	}
+	return unauthorizedDMMessage
+}
+
+// isPairCommand reports whether text is the /pair command itself (optionally
+// addressed as /pair@botname), not any text that merely starts with "/pair".
+func isPairCommand(text string) bool {
+	cmd, _, _ := strings.Cut(strings.TrimSpace(text), " ")
+	cmd, _, _ = strings.Cut(cmd, "@")
+	return cmd == "/pair"
 }
 
 // DenyAuditEntry is a structured record emitted for every unauthorized access
@@ -61,7 +80,7 @@ func (b *Bot) denyUnauthorizedDirectMessage(msg *telebot.Message) bool {
 func (b *Bot) guardUnauthorizedDM(allowUnauthorizedDM bool, handler telebot.HandlerFunc) telebot.HandlerFunc {
 	return func(c telebot.Context) error {
 		if !allowUnauthorizedDM && b.denyUnauthorizedDirectMessage(c.Message()) {
-			return c.Send(unauthorizedDMReply(c.Sender().ID))
+			return c.Send(unauthorizedReply(c.Chat(), c.Sender().ID))
 		}
 		return handler(c)
 	}
