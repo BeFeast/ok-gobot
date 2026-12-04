@@ -48,6 +48,9 @@ type Scheduler struct {
 	native             map[string][]cron.EntryID // in-memory entries by owner group
 	mu                 sync.RWMutex
 	running            bool
+	// stopDone is closed when the latest Stop has finished waiting for
+	// running jobs; concurrent Stop calls wait on it too.
+	stopDone chan struct{}
 }
 
 // NewScheduler creates a new cron scheduler.
@@ -195,17 +198,26 @@ func (s *Scheduler) Start(ctx context.Context) error {
 // Stop halts the scheduler and waits for running jobs to finish. It does not
 // hold s.mu while it waits: a role job that is just starting takes s.mu to read
 // its manifest, and holding the lock here would make shutdown wait forever.
+// Concurrent calls (the context watcher from Start and an explicit Stop) all
+// return only after the running jobs have finished.
 func (s *Scheduler) Stop() {
 	s.mu.Lock()
 	if !s.running {
+		done := s.stopDone
 		s.mu.Unlock()
+		if done != nil {
+			<-done
+		}
 		return
 	}
 	s.running = false
+	done := make(chan struct{})
+	s.stopDone = done
 	s.mu.Unlock()
 
 	ctx := s.cron.Stop()
 	<-ctx.Done()
+	close(done)
 	log.Println("Cron scheduler stopped")
 }
 

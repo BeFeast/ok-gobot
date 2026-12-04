@@ -206,3 +206,52 @@ func TestCronToolToggleWithRealScheduler(t *testing.T) {
 		t.Fatalf("cron entries = %d after removing the only enabled job, want 0", n)
 	}
 }
+
+// Every Stop call, including a concurrent second one, returns only after the
+// running jobs have finished, so a caller can close the store safely.
+func TestStopWaitsForRunningJobsInEveryCaller(t *testing.T) {
+	sched := NewScheduler(newTestStore(t), nil)
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	// A native entry touches no SQLite; it fires on the next second.
+	if err := sched.ReplaceNativeJobs("test", []string{"* * * * * *"}, func() {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-release
+	}); err != nil {
+		t.Fatalf("ReplaceNativeJobs: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := sched.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("native job did not fire")
+	}
+
+	returned := make(chan int, 2)
+	for i := 0; i < 2; i++ {
+		go func(i int) {
+			sched.Stop()
+			returned <- i
+		}(i)
+	}
+	select {
+	case i := <-returned:
+		t.Fatalf("Stop call %d returned while a job was still running", i)
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(release)
+	for i := 0; i < 2; i++ {
+		select {
+		case <-returned:
+		case <-time.After(toggleTestDeadline):
+			t.Fatal("Stop did not return after the running job finished")
+		}
+	}
+}
