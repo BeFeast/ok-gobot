@@ -381,8 +381,22 @@ type DroidConfig struct {
 // AuthConfig holds authorization configuration
 type AuthConfig struct {
 	Mode         string  `mapstructure:"mode"`          // "open", "allowlist", "pairing"
+	AllowOpen    bool    `mapstructure:"allow_open"`    // Explicit opt-in to open Telegram access
 	AllowedUsers []int64 `mapstructure:"allowed_users"` // List of allowed Telegram user IDs
 	AdminID      int64   `mapstructure:"admin_id"`      // Admin user ID who can manage auth
+}
+
+func (auth AuthConfig) Validate() error {
+	switch auth.Mode {
+	case "open":
+		if !auth.AllowOpen {
+			return fmt.Errorf("open Telegram access requires auth.allow_open: true; set auth.mode to allowlist or pairing and configure auth.admin_id to restrict access")
+		}
+	case "allowlist", "pairing":
+	default:
+		return fmt.Errorf("invalid auth.mode: %q (must be 'open', 'allowlist', or 'pairing')", auth.Mode)
+	}
+	return nil
 }
 
 // APIConfig holds HTTP API configuration
@@ -599,6 +613,7 @@ func Load() (*Config, error) {
 	v.SetDefault("ai.interaction_thinking", "")
 	applyDeepThinkDefaults(v)
 	v.SetDefault("auth.mode", "open")
+	v.SetDefault("auth.allow_open", false)
 	v.SetDefault("auth.allowed_users", []int64{})
 	v.SetDefault("auth.admin_id", int64(0))
 	v.SetDefault("groups.default_mode", "standby")
@@ -792,6 +807,7 @@ func LoadFrom(configPath string) (*Config, error) {
 	v.SetDefault("ai.interaction_thinking", "")
 	applyDeepThinkDefaults(v)
 	v.SetDefault("auth.mode", "open")
+	v.SetDefault("auth.allow_open", false)
 	v.SetDefault("auth.allowed_users", []int64{})
 	v.SetDefault("auth.admin_id", int64(0))
 	v.SetDefault("groups.default_mode", "standby")
@@ -977,10 +993,8 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("ai.model is required")
 	}
 
-	// Validate auth mode
-	validModes := map[string]bool{"open": true, "allowlist": true, "pairing": true}
-	if !validModes[c.Auth.Mode] {
-		return fmt.Errorf("invalid auth.mode: %s (must be 'open', 'allowlist', or 'pairing')", c.Auth.Mode)
+	if err := c.Auth.Validate(); err != nil {
+		return err
 	}
 
 	// Validate legacy runtime.mode compatibility.
@@ -1227,6 +1241,7 @@ func (c *Config) Save() error {
 	v.Set("ai.deep_think.escalation.models", c.AI.DeepThink.Escalation.Models)
 	v.Set("ai.deep_think.escalation.on_request_models", c.AI.DeepThink.Escalation.OnRequestModels)
 	v.Set("auth.mode", c.Auth.Mode)
+	v.Set("auth.allow_open", c.Auth.AllowOpen)
 	v.Set("auth.allowed_users", c.Auth.AllowedUsers)
 	v.Set("auth.admin_id", c.Auth.AdminID)
 	v.Set("groups.default_mode", c.Groups.DefaultMode)

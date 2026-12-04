@@ -357,7 +357,7 @@ func newInterruptTestBot(t *testing.T, tg *fakeTelegramAPI) (*Bot, *storage.Stor
 		memory:       agent.NewMemory(root),
 		authManager: &AuthManager{
 			store:        store,
-			config:       config.AuthConfig{Mode: "open"},
+			config:       config.AuthConfig{Mode: "open", AllowOpen: true},
 			pairingCodes: make(map[string]*PairingCode),
 		},
 		groupManager:   NewGroupManager(store, "active", "okgobot"),

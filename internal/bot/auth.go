@@ -16,8 +16,10 @@ import (
 type AuthManager struct {
 	store           *storage.Store
 	config          config.AuthConfig
+	now             func() time.Time
 	pairingCodes    map[string]*PairingCode
 	pairingAttempts map[int64]*pairingAttempt
+	pairRequests    map[int64]pairRequestWindow
 	mu              sync.RWMutex
 }
 
@@ -29,48 +31,66 @@ type PairingCode struct {
 
 // pairingAttempt tracks brute-force attempts per user
 type pairingAttempt struct {
-	Count    int
-	LockedAt time.Time
+	Count       int
+	FirstFailed time.Time
+	LockedAt    time.Time
 }
 
 const (
-	maxPairingAttempts = 5
-	pairingLockout     = 15 * time.Minute
+	maxPairingAttempts   = 5
+	pairingAttemptWindow = 15 * time.Minute
+	pairingLockout       = 15 * time.Minute
+	maxPairRequests      = 5
+	pairRequestPeriod    = time.Minute
 )
+
+type pairRequestWindow struct {
+	count     int
+	expiresAt time.Time
+}
+
+func (attempt *pairingAttempt) expiresAt() time.Time {
+	if attempt.Count >= maxPairingAttempts {
+		return attempt.LockedAt.Add(pairingLockout)
+	}
+	return attempt.FirstFailed.Add(pairingAttemptWindow)
+}
 
 // NewAuthManager creates a new authorization manager
 func NewAuthManager(store *storage.Store, cfg config.AuthConfig) *AuthManager {
-	am := &AuthManager{
+	am := newAuthManager(store, cfg, time.Now)
+	go am.cleanupExpiredPairingState()
+	return am
+}
+
+func newAuthManager(store *storage.Store, cfg config.AuthConfig, now func() time.Time) *AuthManager {
+	return &AuthManager{
 		store:           store,
 		config:          cfg,
+		now:             now,
 		pairingCodes:    make(map[string]*PairingCode),
 		pairingAttempts: make(map[int64]*pairingAttempt),
+		pairRequests:    make(map[int64]pairRequestWindow),
 	}
-
-	// Start cleanup goroutine for expired codes
-	go am.cleanupExpiredCodes()
-
-	return am
 }
 
 // CheckAccess checks if a user has access to the bot
 func (am *AuthManager) CheckAccess(userID int64, chatID int64) bool {
 	switch am.config.Mode {
 	case "open":
-		return true
+		return am.config.AllowOpen
 
-	case "allowlist":
-		// Check config allowed users
-		for _, allowedID := range am.config.AllowedUsers {
-			if allowedID == userID {
-				return true
+	case "allowlist", "pairing":
+		if am.IsAdmin(userID) {
+			return true
+		}
+		if am.config.Mode == "allowlist" {
+			for _, allowedID := range am.config.AllowedUsers {
+				if allowedID == userID {
+					return true
+				}
 			}
 		}
-		// Check DB authorized users
-		return am.store.IsUserAuthorized(userID)
-
-	case "pairing":
-		// Only check DB authorized users
 		return am.store.IsUserAuthorized(userID)
 
 	default:
@@ -100,10 +120,27 @@ func (am *AuthManager) GeneratePairingCode() string {
 	// Store with 5 minute expiry
 	am.pairingCodes[code] = &PairingCode{
 		Code:      code,
-		ExpiresAt: time.Now().Add(5 * time.Minute),
+		ExpiresAt: am.now().Add(5 * time.Minute),
 	}
 
 	return code
+}
+
+func (am *AuthManager) allowPairRequest(userID int64) bool {
+	am.mu.Lock()
+	defer am.mu.Unlock()
+
+	now := am.now()
+	window := am.pairRequests[userID]
+	if !now.Before(window.expiresAt) {
+		window = pairRequestWindow{expiresAt: now.Add(pairRequestPeriod)}
+	}
+	if window.count >= maxPairRequests {
+		return false
+	}
+	window.count++
+	am.pairRequests[userID] = window
+	return true
 }
 
 // ValidatePairingCode validates a pairing code and authorizes the user.
@@ -112,27 +149,24 @@ func (am *AuthManager) ValidatePairingCode(code string, userID int64, username s
 	am.mu.Lock()
 	defer am.mu.Unlock()
 
-	// Check lockout
+	now := am.now()
 	if attempt, ok := am.pairingAttempts[userID]; ok {
-		if attempt.Count >= maxPairingAttempts && time.Since(attempt.LockedAt) < pairingLockout {
-			log.Printf("[auth] pairing attempt rejected for user %d — locked out until %s",
-				userID, attempt.LockedAt.Add(pairingLockout).Format(time.RFC3339))
-			return false
-		}
-		if time.Since(attempt.LockedAt) >= pairingLockout {
+		if !now.Before(attempt.expiresAt()) {
 			delete(am.pairingAttempts, userID)
+		} else if attempt.Count >= maxPairingAttempts {
+			return false
 		}
 	}
 
 	pairingCode, exists := am.pairingCodes[code]
 	if !exists {
-		am.recordFailedAttempt(userID)
+		am.recordFailedAttempt(userID, now)
 		return false
 	}
 
-	if time.Now().After(pairingCode.ExpiresAt) {
+	if !now.Before(pairingCode.ExpiresAt) {
 		delete(am.pairingCodes, code)
-		am.recordFailedAttempt(userID)
+		am.recordFailedAttempt(userID, now)
 		return false
 	}
 
@@ -147,15 +181,15 @@ func (am *AuthManager) ValidatePairingCode(code string, userID int64, username s
 
 // recordFailedAttempt increments the failed attempt counter for a user.
 // Must be called with am.mu held.
-func (am *AuthManager) recordFailedAttempt(userID int64) {
+func (am *AuthManager) recordFailedAttempt(userID int64, now time.Time) {
 	attempt, ok := am.pairingAttempts[userID]
 	if !ok {
-		attempt = &pairingAttempt{}
+		attempt = &pairingAttempt{FirstFailed: now}
 		am.pairingAttempts[userID] = attempt
 	}
 	attempt.Count++
 	if attempt.Count >= maxPairingAttempts {
-		attempt.LockedAt = time.Now()
+		attempt.LockedAt = now
 		log.Printf("[auth] user %d locked out from pairing after %d failed attempts", userID, attempt.Count)
 	}
 }
@@ -187,17 +221,27 @@ func (am *AuthManager) generateRandomCode() string {
 	return fmt.Sprintf("%06d", n.Int64()+100000)
 }
 
-// cleanupExpiredCodes periodically removes expired pairing codes
-func (am *AuthManager) cleanupExpiredCodes() {
+// cleanupExpiredPairingState periodically removes expired codes and rate-limit state.
+func (am *AuthManager) cleanupExpiredPairingState() {
 	ticker := time.NewTicker(1 * time.Minute)
 	defer ticker.Stop()
 
 	for range ticker.C {
 		am.mu.Lock()
-		now := time.Now()
+		now := am.now()
 		for code, pairingCode := range am.pairingCodes {
-			if now.After(pairingCode.ExpiresAt) {
+			if !now.Before(pairingCode.ExpiresAt) {
 				delete(am.pairingCodes, code)
+			}
+		}
+		for userID, attempt := range am.pairingAttempts {
+			if !now.Before(attempt.expiresAt()) {
+				delete(am.pairingAttempts, userID)
+			}
+		}
+		for userID, window := range am.pairRequests {
+			if !now.Before(window.expiresAt) {
+				delete(am.pairRequests, userID)
 			}
 		}
 		am.mu.Unlock()

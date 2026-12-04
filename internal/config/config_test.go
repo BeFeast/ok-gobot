@@ -497,7 +497,7 @@ func TestSavePersistsObsidianAndMediaServiceConfig(t *testing.T) {
 		ConfigPath:  configPath,
 		Telegram:    TelegramConfig{Token: "test-token"},
 		AI:          AIConfig{APIKey: "test-key", Model: "test-model", Provider: "openrouter"},
-		Auth:        AuthConfig{Mode: "open"},
+		Auth:        AuthConfig{Mode: "allowlist"},
 		StoragePath: "/tmp/test.db",
 		Obsidian:    ObsidianConfig{VaultDir: "/vault"},
 		VideoSummary: VideoSummaryConfig{
@@ -532,7 +532,7 @@ func TestValidateRejectsBlankMaestroReadyLabel(t *testing.T) {
 	cfg := &Config{
 		Telegram:    TelegramConfig{Token: "test-token"},
 		AI:          AIConfig{APIKey: "test-key", Model: "test-model"},
-		Auth:        AuthConfig{Mode: "open"},
+		Auth:        AuthConfig{Mode: "allowlist"},
 		StoragePath: "/tmp/test.db",
 		Maestro:     MaestroConfig{ReadyLabel: " "},
 	}
@@ -553,7 +553,7 @@ func TestSavePersistsMaestroConfig(t *testing.T) {
 		ConfigPath:  configPath,
 		Telegram:    TelegramConfig{Token: "test-token"},
 		AI:          AIConfig{APIKey: "test-key", Model: "test-model", Provider: "openrouter"},
-		Auth:        AuthConfig{Mode: "open"},
+		Auth:        AuthConfig{Mode: "allowlist"},
 		StoragePath: "/tmp/test.db",
 		Maestro: MaestroConfig{
 			Repo:              "BeFeast/ok-gobot",
@@ -864,7 +864,7 @@ func TestValidateRejectsUnknownMemoryMode(t *testing.T) {
 	cfg := &Config{
 		Telegram:    TelegramConfig{Token: "t"},
 		AI:          AIConfig{APIKey: "k", Model: "m", Provider: "openrouter"},
-		Auth:        AuthConfig{Mode: "open"},
+		Auth:        AuthConfig{Mode: "allowlist"},
 		Memory:      MemoryConfig{Mode: "wholly-invented"},
 		StoragePath: "/tmp/x",
 	}
@@ -879,7 +879,7 @@ func TestValidateAcceptsCaseVariantMemoryMode(t *testing.T) {
 		cfg := &Config{
 			Telegram:    TelegramConfig{Token: "t"},
 			AI:          AIConfig{APIKey: "k", Model: "m", Provider: "openrouter"},
-			Auth:        AuthConfig{Mode: "open"},
+			Auth:        AuthConfig{Mode: "allowlist"},
 			Memory:      MemoryConfig{Mode: mode},
 			Maestro:     MaestroConfig{ReadyLabel: "ready"},
 			StoragePath: "/tmp/x",

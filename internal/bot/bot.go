@@ -602,7 +602,10 @@ func (b *Bot) handleMessage(ctx context.Context, c telebot.Context) error {
 	// processViaHub, so no transcript/session state is touched on rejection.
 	if !strings.HasPrefix(content, "/pair") && !b.authManager.CheckAccess(userID, chatID) {
 		logDeniedAccess(userID, username, chatID, string(msg.Chat.Type))
-		return c.Send("🔒 Not authorized. Please contact the bot administrator.")
+		if msg.Chat.Type == telebot.ChatPrivate {
+			return c.Send(unauthorizedDMReply(userID))
+		}
+		return c.Send(unauthorizedDMMessage)
 	}
 
 	if handled, err := b.handleTesseraMessage(ctx, c); handled {
@@ -1270,6 +1273,9 @@ func (b *Bot) handleAuthCommand(c telebot.Context) error {
 // handlePairCommand handles the /pair command (any user)
 func (b *Bot) handlePairCommand(c telebot.Context) error {
 	userID := c.Sender().ID
+	if !b.authManager.allowPairRequest(userID) {
+		return c.Send("❌ Too many /pair requests. Please try again later.")
+	}
 	username := c.Sender().Username
 	args := strings.TrimSpace(c.Message().Payload)
 

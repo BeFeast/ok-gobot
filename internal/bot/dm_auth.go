@@ -2,6 +2,7 @@ package bot
 
 import (
 	"encoding/json"
+	"fmt"
 	"time"
 
 	"gopkg.in/telebot.v4"
@@ -10,6 +11,10 @@ import (
 )
 
 const unauthorizedDMMessage = "🔒 Not authorized. Please contact the bot administrator."
+
+func unauthorizedDMReply(userID int64) string {
+	return fmt.Sprintf("%s Your Telegram user ID: %d", unauthorizedDMMessage, userID)
+}
 
 // DenyAuditEntry is a structured record emitted for every unauthorized access
 // attempt. It is serialised to JSON on a single log line for easy ingestion by
@@ -56,7 +61,7 @@ func (b *Bot) denyUnauthorizedDirectMessage(msg *telebot.Message) bool {
 func (b *Bot) guardUnauthorizedDM(allowUnauthorizedDM bool, handler telebot.HandlerFunc) telebot.HandlerFunc {
 	return func(c telebot.Context) error {
 		if !allowUnauthorizedDM && b.denyUnauthorizedDirectMessage(c.Message()) {
-			return c.Send(unauthorizedDMMessage)
+			return c.Send(unauthorizedDMReply(c.Sender().ID))
 		}
 		return handler(c)
 	}

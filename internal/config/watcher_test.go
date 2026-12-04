@@ -25,6 +25,7 @@ ai:
   provider: "openrouter"
 auth:
   mode: "open"
+  allow_open: true
   admin_id: 12345
 storage_path: "/tmp/test.db"
 log_level: "info"
@@ -118,6 +119,7 @@ ai:
   provider: "openrouter"
 auth:
   mode: "open"
+  allow_open: true
 storage_path: "/tmp/manual.db"
 `
 
@@ -168,6 +170,7 @@ ai:
   provider: "openrouter"
 auth:
   mode: "open"
+  allow_open: true
 storage_path: "/tmp/valid.db"
 `
 

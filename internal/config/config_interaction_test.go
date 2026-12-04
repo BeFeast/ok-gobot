@@ -35,7 +35,7 @@ func TestValidateRejectsInvalidInteractionThinking(t *testing.T) {
 	cfg := &Config{
 		Telegram:    TelegramConfig{Token: "test-token"},
 		AI:          AIConfig{APIKey: "test-key", Model: "test-model"},
-		Auth:        AuthConfig{Mode: "open"},
+		Auth:        AuthConfig{Mode: "allowlist"},
 		StoragePath: "/tmp/test.db",
 		Maestro:     MaestroConfig{ReadyLabel: "ready"},
 	}

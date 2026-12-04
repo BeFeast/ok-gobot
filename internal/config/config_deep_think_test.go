@@ -11,7 +11,7 @@ func deepThinkBaseConfig() *Config {
 	return &Config{
 		Telegram:    TelegramConfig{Token: "test-token"},
 		AI:          AIConfig{APIKey: "test-key", Model: "test-model"},
-		Auth:        AuthConfig{Mode: "open"},
+		Auth:        AuthConfig{Mode: "allowlist"},
 		StoragePath: "/tmp/test.db",
 		Maestro:     MaestroConfig{ReadyLabel: "ready"},
 		Runtime: RuntimeConfig{CostTiers: map[string]CostTierEntry{

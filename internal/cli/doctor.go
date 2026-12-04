@@ -489,8 +489,13 @@ func checkSecuritySettings(cfg *config.Config) []checkResult {
 
 	hasRemoteSurface := cfg.API.Enabled || cfg.Control.Enabled
 
-	// Warn if auth mode is open and any remote-facing surface is enabled.
-	if cfg.Auth.Mode == "open" && hasRemoteSurface {
+	if err := cfg.Auth.Validate(); err != nil {
+		results = append(results, checkResult{
+			name:     "Auth mode",
+			required: true,
+			message:  err.Error(),
+		})
+	} else if cfg.Auth.Mode == "open" && hasRemoteSurface {
 		results = append(results, checkResult{
 			name:     "Auth mode with remote surfaces",
 			required: true,

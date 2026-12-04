@@ -10,6 +10,7 @@ import (
 
 func newOnboardCommand() *cobra.Command {
 	var soulPath string
+	var adminID int64
 
 	cmd := &cobra.Command{
 		Use:   "onboard",
@@ -22,6 +23,9 @@ This wizard will:
 3. Configure AI provider (OpenRouter/OpenAI/Anthropic)
 4. Set up Chrome browser for automation`,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if adminID < 0 {
+				return fmt.Errorf("--admin-id must be a positive Telegram user ID or zero to leave it unset")
+			}
 			fmt.Println("🦞 Welcome to ok-gobot Setup!")
 			fmt.Println("================================")
 
@@ -58,7 +62,7 @@ This wizard will:
 				return fmt.Errorf("failed to resolve config path: %w", err)
 			}
 
-			createdConfig, err := ensureDefaultConfig(configPath, soulPath)
+			createdConfig, err := ensureDefaultConfig(configPath, soulPath, adminID)
 			if err != nil {
 				return fmt.Errorf("failed to create default config: %w", err)
 			}
@@ -85,6 +89,7 @@ This wizard will:
 	}
 
 	cmd.Flags().StringVarP(&soulPath, "path", "p", bootstrap.DefaultPath, "Path to agent personality files")
+	cmd.Flags().Int64Var(&adminID, "admin-id", 0, "Telegram user ID of the bot administrator")
 
 	return cmd
 }

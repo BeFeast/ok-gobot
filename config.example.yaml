@@ -53,9 +53,10 @@ ai:
 
 # Authentication configuration
 auth:
-  mode: "open"  # open, allowlist, or pairing
+  mode: "allowlist"  # allowlist, pairing, or open (requires allow_open: true)
+  allow_open: false
   allowed_users: []
-  admin_id: 0
+  admin_id: 0  # Set your Telegram user ID; a denied DM shows it.
 
 # HTTP API configuration
 api:

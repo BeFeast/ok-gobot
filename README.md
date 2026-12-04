@@ -261,7 +261,7 @@ ai:
     - "claude-haiku-3-5-20241022"
 
 auth:
-  mode: "open"           # open | allowlist | pairing
+  mode: "allowlist"      # allowlist | pairing | open (requires allow_open: true)
   admin_id: 123456789
 
 groups:
