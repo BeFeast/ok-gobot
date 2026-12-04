@@ -48,6 +48,9 @@ type Scheduler struct {
 	native             map[string][]cron.EntryID // in-memory entries by owner group
 	mu                 sync.RWMutex
 	running            bool
+	// stopDone is closed when the latest Stop has finished waiting for
+	// running jobs; concurrent Stop calls wait on it too.
+	stopDone chan struct{}
 }
 
 // NewScheduler creates a new cron scheduler.
@@ -192,18 +195,29 @@ func (s *Scheduler) Start(ctx context.Context) error {
 	return nil
 }
 
-// Stop halts the scheduler.
+// Stop halts the scheduler and waits for running jobs to finish. It does not
+// hold s.mu while it waits: a role job that is just starting takes s.mu to read
+// its manifest, and holding the lock here would make shutdown wait forever.
+// Concurrent calls (the context watcher from Start and an explicit Stop) all
+// return only after the running jobs have finished.
 func (s *Scheduler) Stop() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	if !s.running {
+		done := s.stopDone
+		s.mu.Unlock()
+		if done != nil {
+			<-done
+		}
 		return
 	}
+	s.running = false
+	done := make(chan struct{})
+	s.stopDone = done
+	s.mu.Unlock()
 
 	ctx := s.cron.Stop()
 	<-ctx.Done()
-	s.running = false
+	close(done)
 	log.Println("Cron scheduler stopped")
 }
 
@@ -228,10 +242,15 @@ func (s *Scheduler) loadJobs() error {
 func (s *Scheduler) scheduleJob(job storage.CronJob) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.scheduleJobLocked(job)
+}
 
+// scheduleJobLocked adds a job to the scheduler. The caller holds s.mu.
+func (s *Scheduler) scheduleJobLocked(job storage.CronJob) error {
 	// Remove existing entry if present
 	if entryID, ok := s.jobs[job.ID]; ok {
 		s.cron.Remove(entryID)
+		delete(s.jobs, job.ID)
 	}
 
 	// Create the cron function
@@ -650,52 +669,80 @@ func (s *Scheduler) AddExecJob(expression, task string, chatID int64, timeoutSec
 	return jobID, nil
 }
 
-// RemoveJob removes a scheduled job.
+// RemoveJob removes a scheduled job. The row and the cron entry go under one
+// lock, so a concurrent ToggleJob cannot re-add an entry for a deleted row.
 func (s *Scheduler) RemoveJob(jobID int64) error {
 	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if err := s.store.DeleteCronJob(jobID); err != nil {
+		return err
+	}
 	if entryID, ok := s.jobs[jobID]; ok {
 		s.cron.Remove(entryID)
 		delete(s.jobs, jobID)
 	}
-	s.mu.Unlock()
-
-	return s.store.DeleteCronJob(jobID)
+	return nil
 }
 
-// ToggleJob enables or disables a job.
+// ToggleJob enables or disables a job and keeps the stored row and the
+// in-memory schedule in step. It holds s.mu while it reads the row, writes it
+// and updates the cron entry, so a concurrent toggle or remove cannot leave
+// SQLite and the cron entries disagreeing.
 func (s *Scheduler) ToggleJob(jobID int64, enabled bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	job, err := s.findJob(jobID)
+	if err != nil {
+		return err
+	}
 	if err := s.store.ToggleCronJob(jobID, enabled); err != nil {
 		return err
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	if !enabled {
-		// Remove from scheduler
 		if entryID, ok := s.jobs[jobID]; ok {
 			s.cron.Remove(entryID)
 			delete(s.jobs, jobID)
 		}
-	} else {
-		// Reload job
-		jobs, err := s.store.GetCronJobs()
-		if err != nil {
-			return err
-		}
-		for _, job := range jobs {
-			if job.ID == jobID {
-				return s.scheduleJob(job)
-			}
-		}
+		return nil
 	}
 
+	job.Enabled = true
+	if err := s.scheduleJobLocked(job); err != nil {
+		// The job has no cron entry now: store it as disabled so the row
+		// does not claim a schedule that does not exist.
+		if rbErr := s.store.ToggleCronJob(jobID, false); rbErr != nil {
+			log.Printf("cron: job %d: restore enabled=false after failed schedule: %v", jobID, rbErr)
+		}
+		return err
+	}
 	return nil
 }
 
-// ListJobs returns all scheduled jobs.
+// findJob returns the stored job with the given id, enabled or not.
+func (s *Scheduler) findJob(jobID int64) (storage.CronJob, error) {
+	jobs, err := s.store.GetAllCronJobs()
+	if err != nil {
+		return storage.CronJob{}, err
+	}
+	for _, job := range jobs {
+		if job.ID == jobID {
+			return job, nil
+		}
+	}
+	return storage.CronJob{}, fmt.Errorf("job %d not found", jobID)
+}
+
+// ListJobs returns the enabled jobs.
 func (s *Scheduler) ListJobs() ([]storage.CronJob, error) {
 	return s.store.GetCronJobs()
+}
+
+// ListAllJobs returns every stored job, paused ones included.
+func (s *Scheduler) ListAllJobs() ([]storage.CronJob, error) {
+	return s.store.GetAllCronJobs()
 }
 
 // GetNextRun returns the next run time for a job.
