@@ -27,7 +27,7 @@ func TestValidateOpenAuthRequiresOptIn(t *testing.T) {
 	if err := cfg.Auth.Validate(); err != nil {
 		t.Fatalf("explicit opt-in rejected: %v", err)
 	}
-	if err := cfg.Save(); err != nil {
+	if err := cfg.Save(Edit{Key: "auth.allow_open", Value: true}); err != nil {
 		t.Fatal(err)
 	}
 	loaded, err := LoadFrom(cfg.ConfigPath)
