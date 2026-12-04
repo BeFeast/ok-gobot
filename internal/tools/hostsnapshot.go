@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -65,9 +66,9 @@ func NewBtrfsSnapshotter() *BtrfsSnapshotter {
 	}
 }
 
-func (b *BtrfsSnapshotter) Snapshot(ctx context.Context, tag string) (string, error) {
+func (b *BtrfsSnapshotter) snapshot(ctx context.Context) (captured, failed []string, err error) {
 	if b == nil || len(b.Subvolumes) == 0 {
-		return "", fmt.Errorf("btrfs snapshotter not configured")
+		return nil, []string{"btrfs:FAILED"}, fmt.Errorf("btrfs snapshotter not configured")
 	}
 	timeout := b.Timeout
 	if timeout <= 0 {
@@ -77,18 +78,20 @@ func (b *BtrfsSnapshotter) Snapshot(ctx context.Context, tag string) (string, er
 	defer cancel()
 
 	stamp := time.Now().Format("20060102T150405.000")
-	var made []string
+	var failures []error
 	for _, sv := range b.Subvolumes {
 		base := filepath.Base(sv)
 		dest := filepath.Join(b.SnapshotsDir, base+"-"+stamp)
 		cmd := exec.CommandContext(ctx, b.Binary, "subvolume", "snapshot", "-r", sv, dest)
 		if out, err := cmd.CombinedOutput(); err != nil {
-			return "", fmt.Errorf("btrfs snapshot %s failed: %w: %s", base, err, strings.TrimSpace(string(out)))
+			failed = append(failed, fmt.Sprintf("btrfs:%q=FAILED", sv))
+			failures = append(failures, fmt.Errorf("btrfs snapshot %s failed: %w: %s", sv, err, strings.TrimSpace(string(out))))
+			continue
 		}
-		made = append(made, base)
+		captured = append(captured, fmt.Sprintf("btrfs:%q=%q", sv, dest))
 		b.prune(ctx, base)
 	}
-	return stamp, nil
+	return captured, failed, errors.Join(failures...)
 }
 
 // prune deletes all but the newest Keep snapshots for a subvolume base name.
@@ -229,37 +232,34 @@ func (r *RunSnapshotter) Snapshot(ctx context.Context, tag string) (string, erro
 	if r == nil {
 		return "", fmt.Errorf("snapshotter not configured")
 	}
-	var parts []string
+	var captured, failed []string
 	var errs []error
-	ok := false
 	if r.Btrfs != nil {
-		if id, err := r.Btrfs.Snapshot(ctx, tag); err != nil {
-			parts = append(parts, "btrfs:FAILED")
-			errs = append(errs, err)
-		} else {
-			parts = append(parts, "btrfs:"+id)
-			ok = true
-		}
+		made, missed, err := r.Btrfs.snapshot(ctx)
+		captured = append(captured, made...)
+		failed = append(failed, missed...)
+		errs = append(errs, err)
 	}
 	if r.Restic != nil {
 		if id, err := r.Restic.Snapshot(ctx, tag); err != nil {
-			parts = append(parts, "restic:FAILED")
+			failed = append(failed, "restic:FAILED")
 			errs = append(errs, err)
 		} else if id != "" {
-			parts = append(parts, "restic:"+id)
-			ok = true
+			captured = append(captured, "restic:"+id)
 		} else {
-			parts = append(parts, "restic:unchanged")
-			ok = true
+			captured = append(captured, "restic:unchanged")
 		}
 	}
-	if len(parts) == 0 {
-		return "", fmt.Errorf("no snapshot backend available")
-	}
-	if !ok {
+	if len(captured) == 0 {
+		if len(failed) == 0 {
+			return "", fmt.Errorf("no snapshot backend available")
+		}
 		return "", fmt.Errorf("every snapshot backend failed: %w", errors.Join(errs...))
 	}
-	return strings.Join(parts, ","), nil
+	if err := errors.Join(errs...); err != nil {
+		log.Printf("[exec] partial pre-run snapshot: %v", err)
+	}
+	return strings.Join(append(captured, failed...), ","), nil
 }
 
 // SnapshotCoverage describes which restore points a snapshotter can take on

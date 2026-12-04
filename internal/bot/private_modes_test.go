@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
 	"syscall"
 	"testing"
 	"time"
@@ -47,5 +48,34 @@ func TestExecEventPayloadCarriesSnapshot(t *testing.T) {
 	}
 	if got["backup"] != "none" || got["status"] != "ok" || got["dur_ms"] != float64(1500) {
 		t.Errorf("payload lost fields: %s", payload)
+	}
+}
+
+func TestFallbackDocumentInboxUsesUIDDirectory(t *testing.T) {
+	old := syscall.Umask(0o022)
+	defer syscall.Umask(old)
+	temp := t.TempDir()
+	t.Setenv("TMPDIR", temp)
+	// A legacy directory is irrelevant to the current user's temp inbox.
+	if err := os.WriteFile(filepath.Join(temp, "okgobot-media"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	dir := documentInboxDir("")
+	parent := filepath.Join(temp, "okgobot-media-"+strconv.Itoa(os.Geteuid()))
+	if dir != filepath.Join(parent, documentInboxDirName) {
+		t.Fatalf("fallback inbox = %q, want child of %q", dir, parent)
+	}
+	if _, err := storeInboxDocument(dir, 42, "notes.txt", []byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{parent, dir} {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if perm := info.Mode().Perm(); perm != 0o700 {
+			t.Errorf("%s mode = %#o, want 0700", filepath.Base(path), perm)
+		}
 	}
 }

@@ -69,7 +69,7 @@ func documentInboxDir(soulPath string) string {
 	if strings.TrimSpace(soulPath) != "" {
 		return filepath.Join(soulPath, documentInboxDirName)
 	}
-	return filepath.Join(os.TempDir(), "okgobot-media", documentInboxDirName)
+	return filepath.Join(privfs.UserTempPath("okgobot-media"), documentInboxDirName)
 }
 
 // storeInboxDocument writes an incoming document into dir, owner-only.
@@ -89,7 +89,7 @@ func storeInboxDocument(dir string, msgID int, fileName string, data []byte) (st
 // the shared-temp fallback is checked for ownership and mode at every level we
 // rely on, so a directory another local user pre-created is refused.
 func ensureInboxDir(dir string) error {
-	if strings.HasPrefix(dir, filepath.Join(os.TempDir(), "okgobot-media")+string(filepath.Separator)) {
+	if strings.HasPrefix(dir, privfs.UserTempPath("okgobot-media")+string(filepath.Separator)) {
 		if err := privfs.EnsureDir(filepath.Dir(dir)); err != nil {
 			return err
 		}

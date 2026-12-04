@@ -5,6 +5,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -27,6 +28,41 @@ func TestRunSnapshotterAllBackendsFailReturnsError(t *testing.T) {
 	id, err := snap.Snapshot(context.Background(), "test")
 	if err == nil {
 		t.Fatalf("Snapshot on a fresh HOME returned id %q and nil error, want an error", id)
+	}
+}
+
+func TestExecReportsPartialBtrfsSnapshot(t *testing.T) {
+	dir := t.TempDir()
+	btrfs := filepath.Join(dir, "btrfs")
+	script := "#!/bin/sh\ncase \"$4\" in */failed) exit 1;; esac\nmkdir \"$5\"\n"
+	if err := os.WriteFile(btrfs, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(btrfs, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	roots := []string{filepath.Join(dir, "first"), filepath.Join(dir, "failed"), filepath.Join(dir, "last")}
+	tool := newTestExecTool(t)
+	tool.Snapshotter = &RunSnapshotter{Btrfs: &BtrfsSnapshotter{
+		Binary: btrfs, Subvolumes: roots, SnapshotsDir: dir,
+	}}
+	bound := tool.BindChat(nil, 1).(*ExecTool)
+	out, err := bound.Execute(context.Background(), "true")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out, "snapshot=FAILED") || !strings.Contains(out, "btrfs:"+strconv.Quote(roots[1])+"=FAILED") {
+		t.Fatalf("partial snapshot status missing failed root: %q", out)
+	}
+	for _, path := range []string{roots[0], roots[2]} {
+		matches, err := filepath.Glob(filepath.Join(dir, filepath.Base(path)+"-*"))
+		if err != nil || len(matches) != 1 {
+			t.Fatalf("restore paths for %q = %v, %v", path, matches, err)
+		}
+		want := "btrfs:" + strconv.Quote(path) + "=" + strconv.Quote(matches[0])
+		if !strings.Contains(out, want) {
+			t.Errorf("partial snapshot status missing %q: %q", want, out)
+		}
 	}
 }
 
@@ -129,6 +165,12 @@ func TestExecReadOnlyClassificationWriteModes(t *testing.T) {
 		"git branch -D main",
 		"git branch -m old new",
 		"git branch feature",
+		"git diff --output=patch.txt",
+		"git diff --output patch.txt",
+		"git diff -o patch.txt",
+		"git diff -opatch.txt",
+		"git diff '--output=patch.txt'",
+		"git show --output=patch.txt",
 		"hostnamectl set-hostname x",
 		"ip addr flush dev x",
 		"ip addr add 192.0.2.1/24 dev x",
@@ -149,6 +191,10 @@ func TestExecReadOnlyClassificationWriteModes(t *testing.T) {
 		"git branch",
 		"git branch -a",
 		"git branch --show-current",
+		"git branch --list",
+		"git branch --list feature",
+		"git diff --stat",
+		"git diff -- --output",
 		"hostnamectl",
 		"hostnamectl status",
 		"ip addr",
@@ -227,7 +273,7 @@ func TestHostTaskPromptWithBackendListsRoots(t *testing.T) {
 	if strings.Contains(prompt, "can be reverted") {
 		t.Errorf("prompt still carries the unconditional promise:\n%s", prompt)
 	}
-	for _, want := range []string{"/srv/ws-one", "/srv/ws-two", "/etc", "systemd units"} {
+	for _, want := range []string{"/srv/ws-one", "/srv/ws-two", "/etc", "systemd units", "restore path or FAILED", "readonly"} {
 		if !strings.Contains(prompt, want) {
 			t.Errorf("prompt lacks %q:\n%s", want, prompt)
 		}

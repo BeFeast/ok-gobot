@@ -20,7 +20,7 @@ import (
 // changes are not revertible; with one, it names the covered roots and states
 // that /etc, packages and units are not covered. The snapshot itself is taken by
 // exec before the first state-changing command, and its outcome is reported in
-// every exec status line (snapshot=<id|FAILED|none>).
+// every exec status line (snapshot=<outcomes|FAILED|none|readonly>).
 type HostTaskTool struct {
 	submitter SubagentSubmitter
 	chatID    int64
@@ -118,7 +118,7 @@ func buildHostTaskPrompt(task string, cov SnapshotCoverage) string {
 	if cov.Available() {
 		revert = fmt.Sprintf(`REVERT SAFETY (partial): exec attempts a snapshot (%s) before your first state-changing command. It covers only these directories:
 %s
-It does NOT cover /etc, installed packages, systemd units or anything else outside those directories. The exec status line reports snapshot=<id|FAILED|none>; if it is FAILED or none, nothing was snapshotted. Before changing anything outside the covered directories, copy it yourself with cp -a and never rm -rf a directory without a backup.`,
+It does NOT cover /etc, installed packages, systemd units or anything else outside those directories. A snapshot can capture only some listed directories. Before changing a path without a confirmed restore point, copy it yourself with cp -a. Never rm -rf a directory without a backup.`,
 			strings.Join(cov.Backends, ", "), "- "+strings.Join(cov.Roots, "\n- "))
 	} else {
 		revert = `WARNING — NO SNAPSHOT: this host has no snapshot backend, so your changes are NOT revertible. Before editing a file, copy it with cp -a (for example cp -a file file.bak-<timestamp>). Never rm -rf a directory without first making a backup copy of it.`
@@ -139,5 +139,6 @@ HOW YOU WORK:
 RULES:
 - Do NOT claim a step succeeded without live verification.
 - Report failures honestly with the command output.
-- Return a concise summary: what changed, what was verified (with rc/output), the snapshot= value exec reported, and which backups exist. Describe how to revert only from backups or snapshot ids that exec actually reported; never invent restore steps.`, task, revert)
+- Return a concise summary: what changed, what was verified (with rc/output), the snapshot= value exec reported, and which backups exist.
+- In the snapshot footer, btrfs entries name each root and its restore path or FAILED. A restic ID covers the roots backed up by restic. The restic:unchanged status carries no new ID. Report failed roots or backends separately. Overall FAILED means no restore point was captured, none means no snapshotter ran, and readonly marks a read-only command that did not request a snapshot. Describe restore steps only for reported restore paths, snapshot IDs or file backups.`, task, revert)
 }

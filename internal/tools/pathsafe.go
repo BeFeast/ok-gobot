@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -57,31 +58,105 @@ func pathWithin(p, root string) bool {
 	return strings.HasPrefix(p, root)
 }
 
-// writeFileInRoot writes data to fullPath, which must lie inside base, through
-// an os.Root opened at base. Missing directories are created inside the root.
-// os.Root rejects any path that escapes base through a symlink at open time,
-// so there is no gap between the containment check and the write.
-func writeFileInRoot(base, fullPath string, data []byte, dirPerm, filePerm fs.FileMode) error {
-	cleanBase := filepath.Clean(base)
-	rel, err := filepath.Rel(cleanBase, filepath.Clean(fullPath))
+// openCanonicalRoot pins each component of a canonical directory path. Opening
+// a subdirectory can follow a relative symlink within its parent, so compare the
+// opened directory with the one observed by Lstat before using it as a boundary.
+func openCanonicalRoot(path string, create bool) (*os.Root, error) {
+	volume := filepath.VolumeName(path) + string(os.PathSeparator)
+	root, err := os.OpenRoot(volume)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
-		return fmt.Errorf("path %q is outside %q", fullPath, base)
-	}
-	if err := os.MkdirAll(cleanBase, dirPerm); err != nil {
-		return err
-	}
-	root, err := os.OpenRoot(cleanBase)
-	if err != nil {
-		return err
-	}
-	defer root.Close()
-	if dir := filepath.Dir(rel); dir != "." {
-		if err := root.MkdirAll(dir, dirPerm); err != nil {
-			return err
+	for _, name := range strings.Split(strings.TrimPrefix(path, volume), string(os.PathSeparator)) {
+		if name == "" {
+			continue
 		}
+		next, err := openRootComponent(root, name, create)
+		root.Close()
+		if err != nil {
+			return nil, err
+		}
+		root = next
 	}
-	return root.WriteFile(rel, data, filePerm)
+	return root, nil
+}
+
+func openRootComponent(parent *os.Root, name string, create bool) (*os.Root, error) {
+	info, err := parent.Lstat(name)
+	if errors.Is(err, fs.ErrNotExist) && create {
+		if err := parent.Mkdir(name, 0o755); err != nil && !errors.Is(err, fs.ErrExist) {
+			return nil, err
+		}
+		info, err = parent.Lstat(name)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("root component %q is not a directory", name)
+	}
+	root, err := parent.OpenRoot(name)
+	if err != nil {
+		return nil, err
+	}
+	opened, err := root.Stat(".")
+	if err != nil || !os.SameFile(info, opened) {
+		root.Close()
+		return nil, fmt.Errorf("root component %q changed while opening", name)
+	}
+	return root, nil
+}
+
+// openWorkspacePath anchors operations at the intersection of the workspace and
+// filesystem policy. Resolve in-root symlinks to handle absolute link targets,
+// then use only the relative resolved path under the opened root.
+func openWorkspacePath(ctx context.Context, tool, base, path string, create bool) (*os.Root, string, error) {
+	fullPath := path
+	if !filepath.IsAbs(path) && base != "" {
+		fullPath = filepath.Join(base, path)
+	}
+	fullPath, err := filepath.Abs(fullPath)
+	if err != nil {
+		return nil, "", err
+	}
+
+	if base == "" {
+		base = filepath.VolumeName(fullPath) + string(os.PathSeparator)
+	}
+	base, err = filepath.Abs(base)
+	if err != nil {
+		return nil, "", err
+	}
+	if !pathWithin(fullPath, base) {
+		return nil, "", fmt.Errorf("path %q is outside allowed directory %q", path, base)
+	}
+	resolvedBase, err := resolveExistingPrefix(base)
+	if err != nil {
+		return nil, "", err
+	}
+	resolvedPath, err := resolveExistingPrefix(fullPath)
+	if err != nil {
+		return nil, "", fmt.Errorf("path %q cannot be resolved safely: %w", path, err)
+	}
+	if !pathWithin(resolvedPath, resolvedBase) {
+		return nil, "", fmt.Errorf("path %q resolves outside allowed directory %q (symlink escape)", path, base)
+	}
+
+	boundary, err := filesystemBoundary(ctx, tool, base, resolvedBase, resolvedPath)
+	if err != nil {
+		return nil, "", err
+	}
+	rel, err := filepath.Rel(boundary, resolvedPath)
+	if err != nil {
+		return nil, "", err
+	}
+	root, err := openCanonicalRoot(boundary, create)
+	return root, rel, err
+}
+
+func writeRootFile(root *os.Root, rel string, data []byte) error {
+	if err := root.MkdirAll(filepath.Dir(rel), 0o755); err != nil {
+		return err
+	}
+	return root.WriteFile(rel, data, 0o644)
 }

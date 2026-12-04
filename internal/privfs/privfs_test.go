@@ -5,6 +5,7 @@ package privfs
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"syscall"
 	"testing"
 )
@@ -69,5 +70,16 @@ func TestEnsureDirRefusesSymlink(t *testing.T) {
 func TestTightenFileIgnoresMissing(t *testing.T) {
 	if err := TightenFile(filepath.Join(t.TempDir(), "missing")); err != nil {
 		t.Fatalf("TightenFile(missing) = %v", err)
+	}
+}
+
+func TestUserTempPathIncludesEffectiveUID(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("TMPDIR", dir)
+	for _, name := range []string{"okgobot-images", "okgobot-inline-images", "okgobot-media"} {
+		want := filepath.Join(dir, name+"-"+strconv.Itoa(os.Geteuid()))
+		if got := UserTempPath(name); got != want {
+			t.Errorf("UserTempPath(%q) = %q; want %q", name, got, want)
+		}
 	}
 }

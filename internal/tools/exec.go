@@ -158,7 +158,7 @@ func (t *ExecTool) Description() string {
 		"approval prompt. Before a state-changing command, existing regular files it names " +
 		"literally are copied to a backup directory (directories, globs and variables are not), " +
 		"and a workspace snapshot is attempted once per run; the status line reports " +
-		"snapshot=<id|FAILED|none>. Nothing outside those copies and snapshot roots (for example " +
+		"snapshot=<outcomes|FAILED|none|readonly>. Nothing outside those copies and snapshot roots (for example " +
 		"/etc, installed packages, systemd units) can be reverted automatically. Every command " +
 		"is logged. Available only inside a host_task worker."
 }
@@ -258,13 +258,12 @@ func (t *ExecTool) isReadOnly(command string) bool {
 	return false
 }
 
-// gitBranchReadOnlyArgs are the git branch arguments that only list branches.
-// Anything else (a branch name, -d/-D/-m/-M/-c/-C, --set-upstream-to, …)
-// creates, deletes, renames or reconfigures a branch.
+// gitBranchReadOnlyArgs are options that only display branches. An explicit
+// --list also allows a positional branch pattern.
 var gitBranchReadOnlyArgs = map[string]bool{
 	"-a": true, "--all": true, "-r": true, "--remotes": true,
 	"-v": true, "-vv": true, "--verbose": true, "--show-current": true,
-	"--no-color": true, "--color": true, "--no-column": true,
+	"--no-color": true, "--color": true, "--no-column": true, "--list": true,
 }
 
 // mutatingArgs reports whether c uses a write mode of a command whose read
@@ -276,9 +275,32 @@ func mutatingArgs(c string) bool {
 	}
 	switch f[0] {
 	case "git":
-		if len(f) >= 2 && f[1] == "branch" {
+		if len(f) < 2 {
+			return false
+		}
+		switch f[1] {
+		case "diff", "show":
+			// Shell quoting or expansion can hide an output option from Fields.
+			if strings.ContainsAny(c, "\"'$") {
+				return true
+			}
 			for _, a := range f[2:] {
-				if !gitBranchReadOnlyArgs[a] {
+				if a == "--" {
+					break
+				}
+				if a == "--output" || strings.HasPrefix(a, "--output=") || strings.HasPrefix(a, "-o") {
+					return true
+				}
+			}
+		case "branch":
+			list := false
+			for _, a := range f[2:] {
+				if a == "--list" {
+					list = true
+				}
+			}
+			for _, a := range f[2:] {
+				if !gitBranchReadOnlyArgs[a] && (!list || strings.HasPrefix(a, "-") || strings.ContainsAny(a, "\"'$")) {
 					return true
 				}
 			}

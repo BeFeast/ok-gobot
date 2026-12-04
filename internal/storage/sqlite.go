@@ -14,6 +14,7 @@ import (
 	_ "github.com/mattn/go-sqlite3"
 
 	"ok-gobot/internal/evidence"
+	"ok-gobot/internal/privfs"
 )
 
 // Store provides data persistence
@@ -36,33 +37,35 @@ var dbSidecarSuffixes = []string{"-wal", "-shm", "-journal"}
 
 // ensurePrivateDBFiles creates the database file with mode 0600 before
 // sql.Open (which would otherwise create it under the process umask) and
-// tightens an existing database and its sidecars to 0600, so installs created
-// with 0644 are fixed at startup. In-memory and URI paths are left alone.
+// best-effort tightens owned database files and sidecars to 0600 at startup. In-memory and URI paths are left alone.
 func ensurePrivateDBFiles(dbPath string) error {
 	if dbPath == "" || dbPath == ":memory:" || strings.HasPrefix(dbPath, "file:") || strings.Contains(dbPath, "?") {
 		return nil
 	}
-	f, err := os.OpenFile(dbPath, os.O_RDWR|os.O_CREATE, 0o600)
-	if err != nil {
-		return fmt.Errorf("failed to create database file: %w", err)
-	}
-	if err := f.Close(); err != nil {
-		return fmt.Errorf("failed to create database file: %w", err)
-	}
-	for _, p := range append([]string{dbPath}, prefixAll(dbPath, dbSidecarSuffixes)...) {
-		if err := os.Chmod(p, 0o600); err != nil && !os.IsNotExist(err) {
-			return fmt.Errorf("failed to restrict database file mode: %w", err)
+	// Leave an existing database to SQLite. Opening it here just for mode
+	// migration would impose additional access requirements on shared installs.
+	if _, err := os.Lstat(dbPath); os.IsNotExist(err) {
+		f, err := os.OpenFile(dbPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, privfs.FileMode)
+		if err != nil && !os.IsExist(err) {
+			return fmt.Errorf("failed to create database file: %w", err)
+		}
+		if err == nil {
+			if err := f.Close(); err != nil {
+				return fmt.Errorf("failed to create database file: %w", err)
+			}
 		}
 	}
-	return nil
-}
 
-func prefixAll(base string, suffixes []string) []string {
-	out := make([]string, 0, len(suffixes))
-	for _, s := range suffixes {
-		out = append(out, base+s)
+	tighten := func(path string) {
+		if err := privfs.TightenFile(path); err != nil {
+			log.Printf("[storage] warning: could not restrict database file mode: %v", err)
+		}
 	}
-	return out
+	tighten(dbPath)
+	for _, suffix := range dbSidecarSuffixes {
+		tighten(dbPath + suffix)
+	}
+	return nil
 }
 
 // New creates a new storage instance

@@ -33,7 +33,7 @@ func (b *Bot) deliverInlineImages(chat *telebot.Chat, images []ai.InlineImage) i
 	if chat == nil || len(images) == 0 {
 		return 0
 	}
-	dir := filepath.Join(os.TempDir(), "okgobot-inline-images")
+	dir := privfs.UserTempPath("okgobot-inline-images")
 	if err := privfs.EnsureDir(dir); err != nil {
 		log.Printf("[inline_image] cannot use %s: %v", dir, err)
 		return 0

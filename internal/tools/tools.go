@@ -213,7 +213,7 @@ func (l *LocalCommand) Execute(ctx context.Context, args ...string) (string, err
 // FileTool provides file operations
 type FileTool struct {
 	BasePath        string
-	VersionSaveFunc func(path string) error // optional hook: called before writing SKILL.md
+	VersionSaveFunc func(root *os.Root, path string) error // optional hook: called before writing SKILL.md
 }
 
 func (f *FileTool) Name() string {
@@ -225,39 +225,34 @@ func (f *FileTool) Description() string {
 }
 
 func (f *FileTool) Read(path string) (string, error) {
-	fullPath, err := resolvePath(f.BasePath, path)
-	if err != nil {
-		return "", err
-	}
+	return f.read(context.Background(), path)
+}
 
-	content, err := os.ReadFile(fullPath)
+func (f *FileTool) read(ctx context.Context, path string) (string, error) {
+	root, rel, err := openWorkspacePath(ctx, f.Name(), f.BasePath, path, false)
 	if err != nil {
 		return "", err
 	}
-	return string(content), nil
+	defer root.Close()
+	content, err := root.ReadFile(rel)
+	return string(content), err
 }
 
 func (f *FileTool) Write(path string, content string) error {
-	fullPath, err := resolvePath(f.BasePath, path)
+	return f.write(context.Background(), path, content)
+}
+
+func (f *FileTool) write(ctx context.Context, path, content string) error {
+	root, rel, err := openWorkspacePath(ctx, f.Name(), f.BasePath, path, true)
 	if err != nil {
 		return err
 	}
+	defer root.Close()
 
-	// Auto-version SKILL.md files before overwriting
-	if filepath.Base(fullPath) == "SKILL.md" && f.VersionSaveFunc != nil {
-		_ = f.VersionSaveFunc(fullPath) // best-effort; don't fail the write on versioning errors
+	if filepath.Base(path) == "SKILL.md" && f.VersionSaveFunc != nil {
+		_ = f.VersionSaveFunc(root, rel)
 	}
-
-	if f.BasePath == "" {
-		dir := filepath.Dir(fullPath)
-		if err := os.MkdirAll(dir, 0755); err != nil {
-			return err
-		}
-		return os.WriteFile(fullPath, []byte(content), 0644)
-	}
-	// Write through os.Root so a symlink inside the workspace cannot redirect
-	// the directory creation or the write outside it.
-	return writeFileInRoot(f.BasePath, fullPath, []byte(content), 0755, 0644)
+	return writeRootFile(root, rel, []byte(content))
 }
 
 // resolvePath resolves a path against the workspace root with traversal protection.
@@ -321,12 +316,12 @@ func (f *FileTool) Execute(ctx context.Context, args ...string) (string, error) 
 
 	switch operation {
 	case "read":
-		return f.Read(path)
+		return f.read(ctx, path)
 	case "write":
 		if len(args) < 3 {
 			return "", fmt.Errorf("content required for write")
 		}
-		return "", f.Write(path, strings.Join(args[2:], " "))
+		return "", f.write(ctx, path, strings.Join(args[2:], " "))
 	default:
 		return "", fmt.Errorf("unknown operation: %s", operation)
 	}
@@ -592,9 +587,9 @@ type ToolsConfig struct {
 	SessionTranscriptsDB *sql.DB                     // sqlite DB providing access to session_messages_v2
 	PatternStore         recommend.PatternStore
 	EmergencyStop        EmergencyStopProvider
-	AIClient             ai.Client               // used by frontend_verify for LLM-based visual comparison
-	SkillVersionSaveFunc func(path string) error // optional: called before SKILL.md is written or patched
-	ImageGen             ImageGenSettings        // native image_gen defaults (model/size/quality)
+	AIClient             ai.Client                              // used by frontend_verify for LLM-based visual comparison
+	SkillVersionSaveFunc func(root *os.Root, path string) error // optional: called before SKILL.md is written or patched
+	ImageGen             ImageGenSettings                       // native image_gen defaults (model/size/quality)
 }
 
 // LoadFromConfig loads tools from TOOLS.md

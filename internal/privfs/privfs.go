@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path/filepath"
+	"strconv"
 )
 
 // DirMode and FileMode are the modes for bot-private directories and files.
@@ -55,12 +57,44 @@ func CheckDir(path string) error {
 	return nil
 }
 
-// TightenFile sets an existing file to owner-only (0600). Missing files are
-// ignored, so callers can pass optional paths such as SQLite sidecars.
+// UserTempPath names a directory under the system temp directory for the
+// effective user. Call EnsureDir before writing to it.
+func UserTempPath(name string) string {
+	return filepath.Join(os.TempDir(), name+"-"+strconv.Itoa(os.Geteuid()))
+}
+
+// TightenFile restricts an owned regular file with group/other access to 0600.
+// Missing files, symlinks and files owned by another user are skipped.
 func TightenFile(path string) error {
-	err := os.Chmod(path, FileMode)
-	if err != nil && os.IsNotExist(err) {
+	info, err := os.Lstat(path)
+	if os.IsNotExist(err) {
 		return nil
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	if !needsTightening(info) {
+		return nil
+	}
+
+	f, err := openForModeChange(path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	current, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(info, current) || !needsTightening(current) {
+		return nil
+	}
+	return f.Chmod(FileMode)
+}
+
+func needsTightening(info fs.FileInfo) bool {
+	return info.Mode().IsRegular() && info.Mode().Perm()&0o077 != 0 && ownedByCurrentUser(info)
 }

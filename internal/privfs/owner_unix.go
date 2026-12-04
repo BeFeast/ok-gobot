@@ -13,5 +13,9 @@ func ownedByCurrentUser(info fs.FileInfo) bool {
 	if !ok {
 		return false
 	}
-	return int(st.Uid) == os.Getuid()
+	return int(st.Uid) == os.Geteuid()
+}
+
+func openForModeChange(path string) (*os.File, error) {
+	return os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 }
