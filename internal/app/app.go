@@ -580,9 +580,9 @@ func (a *App) Start(ctx context.Context) error {
 		a.scheduler.SetRoleAgentSubmitter(a.bot.RoleAgentSubmitter())
 		a.scheduler.SetArtifactRoots(a.config.Artifacts.Roots)
 		a.scheduler.SetWorkerSelector(workerSelector)
-		// Scheduled role runs get host-command tools only in the
-		// operator's private chat, like interactive turns.
-		a.scheduler.SetExecAllowedForChat(a.bot.OperatorChat)
+		// Scheduled exec rows and role runs may run host commands only
+		// for the operator's chat, like interactive turns.
+		a.scheduler.SetExecAllowedForChat(a.bot.ScheduledOperatorChat)
 	}
 
 	// Wire Active Memory pre-reply recall (DM-only, opt-in).

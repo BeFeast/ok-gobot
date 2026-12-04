@@ -48,8 +48,9 @@ type Scheduler struct {
 	native             map[string][]cron.EntryID // in-memory entries by owner group
 	mu                 sync.RWMutex
 	running            bool
-	// execAllowedForChat reports whether runs fired for a job of this chat
-	// may use host-command tools. Nil denies.
+	// execAllowedForChat reports whether a job of this chat may run host
+	// commands: exec rows fire and role runs get host-command tools only
+	// when it returns true. Nil denies.
 	execAllowedForChat func(chatID int64) bool
 }
 
@@ -144,9 +145,9 @@ func (s *Scheduler) SetRoleAgentSubmitter(sub rolejob.AgentSubmitter) {
 	s.mu.Unlock()
 }
 
-// SetExecAllowedForChat wires the rule that decides whether scheduled role
-// runs of a chat get host-command tools: the operator's private chat only.
-// Nil (the default) denies them everywhere.
+// SetExecAllowedForChat wires the rule that decides whether a chat's jobs may
+// run host commands: exec rows fire and role runs get host-command tools only
+// for chats it accepts. Nil (the default) denies everywhere.
 func (s *Scheduler) SetExecAllowedForChat(fn func(chatID int64) bool) {
 	s.mu.Lock()
 	s.execAllowedForChat = fn
@@ -261,6 +262,13 @@ func (s *Scheduler) scheduleJob(job storage.CronJob) error {
 	}
 
 	entryID, err := s.cron.AddFunc(job.Expression, func() {
+		// Rows of type exec run a shell command. They may have been stored
+		// before the operator-only rule existed, so check at every fire,
+		// on both the durable and the legacy path.
+		if jobCopy.Type == "exec" && !s.execAllowed(jobCopy.ChatID) {
+			log.Printf("cron job %d (exec) skipped: exec jobs run only for the operator's chat", jobCopy.ID)
+			return
+		}
 		log.Printf("Executing cron job %d (type=%s): %s", jobCopy.ID, jobCopy.Type, jobCopy.Task)
 
 		if s.jobService != nil {

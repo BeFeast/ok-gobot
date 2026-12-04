@@ -168,67 +168,62 @@ func TestExecAllowedContextRoundTrip(t *testing.T) {
 	}
 }
 
-// toolListRecordingClient answers every request with a plain text reply and
-// records the tool names offered to the model.
-type toolListRecordingClient struct {
-	mu    sync.Mutex
-	seen  [][]string
-	reply string
+// parentWorkerClient drives a parent run that calls spawn_worker once, and
+// records the tools offered to the worker run that tool starts.
+type parentWorkerClient struct {
+	mu          sync.Mutex
+	workerTools []string
 }
 
-func (c *toolListRecordingClient) Complete(context.Context, []ai.Message) (string, error) {
-	return c.reply, nil
+func (c *parentWorkerClient) Complete(context.Context, []ai.Message) (string, error) {
+	return "", nil
 }
 
-func (c *toolListRecordingClient) CompleteWithTools(_ context.Context, _ []ai.ChatMessage, defs []ai.ToolDefinition) (*ai.ChatCompletionResponse, error) {
-	names := make([]string, 0, len(defs))
-	for _, d := range defs {
-		names = append(names, d.Function.Name)
+func (c *parentWorkerClient) CompleteWithTools(_ context.Context, messages []ai.ChatMessage, defs []ai.ToolDefinition) (*ai.ChatCompletionResponse, error) {
+	last := messages[len(messages)-1]
+	switch {
+	case last.Role == ai.RoleUser && strings.Contains(last.Content, "worker task"):
+		names := make([]string, 0, len(defs))
+		for _, d := range defs {
+			names = append(names, d.Function.Name)
+		}
+		c.mu.Lock()
+		c.workerTools = names
+		c.mu.Unlock()
+		return timeoutAITextResponse("worker done"), nil
+	case last.Role == ai.RoleUser:
+		return timeoutAIToolCallResponse("spawn_worker", `{}`), nil
+	default:
+		return timeoutAITextResponse("parent done"), nil
 	}
-	c.mu.Lock()
-	c.seen = append(c.seen, names)
-	c.mu.Unlock()
-	return timeoutAITextResponse(c.reply), nil
 }
 
-func (c *toolListRecordingClient) lastOffered() []string {
+func (c *parentWorkerClient) offeredToWorker(name string) (offeredTool, ran bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if len(c.seen) == 0 {
-		return nil
+	if c.workerTools == nil {
+		return false, false
 	}
-	return c.seen[len(c.seen)-1]
-}
-
-func offered(names []string, name string) bool {
-	for _, n := range names {
+	for _, n := range c.workerTools {
 		if n == name {
-			return true
+			return true, true
 		}
 	}
-	return false
+	return false, true
+}
+
+// spawnWorkerTool starts a worker the way host_task and browser_task do:
+// SubmitAndWait under the tool call's context.
+type spawnWorkerTool struct{ hub *RuntimeHub }
+
+func (t *spawnWorkerTool) Name() string                      { return "spawn_worker" }
+func (t *spawnWorkerTool) Description() string               { return "start a worker" }
+func (t *spawnWorkerTool) GetSchema() map[string]interface{} { return nil }
+func (t *spawnWorkerTool) Execute(ctx context.Context, _ ...string) (string, error) {
+	return t.hub.SubmitAndWait(ctx, 123, "worker task", delegation.Job{})
 }
 
 func TestRuntimeHub_WorkersInheritExecAllowedFromParentRun(t *testing.T) {
-	client := &toolListRecordingClient{reply: "done"}
-	registry := tools.NewRegistry()
-	registry.Register(&resolverDangerousTool{name: "local"})
-	registry.Register(&resolverDangerousTool{name: "web_fetch"})
-	resolver := &RunResolver{
-		Store: &stubStore{},
-		AIConfig: AIResolverConfig{
-			Provider:      "test",
-			Model:         "test-model",
-			DefaultClient: client,
-			ModelAliases:  map[string]string{},
-		},
-		DefaultPersonality: &Personality{Files: map[string]string{"IDENTITY.md": "Test Bot"}},
-		ToolRegistry:       registry,
-	}
-	hub := NewRuntimeHub(resolver)
-
-	// A host_task/browser_task tool call runs under the parent's run context:
-	// the worker it starts gets exactly the parent's permission.
 	for _, tc := range []struct {
 		name   string
 		parent bool
@@ -236,20 +231,63 @@ func TestRuntimeHub_WorkersInheritExecAllowedFromParentRun(t *testing.T) {
 		{name: "operator run starts a worker", parent: true},
 		{name: "non-operator run starts a worker", parent: false},
 	} {
-		ctx := WithExecAllowed(context.Background(), tc.parent)
-		if _, err := hub.SubmitAndWait(ctx, 123, "do the thing", delegation.Job{}); err != nil {
-			t.Fatalf("%s: SubmitAndWait: %v", tc.name, err)
-		}
-		if got := offered(client.lastOffered(), "local"); got != tc.parent {
-			t.Fatalf("%s: worker offered local = %v, want %v (tools %v)", tc.name, got, tc.parent, client.lastOffered())
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			client := &parentWorkerClient{}
+			spawner := &spawnWorkerTool{}
+			registry := tools.NewRegistry()
+			registry.Register(&resolverDangerousTool{name: "local"})
+			registry.Register(spawner)
+			resolver := &RunResolver{
+				Store: &stubStore{},
+				AIConfig: AIResolverConfig{
+					Provider:      "test",
+					Model:         "test-model",
+					DefaultClient: client,
+					ModelAliases:  map[string]string{},
+				},
+				DefaultPersonality: &Personality{Files: map[string]string{"IDENTITY.md": "Test Bot"}},
+				ToolRegistry:       registry,
+			}
+			hub := NewRuntimeHub(resolver)
+			spawner.hub = hub
+
+			events := hub.Submit(RunRequest{
+				SessionKey:  "dm:123",
+				ChatID:      123,
+				Content:     "parent task",
+				Context:     context.Background(),
+				ExecAllowed: tc.parent,
+			})
+			for ev := range events {
+				if ev.Type == RunEventError {
+					t.Fatalf("parent run failed: %v", ev.Err)
+				}
+			}
+
+			got, ran := client.offeredToWorker("local")
+			if !ran {
+				t.Fatal("the parent run did not start a worker")
+			}
+			if got != tc.parent {
+				t.Fatalf("worker offered local = %v, want %v (parent ExecAllowed=%v)", got, tc.parent, tc.parent)
+			}
+		})
 	}
 
-	// A context that never passed through a run grants nothing.
-	if _, err := hub.SubmitAndWait(context.Background(), 123, "do the thing", delegation.Job{}); err != nil {
+	// A context that never went through a run grants nothing.
+	client := &parentWorkerClient{}
+	registry := tools.NewRegistry()
+	registry.Register(&resolverDangerousTool{name: "local"})
+	hub := NewRuntimeHub(&RunResolver{
+		Store:              &stubStore{},
+		AIConfig:           AIResolverConfig{Provider: "test", Model: "test-model", DefaultClient: client, ModelAliases: map[string]string{}},
+		DefaultPersonality: &Personality{Files: map[string]string{"IDENTITY.md": "Test Bot"}},
+		ToolRegistry:       registry,
+	})
+	if _, err := hub.SubmitAndWait(context.Background(), 123, "worker task", delegation.Job{}); err != nil {
 		t.Fatalf("SubmitAndWait: %v", err)
 	}
-	if offered(client.lastOffered(), "local") {
-		t.Fatalf("worker without a parent permission was offered local (tools %v)", client.lastOffered())
+	if got, ran := client.offeredToWorker("local"); !ran || got {
+		t.Fatalf("worker without a parent permission: offered local = %v (ran=%v)", got, ran)
 	}
 }

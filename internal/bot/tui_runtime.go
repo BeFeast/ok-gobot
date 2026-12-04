@@ -79,10 +79,10 @@ func (b *Bot) RunCronTask(ctx context.Context, chatID int64, task string, budget
 		Context:     ctx,
 		Job:         budget,
 		MemoryScope: b.memoryRecallContext(chatID, 0, "", subKey),
-		// A scheduled job has no sender: only jobs of the operator's private
-		// chat get host-command tools, so a job created elsewhere cannot
-		// gain them when it fires.
-		ExecAllowed: b.OperatorChat(chatID),
+		// A scheduled job has no sender: only jobs of the operator's chat
+		// get host-command tools, so a job created elsewhere cannot gain
+		// them when it fires.
+		ExecAllowed: b.ScheduledOperatorChat(chatID),
 	})
 
 	for ev := range events {

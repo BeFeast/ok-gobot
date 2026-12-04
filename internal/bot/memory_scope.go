@@ -71,9 +71,30 @@ func (b *Bot) operatorPrivateChat(userID int64, chatType string) bool {
 
 // OperatorChat reports whether chatID is the operator's private chat with the
 // bot. A Telegram private chat has the user's ID, so this is chatID ==
-// admin_id. Scheduled runs use it: they have no sender of their own.
+// admin_id.
 func (b *Bot) OperatorChat(chatID int64) bool {
 	return b.adminID != 0 && chatID == b.adminID
+}
+
+// ScheduledOperatorChat reports whether a stored job of chatID runs with the
+// operator's authority. Scheduled jobs have no sender, so the job's chat
+// decides: the operator's private chat, or chat 0, whose rows only the
+// operator console (TUI) creates; Telegram chats never have ID 0.
+func (b *Bot) ScheduledOperatorChat(chatID int64) bool {
+	return chatID == 0 || b.OperatorChat(chatID)
+}
+
+// turnSenderID returns the Telegram user behind a turn. Queued turns
+// (collect/steer drains) carry no message; in a private chat the only human
+// sender is the chat's own user, whose ID is the chat ID.
+func turnSenderID(msg *telebot.Message, chat *telebot.Chat) int64 {
+	if id := senderIDFromMessage(msg); id != 0 {
+		return id
+	}
+	if chat != nil && chat.Type == telebot.ChatPrivate {
+		return chat.ID
+	}
+	return 0
 }
 
 func senderIDFromMessage(msg *telebot.Message) int64 {

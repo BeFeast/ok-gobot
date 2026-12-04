@@ -102,3 +102,38 @@ func TestOperatorPrivateChat(t *testing.T) {
 		t.Error("no admin_id configured: chat 0 must not count as the operator's")
 	}
 }
+
+func TestTurnSenderIDForQueuedTurns(t *testing.T) {
+	private := &telebot.Chat{ID: 42, Type: telebot.ChatPrivate}
+	group := &telebot.Chat{ID: -100777, Type: telebot.ChatGroup}
+
+	if got := turnSenderID(&telebot.Message{Sender: &telebot.User{ID: 42}}, private); got != 42 {
+		t.Fatalf("live private turn sender = %d, want 42", got)
+	}
+	// collect/steer drains carry no message: in a private chat the chat's
+	// own user is the sender, so the operator keeps their tools.
+	if got := turnSenderID(nil, private); got != 42 {
+		t.Fatalf("queued private turn sender = %d, want the chat's user 42", got)
+	}
+	// A queued group turn has no single sender and stays non-operator.
+	if got := turnSenderID(nil, group); got != 0 {
+		t.Fatalf("queued group turn sender = %d, want 0", got)
+	}
+	b := &Bot{adminID: 42}
+	if !b.operatorPrivateChat(turnSenderID(nil, private), string(private.Type)) {
+		t.Fatal("queued turn in the admin's private chat lost operator access")
+	}
+}
+
+func TestScheduledOperatorChat(t *testing.T) {
+	b := &Bot{adminID: 42}
+	if !b.ScheduledOperatorChat(42) {
+		t.Error("job of the admin's private chat must run as the operator")
+	}
+	if !b.ScheduledOperatorChat(0) {
+		t.Error("chat 0 rows come from the operator console and must run as the operator")
+	}
+	if b.ScheduledOperatorChat(7) || b.ScheduledOperatorChat(-100777) {
+		t.Error("jobs of other chats must not run as the operator")
+	}
+}
