@@ -23,6 +23,17 @@ func TestCanonicalSchemaTablesCreated(t *testing.T) {
 	}
 }
 
+func TestWritableStoreSerializesSQLiteConnections(t *testing.T) {
+	t.Parallel()
+
+	store := newTestStore(t)
+	defer store.Close() //nolint:errcheck
+
+	if maxConns := store.DB().Stats().MaxOpenConnections; maxConns != 1 {
+		t.Fatalf("maximum open connections = %d, want 1", maxConns)
+	}
+}
+
 func TestOpenReadOnlyRequiresExistingDatabase(t *testing.T) {
 	t.Parallel()
 
