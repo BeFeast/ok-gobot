@@ -102,7 +102,10 @@ func TestLocalApprovalSendFailure(t *testing.T) {
 }
 
 func TestTelegramLocalApproval(t *testing.T) {
-	const requesterID, adminID, strangerID = 71, 72, 73
+	// Host-command tools such as local exist only for the operator (admin_id)
+	// in a private chat, so the requester of a local command is the admin.
+	const requesterID, strangerID = 71, 73
+	const adminID = requesterID
 	const requestText = "run the local tool"
 	const command = "printf '%s\\n' 'git add . `_*<>&' >> marker; printf '%s%s' ex ecuted"
 	for _, tc := range []struct {
