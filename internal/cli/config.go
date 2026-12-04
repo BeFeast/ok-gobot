@@ -100,46 +100,29 @@ func newConfigSetCommand(cfg *config.Config) *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			key := args[0]
 			value := args[1]
+			edits := []config.Edit{{Key: key, Value: value}}
 
-			// Simple key-value setting
 			switch key {
-			case "telegram.token":
-				cfg.Telegram.Token = value
-			case "ai.provider":
-				cfg.AI.Provider = value
-			case "ai.api_key":
-				cfg.AI.APIKey = value
-			case "ai.model":
-				cfg.AI.Model = value
-			case "ai.base_url":
-				cfg.AI.BaseURL = value
-			case "ai.chatgpt.auth_file":
-				cfg.AI.ChatGPT.AuthFile = value
-			case "ai.chatgpt.codex_home":
-				cfg.AI.ChatGPT.CodexHome = value
-			case "ai.chatgpt.binary_path":
-				cfg.AI.ChatGPT.BinaryPath = value
-			case "soul_path":
-				cfg.SoulPath = value
+			case "telegram.token", "ai.provider", "ai.api_key", "ai.model", "ai.base_url",
+				"ai.chatgpt.auth_file", "ai.chatgpt.codex_home", "ai.chatgpt.binary_path",
+				"soul_path", "log_level":
 			case "skills.trust_workspace_scripts":
 				enabled, err := strconv.ParseBool(value)
 				if err != nil {
 					return fmt.Errorf("invalid boolean value for %s: %w", key, err)
 				}
-				cfg.Skills.TrustWorkspaceScripts = enabled
-			case "log_level":
-				cfg.LogLevel = value
+				edits[0].Value = enabled
 			// Legacy support
 			case "openai.api_key":
-				cfg.AI.APIKey = value
-				cfg.AI.Provider = "openai"
+				edits[0].Key = "ai.api_key"
+				edits = append(edits, config.Edit{Key: "ai.provider", Value: "openai"})
 			case "openai.model":
-				cfg.AI.Model = value
+				edits[0].Key = "ai.model"
 			default:
 				return fmt.Errorf("unknown config key: %s", key)
 			}
 
-			if err := cfg.Save(); err != nil {
+			if err := cfg.Save(edits...); err != nil {
 				return fmt.Errorf("failed to save config: %w", err)
 			}
 

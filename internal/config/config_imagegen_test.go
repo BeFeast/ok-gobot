@@ -20,7 +20,11 @@ func TestSavePersistsImageGenConfig(t *testing.T) {
 			Quality: "high",
 		},
 	}
-	if err := cfg.Save(); err != nil {
+	if err := cfg.Save(
+		Edit{Key: "image_gen.model", Value: cfg.ImageGen.Model},
+		Edit{Key: "image_gen.size", Value: cfg.ImageGen.Size},
+		Edit{Key: "image_gen.quality", Value: cfg.ImageGen.Quality},
+	); err != nil {
 		t.Fatalf("Save() error = %v", err)
 	}
 	loaded, err := LoadFrom(configPath)

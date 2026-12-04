@@ -49,7 +49,7 @@ tessera:
 	if !filepath.IsAbs(c.Tessera.TokenFile) {
 		t.Fatal("path not expanded")
 	}
-	if err = c.Save(); err != nil {
+	if err = c.Save(Edit{Key: "log_level", Value: "debug"}); err != nil {
 		t.Fatal(err)
 	}
 	restored, err := LoadFrom(file)

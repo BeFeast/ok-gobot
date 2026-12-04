@@ -101,12 +101,7 @@ func newAuthAnthropicLoginCommand(cfg *config.Config) *cobra.Command {
 				cfg.ConfigPath = configPath
 			}
 
-			cfg.AI.Provider = "anthropic"
-			cfg.AI.APIKey = "oauth:" + creds.AccessToken
-			if strings.TrimSpace(cfg.AI.Model) == "" {
-				cfg.AI.Model = "claude-sonnet-4-5-20250929"
-			}
-			if err := cfg.Save(); err != nil {
+			if err := saveAnthropicLogin(cfg); err != nil {
 				return fmt.Errorf("failed to save config: %w", err)
 			}
 
@@ -116,6 +111,25 @@ func newAuthAnthropicLoginCommand(cfg *config.Config) *cobra.Command {
 			return nil
 		},
 	}
+}
+
+func saveAnthropicLogin(cfg *config.Config) error {
+	target := cfg
+	if cfg.ConfigPath == "" {
+		path, err := defaultConfigPath()
+		if err != nil {
+			return fmt.Errorf("resolve config path: %w", err)
+		}
+		target = &config.Config{ConfigPath: path}
+	}
+	edits := []config.Edit{
+		{Key: "ai.provider", Value: "anthropic"},
+		{Key: "ai.api_key", Value: "", OnlyIfPrefix: "oauth:"},
+	}
+	if strings.TrimSpace(cfg.AI.Model) == "" {
+		edits = append(edits, config.Edit{Key: "ai.model", Value: "claude-sonnet-4-5-20250929"})
+	}
+	return target.Save(edits...)
 }
 
 func newAuthAnthropicStatusCommand(cfg *config.Config) *cobra.Command {
@@ -170,13 +184,9 @@ func newAuthAnthropicLogoutCommand(cfg *config.Config) *cobra.Command {
 			if err := ai.DeleteAnthropicOAuthCredentials(storePath); err != nil {
 				return err
 			}
-
-			if cfg.AI.Provider == "anthropic" && strings.HasPrefix(strings.TrimSpace(cfg.AI.APIKey), "oauth:") {
-				cfg.AI.APIKey = ""
-				if cfg.ConfigPath != "" {
-					if err := cfg.Save(); err != nil {
-						return fmt.Errorf("removed credentials but failed to save config: %w", err)
-					}
+			if cfg.ConfigPath != "" {
+				if err := cfg.Save(config.Edit{Key: "ai.api_key", Value: "", OnlyIfPrefix: "oauth:"}); err != nil {
+					cmd.PrintErrf("Warning: could not clear legacy Anthropic OAuth key from config: %v\n", err)
 				}
 			}
 
