@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"syscall"
 	"unicode/utf8"
 
 	"gopkg.in/yaml.v3"
@@ -24,60 +25,170 @@ type Edit struct {
 
 // Save applies only the requested edits; it never persists the loaded Config.
 func (config *Config) Save(edits ...Edit) error {
+	if len(edits) == 0 {
+		return errors.New("no config edits provided")
+	}
 	path := config.ConfigPath
 	if path == "" {
 		return errors.New("no config file path set")
 	}
-	if filepath.Base(path) == filepath.Base(LastGoodPath(path)) {
-		return errors.New("cannot save a last-good config snapshot; repair the primary config file first")
-	}
-	switch strings.ToLower(filepath.Ext(path)) {
-	case ".yaml", ".yml":
-	default:
-		return errors.New("config edits require a YAML file (.yaml or .yml)")
-	}
-
 	info, err := os.Lstat(path)
 	if err == nil && info.Mode()&os.ModeSymlink != 0 {
 		path, err = filepath.EvalSymlinks(path)
 		if err != nil {
 			return fmt.Errorf("resolve config symlink: %w", err)
 		}
-		if filepath.Base(path) == filepath.Base(LastGoodPath(path)) {
-			return errors.New("cannot save a last-good config snapshot; repair the primary config file first")
-		}
-		info, err = os.Stat(path)
-	}
-	mode := os.FileMode(0o600)
-	var original []byte
-	switch {
-	case errors.Is(err, os.ErrNotExist):
-	case err != nil:
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
-	default:
-		if !info.Mode().IsRegular() {
-			return errors.New("config must be a regular file")
-		}
-		mode = info.Mode().Perm()
-		original, err = os.ReadFile(path)
-		if err != nil {
+	}
+	if conditionalOnly(edits) {
+		applicable, err := conditionalEditsApply(path, edits)
+		if err != nil || !applicable {
 			return err
 		}
+	}
+	if filepath.Base(config.ConfigPath) == filepath.Base(LastGoodPath(config.ConfigPath)) || filepath.Base(path) == filepath.Base(LastGoodPath(path)) {
+		return errors.New("cannot save a last-good config snapshot; repair the primary config file first")
+	}
+	switch strings.ToLower(filepath.Ext(config.ConfigPath)) {
+	case ".yaml", ".yml":
+	default:
+		return errors.New("config edits require a YAML file (.yaml or .yml)")
+	}
+
+	lock, err := lockConfigFile(path)
+	if err != nil {
+		return fmt.Errorf("lock config for edit: %w", err)
+	}
+	defer lock.Close()
+
+	original, info, err := readConfigForEdit(path)
+	if err != nil {
+		return err
 	}
 	updated, err := editYAML(original, edits)
 	if err != nil || bytes.Equal(original, updated) {
 		return err
 	}
-	return replaceConfigFile(path, mode, bytes.NewReader(updated))
+	return replaceConfigFile(path, info, bytes.NewReader(updated))
+}
+
+func readConfigForEdit(path string) ([]byte, os.FileInfo, error) {
+	info, err := os.Lstat(path)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return nil, nil, nil
+	case err != nil:
+		return nil, nil, err
+	case !info.Mode().IsRegular():
+		return nil, nil, errors.New("config must be a regular file")
+	}
+	data, err := os.ReadFile(path)
+	return data, info, err
+}
+
+func conditionalOnly(edits []Edit) bool {
+	for _, edit := range edits {
+		if edit.OnlyIfPrefix == "" {
+			return false
+		}
+	}
+	return true
+}
+
+func conditionalEditsApply(path string, edits []Edit) (bool, error) {
+	data, _, err := readConfigForEdit(path)
+	if err != nil {
+		return false, err
+	}
+	document, err := decodeFirstYAML(yaml.NewDecoder(bytes.NewReader(data)))
+	if err != nil {
+		return false, fmt.Errorf("read YAML config: %w", err)
+	}
+	for _, edit := range edits {
+		matches, err := matchesEditPrefix(document, edit)
+		if err != nil || matches {
+			return matches, err
+		}
+	}
+	return false, nil
+}
+
+func matchesEditPrefix(document *yaml.Node, edit Edit) (bool, error) {
+	var contents map[string]any
+	if err := document.Decode(&contents); err != nil {
+		return false, fmt.Errorf("read existing value of %s: %w", edit.Key, err)
+	}
+	var value any = contents
+	for _, part := range strings.Split(edit.Key, ".") {
+		mapping, _ := value.(map[string]any)
+		value = nil
+		found := false
+		for key, entry := range mapping {
+			if strings.EqualFold(key, part) {
+				if found {
+					return false, fmt.Errorf("ambiguous YAML config key %s", edit.Key)
+				}
+				value, found = entry, true
+			}
+		}
+	}
+	text, _ := value.(string)
+	return strings.HasPrefix(strings.TrimSpace(text), edit.OnlyIfPrefix), nil
+}
+
+func lockConfigFile(path string) (*os.File, error) {
+	path += ".lock"
+	const flags = os.O_RDONLY | syscall.O_NOFOLLOW | syscall.O_NONBLOCK
+	for {
+		lock, err := os.OpenFile(path, flags, 0)
+		if errors.Is(err, os.ErrNotExist) {
+			lock, err = os.OpenFile(path, flags|os.O_CREATE|os.O_EXCL, 0o644)
+			if errors.Is(err, os.ErrExist) {
+				continue
+			}
+			if err == nil {
+				err = lock.Chmod(0o644)
+			}
+		}
+		if err == nil {
+			var info os.FileInfo
+			info, err = lock.Stat()
+			if err == nil && !info.Mode().IsRegular() {
+				err = errors.New("config lock must be a regular file")
+			}
+		}
+		if err == nil {
+			for {
+				err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX)
+				if !errors.Is(err, syscall.EINTR) {
+					break
+				}
+			}
+		}
+		if err != nil {
+			if lock != nil {
+				lock.Close()
+			}
+			return nil, err
+		}
+		return lock, nil
+	}
+}
+
+func decodeFirstYAML(decoder *yaml.Decoder) (*yaml.Node, error) {
+	document := &yaml.Node{}
+	if err := decoder.Decode(document); err != nil && !errors.Is(err, io.EOF) {
+		return nil, err
+	}
+	return document, nil
 }
 
 func decodeYAML(data []byte) (*yaml.Node, error) {
 	decoder := yaml.NewDecoder(bytes.NewReader(data))
-	document := &yaml.Node{}
-	if err := decoder.Decode(document); errors.Is(err, io.EOF) {
-		return document, nil
-	} else if err != nil {
-		return nil, err
+	document, err := decodeFirstYAML(decoder)
+	if err != nil || len(document.Content) == 0 {
+		return document, err
 	}
 	if err := decoder.Decode(&yaml.Node{}); !errors.Is(err, io.EOF) {
 		return nil, errors.New("config must contain exactly one YAML document")
@@ -103,23 +214,11 @@ func editYAML(original []byte, edits []Edit) ([]byte, error) {
 	for _, edit := range edits {
 		parts := strings.Split(edit.Key, ".")
 		if edit.OnlyIfPrefix != "" {
-			var contents map[string]any
-			if err := document.Decode(&contents); err != nil {
-				return nil, fmt.Errorf("read existing value of %s: %w", edit.Key, err)
+			matches, err := matchesEditPrefix(document, edit)
+			if err != nil {
+				return nil, err
 			}
-			var value any = contents
-			for _, part := range parts {
-				mapping, _ := value.(map[string]any)
-				value = nil
-				for key, entry := range mapping {
-					if strings.EqualFold(key, part) {
-						value = entry
-						break
-					}
-				}
-			}
-			text, _ := value.(string)
-			if !strings.HasPrefix(strings.TrimSpace(text), edit.OnlyIfPrefix) {
+			if !matches {
 				continue
 			}
 		}
@@ -169,7 +268,7 @@ func editYAML(original []byte, edits []Edit) ([]byte, error) {
 	}
 	if exact {
 		candidate := []byte(strings.Join(lines, "\n"))
-		if roundTrip, err := decodeYAML(candidate); err == nil && sameYAML(document, roundTrip) {
+		if roundTrip, err := decodeYAML(candidate); err == nil && sameYAML(document, roundTrip) && reflect.DeepEqual(yamlComments(document), yamlComments(roundTrip)) {
 			return candidate, nil
 		}
 	}
@@ -276,7 +375,7 @@ func yamlComments(root *yaml.Node) map[string]int {
 	return comments
 }
 
-func replaceConfigFile(path string, mode os.FileMode, source io.Reader) error {
+func replaceConfigFile(path string, original os.FileInfo, source io.Reader) error {
 	directory, err := os.Open(filepath.Dir(path))
 	if err != nil {
 		return err
@@ -292,6 +391,13 @@ func replaceConfigFile(path string, mode os.FileMode, source io.Reader) error {
 	if _, err := io.Copy(temp, source); err != nil {
 		return err
 	}
+	mode := os.FileMode(0o600)
+	if original != nil {
+		mode = original.Mode().Perm()
+		if err := preserveConfigOwner(temp, original); err != nil {
+			return err
+		}
+	}
 	if err := temp.Chmod(mode); err != nil {
 		return err
 	}
@@ -306,6 +412,22 @@ func replaceConfigFile(path string, mode os.FileMode, source io.Reader) error {
 	}
 	if err := directory.Sync(); err != nil {
 		return fmt.Errorf("config replaced, but could not sync its directory: %w", err)
+	}
+	return nil
+}
+
+func preserveConfigOwner(temp *os.File, original os.FileInfo) error {
+	info, err := temp.Stat()
+	if err != nil {
+		return err
+	}
+	want := original.Sys().(*syscall.Stat_t)
+	current := info.Sys().(*syscall.Stat_t)
+	if want.Uid == current.Uid && want.Gid == current.Gid {
+		return nil
+	}
+	if err := temp.Chown(int(want.Uid), int(want.Gid)); err != nil {
+		return fmt.Errorf("cannot preserve config ownership (uid %d, gid %d): %w", want.Uid, want.Gid, err)
 	}
 	return nil
 }

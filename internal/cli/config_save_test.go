@@ -114,12 +114,11 @@ log_level: "info" # Keep this comment.
 		t.Fatal(err)
 	}
 	want = strings.Replace(want, `provider: "openrouter"`, `provider: "anthropic"`, 1)
-	want = strings.Replace(want, `api_key: "example-file-key"`, `api_key: ""`, 1)
 	assertConfigBytes(t, path, []byte(want))
 	before.AI.Provider = "anthropic"
 	assertConfigUnchanged(t, path, before)
 
-	legacy := strings.Replace(want, `api_key: ""`, `api_key: "oauth:example-old-access"`, 1)
+	legacy := strings.Replace(want, `api_key: "example-file-key"`, `api_key: "oauth:example-old-access"`, 1)
 	if err := os.WriteFile(path, []byte(legacy), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -128,6 +127,7 @@ log_level: "info" # Keep this comment.
 		t.Fatal(err)
 	}
 	executeConfigCommand(t, newAuthAnthropicLogoutCommand(legacyConfig))
+	want = strings.Replace(want, `api_key: "example-file-key"`, `api_key: ""`, 1)
 	assertConfigBytes(t, path, []byte(want))
 	assertConfigUnchanged(t, path, before)
 	store, err := ai.DefaultAnthropicOAuthStorePath()
@@ -136,6 +136,71 @@ log_level: "info" # Keep this comment.
 	}
 	if _, err := os.Stat(store); !os.IsNotExist(err) {
 		t.Fatalf("credential store was not removed: %v", err)
+	}
+}
+
+func TestAnthropicLoginOnlyClearsOnDiskLegacyKey(t *testing.T) {
+	t.Setenv("OKGOBOT_AI_API_KEY", "example-env-key")
+	for _, test := range []struct{ name, key, wantKey string }{
+		{"absent", "", ""},
+		{"non-OAuth", "    api_key: example-file-key\n", "    api_key: example-file-key\n"},
+		{"legacy OAuth", "    api_key: 'oauth:example-legacy-key'\n", "    api_key: ''\n"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			const original = "ai:\n    provider: openrouter  # Keep the layout.\n    model: example-model\n"
+			path := writeConfigFixture(t, []byte(original+test.key))
+			cfg := loadConfigFixture(t, path)
+			if cfg.AI.APIKey != "example-env-key" {
+				t.Fatal("fixture did not load the environment override")
+			}
+			if err := saveAnthropicLogin(cfg); err != nil {
+				t.Fatal(err)
+			}
+			want := strings.Replace(original, "openrouter", "anthropic", 1) + test.wantKey
+			assertConfigBytes(t, path, []byte(want))
+		})
+	}
+}
+
+func TestAnthropicLogoutDeletesStoreWithUneditableConfig(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("OKGOBOT_AI_API_KEY", "example-env-key")
+	store, err := ai.DefaultAnthropicOAuthStorePath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct{ name, file, contents, warning string }{
+		{"last-good", "config.last-good.yaml", "ai: {api_key: KEY}\n", "last-good config snapshot"},
+		{"JSON", "config.json", `{"ai":{"api_key":"KEY"}}`, "require a YAML file"},
+		{"multi-document YAML", "config.yaml", "ai: {api_key: KEY}\n---\nextra: true\n", "exactly one YAML document"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			for _, key := range []string{"example-file-key", "oauth:example-legacy-key"} {
+				contents := []byte(strings.Replace(test.contents, "KEY", key, 1))
+				path := filepath.Join(t.TempDir(), test.file)
+				if err := os.WriteFile(path, contents, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := ai.SaveAnthropicOAuthCredentials(store, &ai.AnthropicOAuthCredentials{AccessToken: "example-store-access"}); err != nil {
+					t.Fatal(err)
+				}
+				command := newAuthAnthropicLogoutCommand(loadConfigFixture(t, path))
+				var stderr bytes.Buffer
+				command.SetErr(&stderr)
+				executeConfigCommand(t, command)
+				if _, err := os.Stat(store); !os.IsNotExist(err) {
+					t.Fatalf("credential store was not removed: %v", err)
+				}
+				assertConfigBytes(t, path, contents)
+				if strings.HasPrefix(key, "oauth:") {
+					if !strings.Contains(stderr.String(), "Warning:") || !strings.Contains(stderr.String(), test.warning) {
+						t.Fatalf("expected a config warning, got %q", stderr.String())
+					}
+				} else if stderr.Len() != 0 {
+					t.Fatalf("unexpected warning without a legacy OAuth key: %q", stderr.String())
+				}
+			}
+		})
 	}
 }
 

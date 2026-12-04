@@ -109,7 +109,7 @@ func saveAnthropicLogin(cfg *config.Config) error {
 	}
 	edits := []config.Edit{
 		{Key: "ai.provider", Value: "anthropic"},
-		{Key: "ai.api_key", Value: ""},
+		{Key: "ai.api_key", Value: "", OnlyIfPrefix: "oauth:"},
 	}
 	if strings.TrimSpace(cfg.AI.Model) == "" {
 		edits = append(edits, config.Edit{Key: "ai.model", Value: "claude-sonnet-4-5-20250929"})
@@ -166,13 +166,13 @@ func newAuthAnthropicLogoutCommand(cfg *config.Config) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if cfg.ConfigPath != "" {
-				if err := cfg.Save(config.Edit{Key: "ai.api_key", Value: "", OnlyIfPrefix: "oauth:"}); err != nil {
-					return fmt.Errorf("failed to clear legacy Anthropic OAuth key: %w", err)
-				}
-			}
 			if err := ai.DeleteAnthropicOAuthCredentials(storePath); err != nil {
 				return err
+			}
+			if cfg.ConfigPath != "" {
+				if err := cfg.Save(config.Edit{Key: "ai.api_key", Value: "", OnlyIfPrefix: "oauth:"}); err != nil {
+					cmd.PrintErrf("Warning: could not clear legacy Anthropic OAuth key from config: %v\n", err)
+				}
 			}
 
 			fmt.Printf("✅ Removed Anthropic OAuth credentials (%s)\n", storePath)
