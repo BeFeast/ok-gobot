@@ -2473,14 +2473,22 @@ type SessionMessageV2 struct {
 
 // SaveSessionMessageV2 appends a message to the v2 transcript for sessionKey.
 func (s *Store) SaveSessionMessageV2(sessionKey, role, content, runID string) error {
-	_, err := s.db.Exec(`
+	return saveSessionMessageV2(s.db, sessionKey, role, content, runID)
+}
+
+type sqlExecutor interface {
+	Exec(query string, args ...any) (sql.Result, error)
+}
+
+func saveSessionMessageV2(db sqlExecutor, sessionKey, role, content, runID string) error {
+	_, err := db.Exec(`
 		INSERT INTO session_messages_v2 (session_key, role, content, run_id)
 		VALUES (?, ?, ?, ?)
 	`, sessionKey, role, content, runID)
 	if err != nil {
 		return err
 	}
-	_, err = s.db.Exec(`
+	_, err = db.Exec(`
 		UPDATE sessions_v2 SET message_count = message_count + 1, updated_at = CURRENT_TIMESTAMP
 		WHERE session_key = ?
 	`, sessionKey)

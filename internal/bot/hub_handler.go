@@ -17,6 +17,7 @@ import (
 	"ok-gobot/internal/control"
 	"ok-gobot/internal/logger"
 	"ok-gobot/internal/memory"
+	"ok-gobot/internal/redact"
 	"ok-gobot/internal/tools"
 )
 
@@ -263,6 +264,9 @@ func (b *Bot) processViaHubWithContent(
 
 	// Submit to the hub — the hub owns agent resolution, tool execution,
 	// and run lifecycle. We only provide the inbound envelope.
+	foregroundDone := make(chan struct{})
+	transcriptCommitted := false
+	defer close(foregroundDone)
 	req := agent.RunRequest{
 		SessionKey:   sessionKey,
 		ChatID:       chatID,
@@ -275,6 +279,10 @@ func (b *Bot) processViaHubWithContent(
 		OnToolEvent:  onToolEvent,
 		OnDelta:      onDelta,
 		OnDeltaReset: onDeltaReset,
+		OnBackgroundToolResult: func(toolName, output string, err error) {
+			<-foregroundDone
+			b.deliverBackgroundToolResult(delivery.Chat, sessionKey, transcriptCommitted, toolName, output, err)
+		},
 		OnRunStarted: func(info agent.RunStartInfo) {
 			runInfo = info
 			if b.controlHub == nil {
@@ -496,6 +504,8 @@ func (b *Bot) processViaHubWithContent(
 		// which most providers (Anthropic, etc.) reject as invalid.
 		if err := b.store.SaveSessionMessagePairV2(string(sessionKey), content, result.Message, jobID); err != nil {
 			log.Printf("[bot] failed to persist v2 transcript: %v", err)
+		} else {
+			transcriptCommitted = true
 		}
 	} else {
 		// The reply is synthetic; the question is not. SaveSessionMessagePairV2
@@ -507,12 +517,66 @@ func (b *Bot) processViaHubWithContent(
 		// is the "last good answer" cache.
 		if err := b.store.SaveSessionMessagePairV2(string(sessionKey), content, fallbackTranscriptNote, jobID); err != nil {
 			log.Printf("[bot] failed to persist v2 transcript for fallback response: %v", err)
+		} else {
+			transcriptCommitted = true
 		}
 		log.Printf("[bot] stored the question without the synthetic fallback reply")
 	}
 
 	log.Printf("[bot] session %s processed (agent: %s)", sessionKey, profileName)
 	return nil
+}
+
+const backgroundToolOutboxOrigin = "background_tool"
+
+// A turn without a committed transcript can still notify the user, but must not
+// replay an orphaned tool result to the model.
+func (b *Bot) deliverBackgroundToolResult(chat *telebot.Chat, sessionKey agent.SessionKey, transcriptCommitted bool, toolName, output string, toolErr error) {
+	message := fmt.Sprintf("Background tool %s finished.", toolName)
+	switch {
+	case errors.Is(toolErr, context.Canceled):
+		message = fmt.Sprintf("Background tool %s cancelled.", toolName)
+		output = ""
+	case toolErr != nil:
+		message = fmt.Sprintf("Background tool %s failed: %v", toolName, toolErr)
+	}
+	if output != "" {
+		message += "\n\n" + output
+	}
+	// Redact before cutting so a cut through a credential cannot expose a fragment.
+	message = tools.TruncateHeadTail(redact.Redact(redact.Assignments(message)), 3500)
+
+	outboxID, release, enqueueErr := b.beginDirectOutbox(func() (int64, error) {
+		if transcriptCommitted {
+			return b.store.EnqueueSessionReplySending(string(sessionKey), chat.ID, message, backgroundToolOutboxOrigin)
+		}
+		return b.store.EnqueueOutboxSending(chat.ID, message, backgroundToolOutboxOrigin)
+	})
+	if enqueueErr != nil {
+		log.Printf("[bot] could not persist background tool result: %v", enqueueErr)
+	} else {
+		defer release()
+	}
+
+	sent, sendErr := b.api.Send(chat, message, &telebot.SendOptions{})
+	if sendErr != nil {
+		log.Printf("[bot] could not send background tool result: %v", sendErr)
+		if enqueueErr == nil {
+			if err := b.store.RecordOutboxFailure(outboxID, sendErr.Error()); err != nil {
+				log.Printf("[bot] could not record background tool delivery failure id=%d: %v", outboxID, err)
+			}
+		}
+		return
+	}
+	if enqueueErr == nil {
+		var sentID int64
+		if sent != nil {
+			sentID = int64(sent.ID)
+		}
+		if err := b.store.MarkOutboxDelivered(outboxID, sentID); err != nil {
+			log.Printf("[bot] could not mark background tool result delivered id=%d: %v", outboxID, err)
+		}
+	}
 }
 
 // trimHistoryToTokenBudget drops the oldest messages until the total fits within

@@ -12,16 +12,9 @@ import (
 // "run done": which tool ran, how long it took and whether it failed was
 // invisible. That blind spot is why a broken browser tool was mistaken three
 // times for a CDP-host problem. One line per tool call closes it.
-//
-// spawned marks the timeout-spawn branch, where the call returns a placeholder
-// notification (a success for the agent loop) while the real work continues as
-// a subagent — counting those as failures would distort the very rate this
-// telemetry exists to measure.
-func logToolCall(name string, start time.Time, outLen int, err error, spawned bool) {
+func logToolCall(name string, start time.Time, outLen int, err error) {
 	dur := time.Since(start).Milliseconds()
 	switch {
-	case spawned:
-		log.Printf("[tool] name=%s dur=%dms ok=true spawned=true", name, dur)
 	case err == nil:
 		log.Printf("[tool] name=%s dur=%dms ok=true out=%dB", name, dur, outLen)
 	default:

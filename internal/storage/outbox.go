@@ -1,6 +1,9 @@
 package storage
 
-import "fmt"
+import (
+	"encoding/json"
+	"fmt"
+)
 
 // Durable delivery for background results.
 //
@@ -14,7 +17,7 @@ import "fmt"
 // The ordering is the whole design: commit first, send second. Everything else
 // here is bookkeeping around that one rule.
 
-// outboxMaxAttempts caps redelivery. After this many failures the row stops
+// outboxMaxAttempts caps redelivery on failure. After this many attempts a failed row stops
 // being retried but stays visible as "failed" — a silent drop is what we are
 // fixing, so giving up must never mean disappearing.
 const outboxMaxAttempts = 5
@@ -34,23 +37,43 @@ type OutboxMessage struct {
 // The row lands in 'pending': nobody is sending it yet, so the retry loop is
 // free to claim it.
 func (s *Store) EnqueueOutbox(chatID int64, text, origin string) (int64, error) {
-	return s.enqueueOutbox(chatID, text, origin, "pending")
+	return enqueueOutbox(s.db, chatID, text, origin, "pending")
 }
 
 // EnqueueOutboxSending commits a reply that the caller is about to send itself.
 // It lands already claimed, so the retry loop cannot race the caller and send
 // the same text twice. The caller MUST finish with MarkOutboxDelivered or
-// ReleaseOutbox; a caller that dies instead leaves the row claimed, and
-// ReclaimStaleOutbox recovers it on the next start.
+// RecordOutboxFailure; if it dies instead, ReclaimStaleOutbox recovers the row.
 func (s *Store) EnqueueOutboxSending(chatID int64, text, origin string) (int64, error) {
-	return s.enqueueOutbox(chatID, text, origin, "sending")
+	return enqueueOutbox(s.db, chatID, text, origin, "sending")
 }
 
-func (s *Store) enqueueOutbox(chatID int64, text, origin, state string) (int64, error) {
-	res, err := s.db.Exec(`
-		INSERT INTO outbox (chat_id, text, origin, state)
-		VALUES (?, ?, ?, ?)
-	`, chatID, text, origin, state)
+// EnqueueSessionReplySending commits an assistant transcript entry and a
+// claimed delivery in one transaction. The caller settles it after sending.
+func (s *Store) EnqueueSessionReplySending(sessionKey string, chatID int64, text, origin string) (int64, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if err := saveSessionMessageV2(tx, sessionKey, "assistant", text, ""); err != nil {
+		return 0, err
+	}
+	id, err := enqueueOutbox(tx, chatID, text, origin, "sending")
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return id, nil
+}
+
+func enqueueOutbox(db sqlExecutor, chatID int64, text, origin, state string) (int64, error) {
+	res, err := db.Exec(`
+		INSERT INTO outbox (chat_id, text, origin, state, attempts)
+		VALUES (?, ?, ?, ?, CASE WHEN ? = 'sending' THEN 1 ELSE 0 END)
+	`, chatID, text, origin, state, state)
 	if err != nil {
 		return 0, err
 	}
@@ -85,14 +108,15 @@ func (s *Store) MarkOutboxDelivered(id int64, sentMessageID int64) error {
 	return tx.Commit()
 }
 
-// ClaimOutbox marks a pending row as being sent right now and reports whether
-// this caller won it. Two senders cannot both win: the UPDATE is conditional on
+// ClaimOutbox marks a pending row as being sent, counts the attempt before the
+// send, and reports whether this caller won it. The UPDATE is conditional on
 // the row still being 'pending', and SQLite serialises the write. Without this
 // step the inline send and the retry loop can both pick up the same row and
 // deliver it twice — exactly the race an automated review caught.
 func (s *Store) ClaimOutbox(id int64) (bool, error) {
 	res, err := s.db.Exec(`
-		UPDATE outbox SET state = CASE WHEN state='tessera_pending' THEN 'tessera_sending' ELSE 'sending' END, updated_at = CURRENT_TIMESTAMP
+		UPDATE outbox SET state = CASE WHEN state='tessera_pending' THEN 'tessera_sending' ELSE 'sending' END,
+		    attempts = attempts + 1, updated_at = CURRENT_TIMESTAMP
 		WHERE id = ? AND state IN ('pending','tessera_pending')
 	`, id)
 	if err != nil {
@@ -103,32 +127,38 @@ func (s *Store) ClaimOutbox(id int64) (bool, error) {
 }
 
 // ReclaimStaleOutbox returns rows abandoned mid-send (the process died between
-// claiming and finishing) to 'pending' so they can be retried. Call at startup.
-func (s *Store) ReclaimStaleOutbox(olderThanMinutes int) (int64, error) {
+// claiming and finishing) to 'pending' so they can be retried, excluding
+// attempts owned by live direct senders.
+func (s *Store) ReclaimStaleOutbox(olderThanMinutes int, inFlight ...int64) (int64, error) {
 	if olderThanMinutes <= 0 {
 		olderThanMinutes = 5
 	}
+	excluded, err := json.Marshal(inFlight)
+	if err != nil {
+		return 0, err
+	}
 	res, err := s.db.Exec(`
-		UPDATE outbox SET state = CASE WHEN state='tessera_sending' THEN 'tessera_pending' ELSE 'pending' END, updated_at = CURRENT_TIMESTAMP
+		UPDATE outbox SET state = CASE WHEN state='tessera_sending' THEN 'tessera_pending' ELSE 'pending' END,
+		    attempts = MAX(attempts, 1), updated_at = CURRENT_TIMESTAMP
 		WHERE state IN ('sending','tessera_sending')
 		  AND updated_at <= datetime('now', ?)
-	`, fmt.Sprintf("-%d minutes", olderThanMinutes))
+		  AND id NOT IN (SELECT value FROM json_each(?) WHERE value IS NOT NULL)
+	`, fmt.Sprintf("-%d minutes", olderThanMinutes), string(excluded))
 	if err != nil {
 		return 0, err
 	}
 	return res.RowsAffected()
 }
 
-// RecordOutboxFailure counts a failed attempt, releases the claim so the row can
-// be retried, and retires it once it has exhausted its attempts.
+// RecordOutboxFailure releases an already-counted attempt and retires the row
+// once it has exhausted its attempts.
 func (s *Store) RecordOutboxFailure(id int64, reason string) error {
 	_, err := s.db.Exec(`
 		UPDATE outbox
-		SET attempts = attempts + 1,
-		    last_error = ?,
-		    state = (CASE WHEN state IN ('tessera_pending','tessera_sending') THEN 'tessera_' ELSE '' END) || (CASE WHEN attempts + 1 >= ? THEN 'failed' ELSE 'pending' END),
+		SET last_error = ?,
+		    state = (CASE WHEN state = 'tessera_sending' THEN 'tessera_' ELSE '' END) || (CASE WHEN attempts >= ? THEN 'failed' ELSE 'pending' END),
 		    updated_at = CURRENT_TIMESTAMP
-		WHERE id = ? AND state IN ('pending', 'sending', 'tessera_pending', 'tessera_sending')
+		WHERE id = ? AND state IN ('sending', 'tessera_sending')
 	`, reason, outboxMaxAttempts, id)
 	return err
 }

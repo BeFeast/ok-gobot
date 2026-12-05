@@ -16,6 +16,7 @@ import (
 	"unicode/utf8"
 
 	"ok-gobot/internal/redact"
+	"ok-gobot/internal/shellcmd"
 )
 
 // ExecTool runs host shell commands in yolo mode: every command runs immediately,
@@ -410,26 +411,20 @@ func (t *ExecTool) run(parent context.Context, command, cwd string, timeout time
 		backupNote = t.backup(command, workDir)
 	}
 
-	ctx, cancel := context.WithTimeout(parent, timeout)
+	ctx, cancel := context.WithTimeoutCause(parent, timeout, errExecTimeout)
 	defer cancel()
 
 	start := time.Now()
-	cmd := exec.CommandContext(ctx, "bash", "-c", command)
+	cmd := shellcmd.New(ctx, "bash", "-c", command)
 	if workDir != "" {
 		cmd.Dir = workDir
 	}
 	outBytes, runErr := cmd.CombinedOutput()
 	dur := time.Since(start)
 
-	timedOut := errors.Is(ctx.Err(), context.DeadlineExceeded)
-	rc := 0
-	if runErr != nil {
-		var exitErr *exec.ExitError
-		if errors.As(runErr, &exitErr) {
-			rc = exitErr.ExitCode()
-		} else {
-			rc = -1
-		}
+	rc := -1
+	if cmd.ProcessState != nil {
+		rc = cmd.ProcessState.ExitCode()
 	}
 
 	t.audit(command, rc, dur, backupNote, snapshotNote)
@@ -437,16 +432,25 @@ func (t *ExecTool) run(parent context.Context, command, cwd string, timeout time
 	output := t.truncate(string(outBytes))
 
 	var b strings.Builder
-	if timedOut {
-		fmt.Fprintf(&b, "⏱️ command timed out after %s (killed)\n", formatDuration(timeout))
+	if cmd.TimedOut() {
+		if errors.Is(context.Cause(ctx), errExecTimeout) {
+			fmt.Fprintf(&b, "⏱️ command timed out after %s (killed)\n", formatDuration(timeout))
+		} else {
+			b.WriteString("⏱️ parent deadline exceeded (command killed)\n")
+		}
 	}
 	b.WriteString(output)
 	if output != "" && !strings.HasSuffix(output, "\n") {
 		b.WriteByte('\n')
 	}
+	if errors.Is(runErr, exec.ErrWaitDelay) {
+		b.WriteString("[exec] background process detached (output stopped)\n")
+	}
 	fmt.Fprintf(&b, "[exec] exit=%d duration=%s backup=%s snapshot=%s", rc, formatDuration(dur), backupNote, snapshotNote)
 	return b.String(), nil
 }
+
+var errExecTimeout = errors.New("exec timeout")
 
 // takeRunSnapshotOnce captures a restore point exactly once per run, before the
 // first state-changing command, and returns the run's snapshot outcome: the id,
@@ -615,16 +619,16 @@ func (t *ExecTool) truncate(s string) string {
 	if max <= 0 {
 		max = 8000
 	}
-	return truncateHeadTail(s, max)
+	return TruncateHeadTail(s, max)
 }
 
-// truncateHeadTail caps s at max bytes (plus a marker line) by keeping the
+// TruncateHeadTail caps s at max bytes (plus a marker line) by keeping the
 // first quarter and the last three quarters of the budget and dropping the
 // middle. The end of command output usually carries the result or the error
 // (e.g. `cat LONG.md && ./tool` prints its JSON verdict last), so it gets the
 // larger share. Both cuts land on rune boundaries, so multibyte text stays
 // valid UTF-8; rounding only ever shrinks the kept parts, never grows them.
-func truncateHeadTail(s string, max int) string {
+func TruncateHeadTail(s string, max int) string {
 	if max <= 0 || len(s) <= max {
 		return s
 	}

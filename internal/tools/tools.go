@@ -11,13 +11,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"time"
 
 	"ok-gobot/internal/ai"
 	"ok-gobot/internal/browser"
 	"ok-gobot/internal/memory"
 	"ok-gobot/internal/recommend"
+	"ok-gobot/internal/shellcmd"
 )
 
 // ImageGenSettings carries the native image_gen defaults as one typed blob.
@@ -216,22 +216,16 @@ func (l *LocalCommand) run(ctx context.Context, command string, timeout time.Dur
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, "bash", "-c", command)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		if err == syscall.ESRCH {
-			return os.ErrProcessDone
-		}
-		return err
-	}
-	cmd.WaitDelay = time.Second
+	cmd := shellcmd.New(ctx, "bash", "-c", command)
 
 	if l.WorkDir != "" {
 		cmd.Dir = l.WorkDir
 	}
 
 	output, err := cmd.CombinedOutput()
+	if errors.Is(err, exec.ErrWaitDelay) {
+		return strings.TrimSuffix(string(output), "\n") + "\n[local] background process detached (output stopped)", nil
+	}
 	if ctx.Err() != nil {
 		return string(output), fmt.Errorf("local command interrupted: %w", ctx.Err())
 	}
