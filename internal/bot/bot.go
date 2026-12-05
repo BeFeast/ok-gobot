@@ -1356,6 +1356,30 @@ func (b *Bot) updateAckStatus(handle *AckHandle, status telegramJobStatus, detai
 	return true
 }
 
+// removeAckAfterReply clears the preview after Telegram accepts the entire answer.
+func (b *Bot) removeAckAfterReply(handle *AckHandle) {
+	if handle == nil || handle.Message == nil {
+		return
+	}
+	if editor := handle.DetachEditor(); editor != nil {
+		editor.StopAndDrain(2 * time.Second)
+	}
+	if err := b.api.Delete(handle.Message); err != nil {
+		log.Printf("[ack] failed to remove placeholder for chat=%d job=%s: %v", handle.ChatID, handle.JobID, err)
+		if _, editErr := b.api.Edit(handle.Message, replyDeliveredDetail); editErr != nil {
+			log.Printf("[ack] failed to finalize placeholder for chat=%d job=%s: %v", handle.ChatID, handle.JobID, editErr)
+		}
+	}
+}
+
+func (b *Bot) reportReplyDeliveryFailure(chat *telebot.Chat, handle *AckHandle) {
+	if !b.updateAckStatus(handle, jobStatusFailed, replyDeliveryFailureDetail) {
+		if _, err := b.api.Send(chat, formatTelegramJobStatus(jobStatusFailed, replyDeliveryFailureDetail)); err != nil {
+			log.Printf("[ack] failed to report reply delivery failure for chat=%d: %v", chat.ID, err)
+		}
+	}
+}
+
 // sendImmediateAck sends a lifecycle placeholder immediately upon receiving an inbound
 // Telegram message, before any debounce or AI processing.
 // Only one tracked ack is created per chat — if one already exists the call is a no-op.

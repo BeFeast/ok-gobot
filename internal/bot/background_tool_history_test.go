@@ -37,6 +37,10 @@ func TestBackgroundToolResultFollowsForegroundTurnInNextHistory(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	delivery := telegramDelivery{Chat: &telebot.Chat{ID: 7, Type: telebot.ChatPrivate}}
+	ack := bot.sendImmediateAck(delivery.Chat, 1)
+	if ack == nil {
+		t.Fatal("missing foreground progress message")
+	}
 	const key = "dm:7"
 	done := make(chan error, 1)
 	go func() { done <- bot.processViaHub(ctx, delivery, key, backgroundHistoryQuestion, "") }()
@@ -65,6 +69,18 @@ func TestBackgroundToolResultFollowsForegroundTurnInNextHistory(t *testing.T) {
 	case <-toolCtx.Done():
 	case <-ctx.Done():
 		t.Fatal("background delivery did not finish")
+	}
+	removed := false
+	for _, req := range tg.snapshotRequests() {
+		if req.Method == "deleteMessage" && req.MessageID == ack.Message.ID {
+			removed = true
+		}
+		if strings.HasPrefix(req.Text, "Background tool probe finished.") && !removed {
+			t.Fatal("background result was sent before foreground progress was removed")
+		}
+	}
+	if !removed {
+		t.Fatal("foreground turn retained its progress message")
 	}
 	if err := bot.processViaHub(ctx, delivery, key, "What is the result?", ""); err != nil {
 		t.Fatal(err)

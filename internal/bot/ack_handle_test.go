@@ -49,6 +49,22 @@ func TestAckHandleManager_TakeNonExistent(t *testing.T) {
 	}
 }
 
+func TestAckHandleManager_TakeIfCurrentPreservesReplacement(t *testing.T) {
+	m := NewAckHandleManager()
+	first := &AckHandle{ChatID: 7}
+	next := &AckHandle{ChatID: 7}
+	m.Set(7, first)
+	m.Take(7)
+	m.Set(7, next)
+
+	if got := m.TakeIfCurrent(first); got != nil {
+		t.Fatal("the old turn consumed the new turn's placeholder")
+	}
+	if got := m.TakeIfCurrent(next); got != next || m.Exists(7) {
+		t.Fatal("the current turn could not consume its own placeholder")
+	}
+}
+
 func TestAckHandleManager_SetOverwrites(t *testing.T) {
 	m := NewAckHandleManager()
 	m.Set(5, &AckHandle{ChatID: 5, Message: &telebot.Message{ID: 1}})
