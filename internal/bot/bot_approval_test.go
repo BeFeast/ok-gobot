@@ -13,6 +13,7 @@ import (
 
 	"gopkg.in/telebot.v4"
 
+	"ok-gobot/internal/agent"
 	"ok-gobot/internal/ai"
 	"ok-gobot/internal/tools"
 )
@@ -66,7 +67,7 @@ func TestLocalApprovalFromAnotherGoroutine(t *testing.T) {
 		_, err := bound.Execute(ctx, "git add .")
 		done <- err
 	}()
-	if prompt := tg.waitForText(t, "Command Approval Required", 3*time.Second); prompt.ChatID != 1019 {
+	if prompt := tg.waitForText(t, "Command Approval Required", botIntegrationWait); prompt.ChatID != 1019 {
 		t.Fatalf("prompt chat = %d, want 1019", prompt.ChatID)
 	}
 	cancel()
@@ -75,7 +76,7 @@ func TestLocalApprovalFromAnotherGoroutine(t *testing.T) {
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("local error = %v, want context cancellation", err)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(botIntegrationWait):
 		t.Fatal("local did not stop on cancellation")
 	}
 	if pending := testBot.approvalManager.Pending(); len(pending) != 0 {
@@ -90,7 +91,7 @@ func TestLocalApprovalSendFailure(t *testing.T) {
 	tg.mu.Unlock()
 	testBot, _ := newHubTestBot(t, tg, &approvalAIClient{}, &tools.LocalCommand{})
 	manager := NewApprovalManager(testBot.api)
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), botIntegrationWait)
 	defer cancel()
 	approved, err := manager.RequestApproval(ctx, 1019, 71, "echo '`'")
 	if approved || err == nil || !strings.Contains(err.Error(), "send approval prompt") {
@@ -102,6 +103,11 @@ func TestLocalApprovalSendFailure(t *testing.T) {
 }
 
 func TestTelegramLocalApproval(t *testing.T) {
+	const genericTimeout = 25 * time.Millisecond
+	previousTimeout := agent.DefaultToolTimeout
+	agent.DefaultToolTimeout = genericTimeout
+	t.Cleanup(func() { agent.DefaultToolTimeout = previousTimeout })
+
 	// Host-command tools such as local exist only for the operator (admin_id)
 	// in a private chat, so the requester of a local command is the admin.
 	const requesterID, strangerID = 71, 73
@@ -116,7 +122,7 @@ func TestTelegramLocalApproval(t *testing.T) {
 		cancel bool
 		result string
 	}{
-		{name: "requester approves after generic timeout", sender: requesterID, delay: 25 * time.Second, result: "executed"},
+		{name: "requester approves after generic timeout", sender: requesterID, delay: 2 * genericTimeout, result: "executed"},
 		{name: "admin denies", button: 1, sender: adminID, result: "Command denied by user"},
 		{name: "new message cancels approval", sender: requesterID, cancel: true, result: "Second message handled immediately."},
 	} {
@@ -140,7 +146,7 @@ func TestTelegramLocalApproval(t *testing.T) {
 				}})
 			}
 			send(1, requestText)
-			prompt := tg.waitForText(t, "Command Approval Required", 3*time.Second)
+			prompt := tg.waitForText(t, "Command Approval Required", botIntegrationWait)
 			if prompt.ChatID != chat.ID || prompt.ParseMode != "" || !strings.Contains(prompt.Text, command) {
 				t.Fatalf("expected plain prompt in originating chat, got %+v", prompt)
 			}
@@ -181,8 +187,8 @@ func TestTelegramLocalApproval(t *testing.T) {
 			} else {
 				press("decision", buttons[tc.button].Data, tc.sender, chat, "")
 			}
-			tg.waitForText(t, tc.result, 3*time.Second)
-			waitForInterruptBotIdle(t, testBot, chat.ID, 3*time.Second)
+			tg.waitForText(t, tc.result, botIntegrationWait)
+			waitForInterruptBotIdle(t, testBot, chat.ID, botIntegrationWait)
 			// An expired, cancelled, or already-resolved button cannot run the command again.
 			press("stale", buttons[0].Data, requesterID, chat, errApprovalExpired.Error())
 			if got, err := os.ReadFile(marker); !tc.cancel && tc.button == 0 {

@@ -1,8 +1,11 @@
 package tools
 
 import (
+	"context"
 	"net"
 	"testing"
+
+	"golang.org/x/net/dns/dnsmessage"
 )
 
 func TestIsPrivateIP(t *testing.T) {
@@ -74,10 +77,10 @@ func TestValidateURL(t *testing.T) {
 		errText   string
 	}{
 		// Valid public URLs
-		{"Valid HTTP", "http://example.com", false, ""},
-		{"Valid HTTPS", "https://example.com", false, ""},
-		{"Valid with path", "https://example.com/path/to/page", false, ""},
-		{"Valid with query", "https://example.com?query=value", false, ""},
+		{"Valid HTTP", "http://192.0.2.1", false, ""},
+		{"Valid HTTPS", "https://192.0.2.1", false, ""},
+		{"Valid with path", "https://192.0.2.1/path/to/page", false, ""},
+		{"Valid with query", "https://192.0.2.1?query=value", false, ""},
 
 		// Invalid schemes
 		{"FTP scheme", "ftp://example.com", true, "only http/https"},
@@ -137,15 +140,15 @@ func TestValidateURL(t *testing.T) {
 }
 
 func TestValidateURL_DNSResolution(t *testing.T) {
+	stubWebFetchDNS(t)
 	tests := []struct {
 		name      string
 		url       string
 		shouldErr bool
 	}{
-		// These tests rely on actual DNS resolution
-		{"Valid domain - google.com", "https://google.com", false},
-		{"Valid domain - example.com", "https://example.com", false},
-		{"Invalid domain", "https://this-domain-should-not-exist-12345.com", true},
+		{"Public domain", "https://public.example", false},
+		{"Domain resolving to a private IP", "https://private.example", true},
+		{"Unknown domain", "https://unknown.example", true},
 	}
 
 	for _, tt := range tests {
@@ -160,6 +163,68 @@ func TestValidateURL_DNSResolution(t *testing.T) {
 			}
 		})
 	}
+}
+
+func stubWebFetchDNS(t *testing.T) {
+	t.Helper()
+	conn, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous := net.DefaultResolver
+	net.DefaultResolver = &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			var dialer net.Dialer
+			return dialer.DialContext(ctx, "udp4", conn.LocalAddr().String())
+		},
+	}
+	done := make(chan struct{})
+	t.Cleanup(func() {
+		net.DefaultResolver = previous
+		_ = conn.Close()
+		<-done
+	})
+	go func() {
+		defer close(done)
+		buf := make([]byte, 512)
+		for {
+			n, peer, err := conn.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			var request dnsmessage.Message
+			if err := request.Unpack(buf[:n]); err != nil || len(request.Questions) != 1 {
+				continue
+			}
+			question := request.Questions[0]
+			response := dnsmessage.Message{
+				Header:    dnsmessage.Header{ID: request.ID, Response: true, RecursionAvailable: true},
+				Questions: request.Questions,
+			}
+			var addr [4]byte
+			switch question.Name.String() {
+			case "public.example.":
+				addr = [4]byte{192, 0, 2, 1}
+			case "private.example.":
+				addr = [4]byte{10, 0, 0, 1}
+			default:
+				response.Header.RCode = dnsmessage.RCodeNameError
+			}
+			if question.Type == dnsmessage.TypeA && response.Header.RCode == dnsmessage.RCodeSuccess {
+				response.Answers = []dnsmessage.Resource{{
+					Header: dnsmessage.ResourceHeader{Name: question.Name, Class: dnsmessage.ClassINET},
+					Body:   &dnsmessage.AResource{A: addr},
+				}}
+			}
+			wire, err := response.Pack()
+			if err != nil {
+				t.Error(err)
+				continue
+			}
+			_, _ = conn.WriteTo(wire, peer)
+		}
+	}()
 }
 
 // Helper function to check if a string contains a substring
