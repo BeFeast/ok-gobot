@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strconv"
 	"strings"
 	"time"
@@ -272,6 +273,9 @@ iterationLoop:
 
 		if err != nil {
 			logger.Warnf("ToolAgent: CompleteWithTools failed on iteration %d: %v", iteration+1, err)
+			if ctx.Err() != nil && len(toolResults) == 0 {
+				return nil, ctx.Err()
+			}
 			// If we already executed tools, return collected results instead of fallback
 			if len(toolResults) > 0 {
 				summary := strings.Join(toolResults, "\n\n")
@@ -289,6 +293,9 @@ iterationLoop:
 					IsFallback:       true,
 					MemoryContext:    memoryPack,
 				}, nil
+			}
+			if a.onDelta != nil && hasStreaming && errors.Is(err, io.ErrUnexpectedEOF) {
+				return nil, err
 			}
 			// First iteration — fallback to legacy
 			legacyResp, legacyErr := a.processLegacyToolCall(ctx, messages)
@@ -607,6 +614,22 @@ func (a *ToolCallingAgent) processWithStreamingClient(
 	toolDefs []ai.ToolDefinition,
 ) (*ai.ChatCompletionResponse, error) {
 	ch := streamClient.CompleteStreamWithTools(ctx, messages, toolDefs)
+	drain := func() {
+		go func() {
+			timer := time.NewTimer(time.Second)
+			defer timer.Stop()
+			for {
+				select {
+				case <-timer.C:
+					return
+				case _, open := <-ch:
+					if !open {
+						return
+					}
+				}
+			}
+		}()
+	}
 
 	const toolCallMarker = "\n__TOOL_CALLS__:"
 	var contentBuilder strings.Builder
@@ -615,17 +638,28 @@ func (a *ToolCallingAgent) processWithStreamingClient(
 	var streamedImages []ai.InlineImage
 	chunksSeen := 0
 
-	for chunk := range ch {
+	for {
+		var chunk ai.StreamChunk
+		var open bool
+		select {
+		case <-ctx.Done():
+			drain()
+			return nil, ctx.Err()
+		case chunk, open = <-ch:
+		}
+		if !open {
+			break
+		}
 		chunksSeen++
 		if chunk.FinishReason != "" {
 			terminalFinishReason = chunk.FinishReason
 		}
 		if chunk.Error != nil {
-			// Drain remaining chunks so the goroutine can exit.
-			go func() {
-				for range ch {
-				}
-			}()
+			drain()
+			if ctx.Err() == nil && errors.Is(chunk.Error, io.ErrUnexpectedEOF) && (contentBuilder.Len() > 0 || len(streamedImages) > 0) {
+				terminalFinishReason = "incomplete"
+				break
+			}
 			return nil, chunk.Error
 		}
 
@@ -644,11 +678,7 @@ func (a *ToolCallingAgent) processWithStreamingClient(
 				}
 			}
 			toolCallsJSON = content[idx+len(toolCallMarker):]
-			// Drain remaining chunks to allow the goroutine to exit cleanly.
-			go func() {
-				for range ch {
-				}
-			}()
+			drain()
 			break
 		}
 

@@ -98,7 +98,9 @@ func testToolHandoff(t *testing.T, stop bool) {
 	}
 
 	if stop {
-		hub.Cancel(key)
+		if !hub.CancelChat(key, 999) {
+			t.Fatal("explicit stop did not find the background tool")
+		}
 		select {
 		case err := <-tool.finished:
 			if err != context.Canceled {

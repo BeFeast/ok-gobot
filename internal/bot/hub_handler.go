@@ -324,7 +324,8 @@ func (b *Bot) processViaHubWithContent(
 				liveEditor.Stop()
 			}
 			ackHandle := b.takeAckHandle(chatID)
-			if ctx.Err() != nil || errors.Is(ev.Err, context.Canceled) {
+			timedOut := errors.Is(ev.Err, context.DeadlineExceeded)
+			if !timedOut && (ctx.Err() != nil || errors.Is(ev.Err, context.Canceled)) {
 				if ackHandle != nil {
 					b.updateAckStatus(ackHandle, jobStatusCancelled, stoppedBeforeDoneDetail)
 				}
@@ -344,7 +345,12 @@ func (b *Bot) processViaHubWithContent(
 				})
 			}
 			errText := "❌ Sorry, I encountered an error processing your request."
-			if ackHandle != nil {
+			if timedOut {
+				const detail = "This turn timed out before it could finish."
+				if !b.updateAckStatus(ackHandle, jobStatusFailed, detail) {
+					b.api.Send(delivery.Chat, "⌛ "+detail) //nolint:errcheck
+				}
+			} else if ackHandle != nil {
 				b.updateAckStatus(ackHandle, jobStatusFailed, genericFailureDetail)
 			} else {
 				b.api.Send(delivery.Chat, errText) //nolint:errcheck

@@ -24,6 +24,7 @@ type SessionStore interface {
 
 // AIResolverConfig holds AI provider configuration for creating clients.
 type AIResolverConfig struct {
+	StreamTimeouts         ai.StreamTimeouts
 	Provider               string
 	Model                  string
 	APIKey                 string
@@ -389,6 +390,7 @@ func (r *RunResolver) buildAIClient(model, modelTier, thinkLevel string) ai.Clie
 		ChatGPTAuthFile:    r.AIConfig.ChatGPTAuthFile,
 		ChatGPTCodexHome:   r.AIConfig.ChatGPTCodexHome,
 		ChatGPTCodexBinary: r.AIConfig.ChatGPTCodexBinary,
+		StreamTimeouts:     r.AIConfig.StreamTimeouts,
 	}
 
 	fallbackModels := remainingResolverFallbackModels(model, r.AIConfig.Model, r.AIConfig.FallbackModels)
