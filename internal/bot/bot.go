@@ -25,6 +25,7 @@ import (
 	"ok-gobot/internal/t3pager"
 	"ok-gobot/internal/tessera"
 	"ok-gobot/internal/tools"
+	"ok-gobot/internal/untrusted"
 )
 
 // Bot wraps the Telegram bot with business logic.
@@ -454,6 +455,14 @@ func (b *Bot) Start(ctx context.Context) error {
 	// Deliver anything that was computed but never reached its chat — a crash
 	// or a failed send between "work done" and "message sent" leaves rows here.
 	b.StartOutboxRetry(ctx)
+	b.api.Use(func(next telebot.HandlerFunc) telebot.HandlerFunc {
+		return func(c telebot.Context) error {
+			if msg := c.Message(); msg != nil && msg.Text != "" && isForwarded(msg) {
+				return b.handleMessage(ctx, c)
+			}
+			return next(c)
+		}
+	})
 
 	// Register slash commands (built-in + installed skills) with Telegram
 	b.RefreshCommands()
@@ -608,9 +617,20 @@ func (b *Bot) handleMessage(ctx context.Context, c telebot.Context) error {
 	// pair from an unauthorized state). DM messages route exclusively to
 	// agent:main:main — the deny must fire here, before SaveMessage or
 	// processViaHub, so no transcript/session state is touched on rejection.
-	if !isPairCommand(content) && !b.authManager.CheckAccess(userID, chatID) {
+	forwarded := isForwarded(msg)
+	if (forwarded || !isPairCommand(content)) && !b.authManager.CheckAccess(userID, chatID) {
 		logDeniedAccess(userID, username, chatID, string(msg.Chat.Type))
 		return c.Send(unauthorizedReply(msg.Chat, userID))
+	}
+	if forwarded {
+		if !b.groupManager.ShouldRespond(chatID, msg, b.api.Me.Username) {
+			return nil
+		}
+		content = forwardedText(msg, content)
+		if err := b.store.SaveMessage(chatID, int64(msg.ID), userID, username, content); err != nil {
+			log.Printf("Failed to save message: %v", err)
+		}
+		return b.dispatchAgentTurn(ctx, c, content, nil)
 	}
 
 	if handled, err := b.handleTesseraMessage(ctx, c); handled {
@@ -683,6 +703,18 @@ func (b *Bot) handleMessage(ctx context.Context, c telebot.Context) error {
 	// commands are never rewritten.
 	content, overrides := b.deepThinkTurn(chatID, content)
 	return b.dispatchAgentTurn(ctx, c, content, overrides)
+}
+
+func isForwarded(msg *telebot.Message) bool {
+	return msg.Origin != nil || msg.IsForwarded() || msg.OriginalUnixtime != 0 ||
+		msg.OriginalSenderName != "" || msg.AutomaticForward
+}
+
+func forwardedText(msg *telebot.Message, text string) string {
+	if isForwarded(msg) && text != "" {
+		return untrusted.Wrap("forwarded Telegram message", text)
+	}
+	return text
 }
 
 // dispatchAgentTurn runs content as a chat turn: rate limit, queue mode,
