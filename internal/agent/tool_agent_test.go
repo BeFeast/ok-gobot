@@ -856,46 +856,6 @@ func (s *slowTool) Execute(ctx context.Context, args ...string) (string, error) 
 	}
 }
 
-func TestToolCallingAgent_ToolTimeoutTriggersSpawn(t *testing.T) {
-	tool := &slowTool{name: "local", duration: 500 * time.Millisecond}
-
-	registry := tools.NewRegistry()
-	registry.Register(tool)
-
-	mockAI := &mockAIClient{
-		toolCallName: "local",
-		toolCallArgs: `{"command":"sleep 30"}`,
-		finalText:    "Done",
-	}
-
-	personality := &Personality{
-		Files: map[string]string{"IDENTITY.md": "Test Bot"},
-	}
-
-	agent := NewToolCallingAgent(mockAI, registry, personality)
-
-	var spawnedTool, spawnedArgs string
-	agent.SetToolTimeoutCallback(100*time.Millisecond, func(toolName, argsJSON string) string {
-		spawnedTool = toolName
-		spawnedArgs = argsJSON
-		return "moved to subagent"
-	})
-
-	resp, err := agent.ProcessRequest(context.Background(), "run long command", "")
-	if err != nil {
-		t.Fatalf("ProcessRequest failed: %v", err)
-	}
-
-	if spawnedTool != "local" {
-		t.Fatalf("expected spawn for tool 'local', got %q", spawnedTool)
-	}
-	if spawnedArgs != `{"command":"sleep 30"}` {
-		t.Fatalf("expected spawn args, got %q", spawnedArgs)
-	}
-
-	t.Logf("Response: %s (tool spawned: %s)", resp.Message, spawnedTool)
-}
-
 func TestToolCallingAgent_FastToolNoTimeout(t *testing.T) {
 	tool := &slowTool{name: "local", duration: 10 * time.Millisecond}
 
@@ -914,10 +874,10 @@ func TestToolCallingAgent_FastToolNoTimeout(t *testing.T) {
 
 	agent := NewToolCallingAgent(mockAI, registry, personality)
 
-	spawned := false
-	agent.SetToolTimeoutCallback(200*time.Millisecond, func(toolName, argsJSON string) string {
-		spawned = true
-		return "moved to subagent"
+	detached := false
+	agent.setToolTimeoutCallback(time.Second, func(context.Context, context.CancelFunc, string, <-chan toolResult) bool {
+		detached = true
+		return false
 	})
 
 	_, err := agent.ProcessRequest(context.Background(), "echo hello", "")
@@ -925,8 +885,8 @@ func TestToolCallingAgent_FastToolNoTimeout(t *testing.T) {
 		t.Fatalf("ProcessRequest failed: %v", err)
 	}
 
-	if spawned {
-		t.Fatal("fast tool should NOT trigger timeout spawn")
+	if detached {
+		t.Fatal("fast tool should not detach")
 	}
 }
 
@@ -964,8 +924,8 @@ func TestToolCallingAgent_ExecuteToolWithTimeout_PreservesToolOutputOnError(t *t
 	agent := NewToolCallingAgent(nil, registry, &Personality{
 		Files: map[string]string{"IDENTITY.md": "Test Bot"},
 	})
-	agent.SetToolTimeoutCallback(200*time.Millisecond, func(toolName, argsJSON string) string {
-		return "unexpected timeout"
+	agent.setToolTimeoutCallback(time.Second, func(context.Context, context.CancelFunc, string, <-chan toolResult) bool {
+		return false
 	})
 
 	out, err := agent.executeToolWithTimeout(context.Background(), "local", `{"input":"go test ./..."}`)
@@ -990,8 +950,8 @@ func TestToolCallingAgent_ProcessRequest_PropagatesToolCancellation(t *testing.T
 	agent := NewToolCallingAgent(mockAI, registry, &Personality{
 		Files: map[string]string{"IDENTITY.md": "Test Bot"},
 	})
-	agent.SetToolTimeoutCallback(500*time.Millisecond, func(toolName, argsJSON string) string {
-		return "unexpected timeout"
+	agent.setToolTimeoutCallback(time.Second, func(context.Context, context.CancelFunc, string, <-chan toolResult) bool {
+		return false
 	})
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1024,8 +984,8 @@ func TestToolCallingAgent_ProcessRequest_DoesNotTreatWrappedToolTimeoutAsRunCanc
 	agent := NewToolCallingAgent(mockAI, registry, &Personality{
 		Files: map[string]string{"IDENTITY.md": "Test Bot"},
 	})
-	agent.SetToolTimeoutCallback(500*time.Millisecond, func(toolName, argsJSON string) string {
-		return "unexpected timeout"
+	agent.setToolTimeoutCallback(time.Second, func(context.Context, context.CancelFunc, string, <-chan toolResult) bool {
+		return false
 	})
 
 	resp, err := agent.ProcessRequest(context.Background(), "wait for selector", "")

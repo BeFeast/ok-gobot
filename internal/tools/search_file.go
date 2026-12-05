@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -51,26 +52,37 @@ func (s *SearchFileTool) Execute(ctx context.Context, args ...string) (string, e
 		return "", fmt.Errorf("usage: grep <pattern> [directory]")
 	}
 
-	pattern := args[0]
-	var searchDir string
+	searchDir := "."
 	if len(args) > 1 {
-		resolved, err := resolvePath(s.BasePath, args[1])
-		if err != nil {
-			return "", err
-		}
-		searchDir = resolved
-	} else {
-		searchDir = s.BasePath
+		searchDir = args[1]
 	}
-
 	// Compile regex pattern
-	re, err := regexp.Compile(pattern)
+	re, err := regexp.Compile(args[0])
 	if err != nil {
 		return "", fmt.Errorf("invalid pattern: %w", err)
 	}
 
-	// Search for matches
-	matches, err := s.searchFiles(searchDir, re)
+	root, rel, err := openWorkspacePath(ctx, s.Name(), s.BasePath, searchDir, false)
+	if os.IsNotExist(err) {
+		return "No matches found", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	defer root.Close()
+
+	displayBase := s.BasePath
+	if displayBase != "" {
+		absBase, err := filepath.Abs(displayBase)
+		if err != nil {
+			return "", err
+		}
+		displayBase, err = resolveExistingPrefix(absBase)
+		if err != nil {
+			return "", err
+		}
+	}
+	matches, err := s.searchFiles(root, rel, displayBase, re)
 	if err != nil {
 		return "", fmt.Errorf("search failed: %w", err)
 	}
@@ -89,11 +101,11 @@ func (s *SearchFileTool) Execute(ctx context.Context, args ...string) (string, e
 }
 
 // searchFiles recursively searches files for the pattern
-func (s *SearchFileTool) searchFiles(dir string, pattern *regexp.Regexp) ([]string, error) {
+func (s *SearchFileTool) searchFiles(root *os.Root, dir, displayBase string, pattern *regexp.Regexp) ([]string, error) {
 	var matches []string
 	const maxMatches = 50
 
-	err := filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
+	err := fs.WalkDir(root.FS(), filepath.ToSlash(dir), func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil // Skip errors and continue
 		}
@@ -119,7 +131,7 @@ func (s *SearchFileTool) searchFiles(dir string, pattern *regexp.Regexp) ([]stri
 		}
 
 		// Search file content
-		fileMatches, err := s.searchFile(path, pattern)
+		fileMatches, err := s.searchFile(root, filepath.FromSlash(path), displayBase, pattern)
 		if err != nil {
 			return nil // Skip files with errors
 		}
@@ -147,8 +159,8 @@ func (s *SearchFileTool) searchFiles(dir string, pattern *regexp.Regexp) ([]stri
 }
 
 // searchFile searches a single file for the pattern
-func (s *SearchFileTool) searchFile(path string, pattern *regexp.Regexp) ([]string, error) {
-	file, err := os.Open(path)
+func (s *SearchFileTool) searchFile(root *os.Root, path, displayBase string, pattern *regexp.Regexp) ([]string, error) {
+	file, err := root.Open(path)
 	if err != nil {
 		return nil, err
 	}
@@ -162,9 +174,9 @@ func (s *SearchFileTool) searchFile(path string, pattern *regexp.Regexp) ([]stri
 		line := scanner.Text()
 		if pattern.MatchString(line) {
 			// Format: filepath:line: content
-			relPath := path
-			if s.BasePath != "" {
-				relPath, _ = filepath.Rel(s.BasePath, path)
+			relPath := filepath.Join(root.Name(), path)
+			if displayBase != "" {
+				relPath, _ = filepath.Rel(displayBase, relPath)
 			}
 			matches = append(matches, fmt.Sprintf("%s:%d: %s", relPath, lineNum, line))
 		}
@@ -235,13 +247,21 @@ func isTextFile(path string) bool {
 
 // ExecuteJSON (tool-schema disease, fixed fleet-wide 2026-08-21).
 func (s *SearchFileTool) ExecuteJSON(ctx context.Context, params map[string]string) (string, error) {
+	args, err := grepArgs(params)
+	if err != nil {
+		return "", err
+	}
+	return s.Execute(ctx, args...)
+}
+
+func grepArgs(params map[string]string) ([]string, error) {
 	pattern := firstNonEmpty(params["input"], params["pattern"], params["query"])
 	if pattern == "" {
-		return "", fmt.Errorf("grep: 'input' (pattern) is required")
+		return nil, fmt.Errorf("grep: 'input' (pattern) is required")
 	}
 	args := []string{pattern}
 	if d := firstNonEmpty(params["path"], params["directory"], params["dir"]); d != "" {
 		args = append(args, d)
 	}
-	return s.Execute(ctx, args...)
+	return args, nil
 }

@@ -14,6 +14,7 @@ import (
 	_ "github.com/mattn/go-sqlite3"
 
 	"ok-gobot/internal/evidence"
+	"ok-gobot/internal/privfs"
 )
 
 // Store provides data persistence
@@ -30,12 +31,53 @@ const (
 	emergencyStopStateKey = "estop_enabled"
 )
 
+// dbSidecarSuffixes are the files SQLite creates next to the main database.
+// SQLite gives them the main file's mode.
+var dbSidecarSuffixes = []string{"-wal", "-shm", "-journal"}
+
+// ensurePrivateDBFiles creates the database file with mode 0600 before
+// sql.Open (which would otherwise create it under the process umask) and
+// best-effort tightens owned database files and sidecars to 0600 at startup. In-memory and URI paths are left alone.
+func ensurePrivateDBFiles(dbPath string) error {
+	if dbPath == "" || dbPath == ":memory:" || strings.HasPrefix(dbPath, "file:") || strings.Contains(dbPath, "?") {
+		return nil
+	}
+	// Leave an existing database to SQLite. Opening it here just for mode
+	// migration would impose additional access requirements on shared installs.
+	if _, err := os.Lstat(dbPath); os.IsNotExist(err) {
+		f, err := os.OpenFile(dbPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, privfs.FileMode)
+		if err != nil && !os.IsExist(err) {
+			return fmt.Errorf("failed to create database file: %w", err)
+		}
+		if err == nil {
+			if err := f.Close(); err != nil {
+				return fmt.Errorf("failed to create database file: %w", err)
+			}
+		}
+	}
+
+	tighten := func(path string) {
+		if err := privfs.TightenFile(path); err != nil {
+			log.Printf("[storage] warning: could not restrict database file mode: %v", err)
+		}
+	}
+	tighten(dbPath)
+	for _, suffix := range dbSidecarSuffixes {
+		tighten(dbPath + suffix)
+	}
+	return nil
+}
+
 // New creates a new storage instance
 func New(dbPath string) (*Store, error) {
-	// Ensure directory exists
+	// Ensure directory exists. It is created owner-only: the database holds
+	// transcripts, cron tasks and exec job events.
 	dir := filepath.Dir(dbPath)
-	if err := os.MkdirAll(dir, 0755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("failed to create storage directory: %w", err)
+	}
+	if err := ensurePrivateDBFiles(dbPath); err != nil {
+		return nil, err
 	}
 
 	// Open database
@@ -2431,14 +2473,22 @@ type SessionMessageV2 struct {
 
 // SaveSessionMessageV2 appends a message to the v2 transcript for sessionKey.
 func (s *Store) SaveSessionMessageV2(sessionKey, role, content, runID string) error {
-	_, err := s.db.Exec(`
+	return saveSessionMessageV2(s.db, sessionKey, role, content, runID)
+}
+
+type sqlExecutor interface {
+	Exec(query string, args ...any) (sql.Result, error)
+}
+
+func saveSessionMessageV2(db sqlExecutor, sessionKey, role, content, runID string) error {
+	_, err := db.Exec(`
 		INSERT INTO session_messages_v2 (session_key, role, content, run_id)
 		VALUES (?, ?, ?, ?)
 	`, sessionKey, role, content, runID)
 	if err != nil {
 		return err
 	}
-	_, err = s.db.Exec(`
+	_, err = db.Exec(`
 		UPDATE sessions_v2 SET message_count = message_count + 1, updated_at = CURRENT_TIMESTAMP
 		WHERE session_key = ?
 	`, sessionKey)

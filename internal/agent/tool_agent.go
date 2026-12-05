@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strconv"
 	"strings"
 	"time"
@@ -17,8 +18,8 @@ import (
 	"ok-gobot/internal/tools"
 )
 
-// DefaultToolTimeout defines when a long-running tool call is moved into a
-// subagent so the main conversation can stay responsive. Tests may override it.
+// DefaultToolTimeout is how long a chat waits before reporting that a tool
+// is still running in the background.
 var DefaultToolTimeout = 20 * time.Second
 
 // ToolEventType constants for tool lifecycle events
@@ -38,10 +39,13 @@ type ToolEvent struct {
 	Denial     *tools.ToolDenial // non-nil when the tool was blocked by policy
 }
 
-// ToolTimeoutSpawnFunc is called when a tool execution exceeds ToolTimeout.
-// It receives the tool name and raw JSON arguments and returns a user-visible
-// notification string.
-type ToolTimeoutSpawnFunc func(toolName, argsJSON string) string
+type toolResult struct {
+	output string
+	err    error
+}
+
+// A true return transfers cancellation and result delivery to the callback.
+type toolTimeoutFunc func(ctx context.Context, cancel context.CancelFunc, toolName string, result <-chan toolResult) bool
 
 // ToolCallingAgent handles AI requests with tool invocation
 type ToolCallingAgent struct {
@@ -59,8 +63,8 @@ type ToolCallingAgent struct {
 	onToolEvent    func(event ToolEvent)
 	onDelta        func(delta string) // fired for each streamed text token
 	onDeltaReset   func()             // fired when tool calls follow streaming text (content discarded)
-	ToolTimeout    time.Duration      // max duration for a single tool call before auto-spawn (0 = no limit)
-	onToolTimeout  ToolTimeoutSpawnFunc
+	ToolTimeout    time.Duration      // foreground wait before offering handoff (0 = no handoff)
+	onToolTimeout  toolTimeoutFunc
 	hookRunner     *HookRunner // lifecycle hook executor (nil = no hooks)
 	reflector      *Reflector  // optional; when set, tool failures trigger async reflection
 
@@ -90,9 +94,9 @@ func (a *ToolCallingAgent) SetDeltaResetCallback(cb func()) {
 	a.onDeltaReset = cb
 }
 
-// SetToolTimeoutCallback sets a callback that fires when a tool call exceeds
-// ToolTimeout.
-func (a *ToolCallingAgent) SetToolTimeoutCallback(timeout time.Duration, cb ToolTimeoutSpawnFunc) {
+// setToolTimeoutCallback offers the in-flight result for background delivery
+// when a tool call exceeds the foreground wait.
+func (a *ToolCallingAgent) setToolTimeoutCallback(timeout time.Duration, cb toolTimeoutFunc) {
 	a.ToolTimeout = timeout
 	a.onToolTimeout = cb
 }
@@ -195,7 +199,7 @@ func (a *ToolCallingAgent) ProcessRequestWithContent(
 	)
 
 	// Fire SessionStart hook before any LLM work begins.
-	a.hookRunner.RunSessionStart(userMessage)
+	a.hookRunner.RunSessionStart(ctx, userMessage)
 
 	// Build system prompt
 	systemPrompt := a.buildSystemPrompt()
@@ -247,7 +251,7 @@ func (a *ToolCallingAgent) ProcessRequestWithContent(
 
 	// Fire SessionEnd hook when the function returns, capturing the final state.
 	defer func() {
-		a.hookRunner.RunSessionEnd(finalResponse, usedTools)
+		a.hookRunner.RunSessionEnd(ctx, finalResponse, usedTools)
 	}()
 
 	// Resolve streaming client once so we don't re-type-assert on every iteration.
@@ -269,6 +273,9 @@ iterationLoop:
 
 		if err != nil {
 			logger.Warnf("ToolAgent: CompleteWithTools failed on iteration %d: %v", iteration+1, err)
+			if ctx.Err() != nil && len(toolResults) == 0 {
+				return nil, ctx.Err()
+			}
 			// If we already executed tools, return collected results instead of fallback
 			if len(toolResults) > 0 {
 				summary := strings.Join(toolResults, "\n\n")
@@ -286,6 +293,9 @@ iterationLoop:
 					IsFallback:       true,
 					MemoryContext:    memoryPack,
 				}, nil
+			}
+			if a.onDelta != nil && hasStreaming && errors.Is(err, io.ErrUnexpectedEOF) {
+				return nil, err
 			}
 			// First iteration — fallback to legacy
 			legacyResp, legacyErr := a.processLegacyToolCall(ctx, messages)
@@ -345,9 +355,9 @@ iterationLoop:
 				}
 
 				// Fire PreToolUse lifecycle hook.
-				a.hookRunner.RunPreToolUse(functionName, arguments)
+				a.hookRunner.RunPreToolUse(ctx, functionName, arguments)
 
-				// Execute tool with optional timeout-triggered subagent spawn.
+				// Execute tool with optional background handoff.
 				result, err := a.executeToolWithTimeout(ctx, functionName, arguments)
 
 				// Check for structured denial (estop / policy block).
@@ -379,9 +389,6 @@ iterationLoop:
 					}
 					a.onToolEvent(ToolEvent{ToolName: functionName, Type: ToolEventFinished, Output: out, FullOutput: result, Err: err, Denial: denial})
 				}
-
-				// Fire PostToolUse lifecycle hook.
-				a.hookRunner.RunPostToolUse(functionName, arguments, result, err)
 
 				logger.Tracef("ToolAgent: tool %s result (%d chars): %.500s", functionName, len(result), result)
 
@@ -607,6 +614,22 @@ func (a *ToolCallingAgent) processWithStreamingClient(
 	toolDefs []ai.ToolDefinition,
 ) (*ai.ChatCompletionResponse, error) {
 	ch := streamClient.CompleteStreamWithTools(ctx, messages, toolDefs)
+	drain := func() {
+		go func() {
+			timer := time.NewTimer(time.Second)
+			defer timer.Stop()
+			for {
+				select {
+				case <-timer.C:
+					return
+				case _, open := <-ch:
+					if !open {
+						return
+					}
+				}
+			}
+		}()
+	}
 
 	const toolCallMarker = "\n__TOOL_CALLS__:"
 	var contentBuilder strings.Builder
@@ -615,17 +638,28 @@ func (a *ToolCallingAgent) processWithStreamingClient(
 	var streamedImages []ai.InlineImage
 	chunksSeen := 0
 
-	for chunk := range ch {
+	for {
+		var chunk ai.StreamChunk
+		var open bool
+		select {
+		case <-ctx.Done():
+			drain()
+			return nil, ctx.Err()
+		case chunk, open = <-ch:
+		}
+		if !open {
+			break
+		}
 		chunksSeen++
 		if chunk.FinishReason != "" {
 			terminalFinishReason = chunk.FinishReason
 		}
 		if chunk.Error != nil {
-			// Drain remaining chunks so the goroutine can exit.
-			go func() {
-				for range ch {
-				}
-			}()
+			drain()
+			if ctx.Err() == nil && errors.Is(chunk.Error, io.ErrUnexpectedEOF) && (contentBuilder.Len() > 0 || len(streamedImages) > 0) {
+				terminalFinishReason = "incomplete"
+				break
+			}
 			return nil, chunk.Error
 		}
 
@@ -644,11 +678,7 @@ func (a *ToolCallingAgent) processWithStreamingClient(
 				}
 			}
 			toolCallsJSON = content[idx+len(toolCallMarker):]
-			// Drain remaining chunks to allow the goroutine to exit cleanly.
-			go func() {
-				for range ch {
-				}
-			}()
+			drain()
 			break
 		}
 
@@ -887,59 +917,66 @@ func (a *ToolCallingAgent) parseToolCall(response string) *ToolCall {
 	return &toolCall
 }
 
-// executeToolWithTimeout wraps executeToolFromJSON with an optional deadline.
-// If ToolTimeout > 0 and onToolTimeout is set, the tool runs in a goroutine
-// with a deadline. If the deadline fires, the callback spawns the work as a
-// subagent and a notification string is returned as the tool "result" so the
-// model can inform the user.
-func (a *ToolCallingAgent) executeToolWithTimeout(ctx context.Context, toolName, argsJSON string) (out string, err error) {
-	// Telemetry lives here, not in executeToolFromJSON: on the timeout-spawn
-	// path the tool keeps running in a detached goroutine, so logging there
-	// would report ok=false long after this call already returned success —
-	// telemetry that lies is worse than none. Named returns + defer give one
-	// line per call describing what the agent loop actually received.
-	start := time.Now()
-	spawned := false
-	defer func() { logToolCall(toolName, start, len(out), err, spawned) }()
+// executeToolWithTimeout can hand off a slow tool's eventual result without
+// cancelling or restarting the invocation.
+func (a *ToolCallingAgent) executeToolWithTimeout(ctx context.Context, toolName, argsJSON string) (string, error) {
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
 
 	// Tools that manage their own deadline (browser_task via SubmitAndWait,
-	// image_gen via the AI client's internal timeout) declare it through
-	// OwnsTimeout and skip the generic timeout.
-	selfBounded := false
-	if tool, ok := a.tools.Get(toolName); ok {
-		selfBounded = tools.OwnsTimeout(tool)
-	}
-	if a.ToolTimeout <= 0 || a.onToolTimeout == nil || selfBounded {
-		return a.executeToolFromJSON(ctx, toolName, argsJSON)
+	// image_gen via the AI client's internal timeout) skip handoff.
+	tool, _ := a.tools.Get(toolName)
+	toolCtx := ctx
+	var toolCancel context.CancelFunc
+	var foreground <-chan time.Time
+	var capDone <-chan struct{}
+	detached := false
+	if a.ToolTimeout > 0 && a.onToolTimeout != nil && !tools.OwnsTimeout(tool) {
+		toolCtx, toolCancel = context.WithTimeout(context.WithoutCancel(ctx), delegation.DefaultMaxDuration)
+		capDone = toolCtx.Done()
+		defer func() {
+			if !detached {
+				toolCancel()
+			}
+		}()
+		timer := time.NewTimer(a.ToolTimeout)
+		defer timer.Stop()
+		foreground = timer.C
 	}
 
-	type toolResult struct {
-		output string
-		err    error
-	}
-
-	toolCtx, toolCancel := context.WithTimeout(ctx, a.ToolTimeout)
-	defer toolCancel()
-
+	start := time.Now()
 	ch := make(chan toolResult, 1)
 	go func() {
-		out, err := a.executeToolFromJSON(toolCtx, toolName, argsJSON)
-		ch <- toolResult{out, err}
+		output, toolErr := a.executeToolFromJSON(toolCtx, toolName, argsJSON)
+		a.hookRunner.RunPostToolUse(toolCtx, toolName, argsJSON, output, toolErr)
+		// The run may have returned on cancellation or handed off the tool.
+		logToolCall(toolName, start, len(output), toolErr)
+		ch <- toolResult{output, toolErr}
 	}()
 
-	select {
-	case res := <-ch:
-		return res.output, res.err
-	case <-toolCtx.Done():
-		if ctx.Err() != nil {
-			// Parent context cancelled (user interrupt, shutdown) — propagate.
+	for {
+		select {
+		case result := <-ch:
+			return result.output, result.err
+		case <-ctx.Done():
 			return "", ctx.Err()
+		case <-capDone:
+			return "", toolCtx.Err()
+		case <-foreground:
+			if ctx.Err() != nil {
+				return "", ctx.Err()
+			}
+			select {
+			case result := <-ch:
+				return result.output, result.err
+			default:
+			}
+			if a.onToolTimeout(toolCtx, toolCancel, toolName, ch) {
+				detached = true
+				return fmt.Sprintf("Tool '%s' is still running in the background. The result will arrive separately; do not run it again.", toolName), nil
+			}
 		}
-		// Tool exceeded timeout — spawn as subagent.
-		logger.Warnf("ToolAgent: tool %s exceeded %s timeout, spawning subagent", toolName, a.ToolTimeout)
-		notification := a.onToolTimeout(toolName, argsJSON)
-		spawned = true
-		return notification, nil
 	}
 }
 
@@ -1089,7 +1126,7 @@ func stringifyToolArg(value interface{}) string {
 func (a *ToolCallingAgent) executeTool(ctx context.Context, toolCall *ToolCall) (string, error) {
 	start := time.Now()
 	out, err := a.executeToolInner(ctx, toolCall)
-	logToolCall(toolCall.Name, start, len(out), err, false)
+	logToolCall(toolCall.Name, start, len(out), err)
 	return out, err
 }
 

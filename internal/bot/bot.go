@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -34,6 +35,8 @@ type Bot struct {
 	ctx                   context.Context // bot lifetime context, set during Start
 	api                   *telebot.Bot
 	store                 *storage.Store
+	outboxDirectMu        sync.Mutex
+	outboxDirect          map[int64]struct{}
 	ai                    ai.Client
 	streamingAI           ai.StreamingClient
 	aiConfig              AIConfig
@@ -98,6 +101,8 @@ type MemoryStatusProvider interface {
 
 // AIConfig holds AI configuration for status display
 type AIConfig struct {
+	StreamTimeouts         ai.StreamTimeouts
+	TurnTimeout            time.Duration
 	Provider               string
 	Model                  string
 	ModelTier              string
@@ -174,8 +179,8 @@ func New(token string, store *storage.Store, aiClient ai.Client, aiCfg AIConfig,
 		PatternStore:     store,
 		EmergencyStop:    store,
 		AIClient:         aiClient,
-		SkillVersionSaveFunc: func(path string) error {
-			return bootstrap.SaveSkillVersion(path, bootstrap.DefaultMaxVersions)
+		SkillVersionSaveFunc: func(root *os.Root, path string) error {
+			return bootstrap.SaveSkillVersionInRoot(root, path, bootstrap.DefaultMaxVersions)
 		},
 	}
 	// Wire optional session memory tools (off by default; opt-in via
@@ -283,6 +288,7 @@ func New(token string, store *storage.Store, aiClient ai.Client, aiCfg AIConfig,
 		Registry:           agentRegistry,
 		DefaultPersonality: personality,
 		AIConfig: agent.AIResolverConfig{
+			StreamTimeouts:         aiCfg.StreamTimeouts,
 			Provider:               aiCfg.Provider,
 			Model:                  aiCfg.Model,
 			APIKey:                 aiCfg.APIKey,
@@ -307,7 +313,7 @@ func New(token string, store *storage.Store, aiClient ai.Client, aiCfg AIConfig,
 		Router:        modelRouter,
 		MemoryManager: memoryManager,
 	}
-	b.hub = agent.NewRuntimeHub(resolver)
+	b.hub = agent.NewRuntimeHubWithTimeout(resolver, aiCfg.TurnTimeout)
 	b.resolver = resolver
 
 	// Wire hub as subagent submitter for browser_task tool.
@@ -619,10 +625,10 @@ func (b *Bot) handleMessage(ctx context.Context, c telebot.Context) error {
 		return err
 	}
 
-	// Check for stop phrase first — cancel any active run before confirming.
+	// Check for stop phrase first — cancel active and handed-off work before confirming.
 	if b.safety.IsStopPhrase(content) {
 		sessionKey := sessionKeyForChat(msg.Chat)
-		b.hub.Cancel(sessionKey)
+		b.hub.CancelChat(sessionKey, chatID)
 		return c.Send(agent.GetStopPhraseResponse())
 	}
 
@@ -830,6 +836,7 @@ func (b *Bot) getAIClientForModelAndThinkLevel(model, thinkLevel string) ai.Clie
 		ChatGPTAuthFile:    b.aiConfig.ChatGPTAuthFile,
 		ChatGPTCodexHome:   b.aiConfig.ChatGPTCodexHome,
 		ChatGPTCodexBinary: b.aiConfig.ChatGPTCodexBinary,
+		StreamTimeouts:     b.aiConfig.StreamTimeouts,
 	}
 
 	client, err := ai.NewClient(cfg)
@@ -868,6 +875,7 @@ func (b *Bot) getAIClientForSession(chatID int64) ai.Client {
 		ChatGPTAuthFile:    b.aiConfig.ChatGPTAuthFile,
 		ChatGPTCodexHome:   b.aiConfig.ChatGPTCodexHome,
 		ChatGPTCodexBinary: b.aiConfig.ChatGPTCodexBinary,
+		StreamTimeouts:     b.aiConfig.StreamTimeouts,
 	}
 
 	client, err := ai.NewClient(cfg)
@@ -1109,7 +1117,7 @@ func (b *Bot) SendMessage(chatID int64, text string) error {
 	return err
 }
 
-// AbortRun cancels the active run for chatID, if any.
+// AbortRun cancels the active run and handed-off tools for chatID.
 // It tries both DM and group session keys.
 func (b *Bot) AbortRun(chatID int64) error {
 	b.hub.Cancel(agent.NewDMSessionKey(chatID))
@@ -1329,9 +1337,9 @@ func (b *Bot) takeAckHandle(chatID int64) *AckHandle {
 }
 
 // updateAckStatus edits an existing lifecycle placeholder to the provided job state.
-func (b *Bot) updateAckStatus(handle *AckHandle, status telegramJobStatus, detail string) {
+func (b *Bot) updateAckStatus(handle *AckHandle, status telegramJobStatus, detail string) bool {
 	if handle == nil || handle.Message == nil {
-		return
+		return false
 	}
 	// Stop the attached live editor and drain its in-flight edit first, so a
 	// late spinner frame cannot overwrite the terminal status text.
@@ -1343,7 +1351,9 @@ func (b *Bot) updateAckStatus(handle *AckHandle, status telegramJobStatus, detai
 	}
 	if _, err := b.api.Edit(handle.Message, formatTelegramJobStatus(status, detail)); err != nil {
 		log.Printf("[ack] failed to update placeholder for chat=%d job=%s: %v", handle.ChatID, handle.JobID, err)
+		return false
 	}
+	return true
 }
 
 // sendImmediateAck sends a lifecycle placeholder immediately upon receiving an inbound

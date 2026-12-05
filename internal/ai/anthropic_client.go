@@ -161,6 +161,8 @@ func (c *AnthropicClient) CompleteStreamWithTools(ctx context.Context, messages 
 
 	go func() {
 		defer close(ch)
+		stream := newStreamWatchdog(ctx, c.config)
+		defer stream.close()
 
 		apiKey, err := c.resolveAPIKey(ctx)
 		if err != nil {
@@ -181,7 +183,7 @@ func (c *AnthropicClient) CompleteStreamWithTools(ctx context.Context, messages 
 			Thinking:  thinking,
 		}
 
-		resp, err := c.startStreamRequest(ctx, reqBody, apiKey)
+		resp, err := c.startStreamRequest(stream.ctx, reqBody, apiKey)
 		if err != nil {
 			ch <- StreamChunk{Error: fmt.Errorf("request failed: %w", err)}
 			return
@@ -192,7 +194,7 @@ func (c *AnthropicClient) CompleteStreamWithTools(ctx context.Context, messages 
 			if refreshed, refreshErr := c.forceRefreshOAuthToken(ctx); refreshErr == nil && refreshed != "" && refreshed != apiKey {
 				apiKey = refreshed
 				c.config.APIKey = refreshed
-				resp, err = c.startStreamRequest(ctx, reqBody, apiKey)
+				resp, err = c.startStreamRequest(stream.ctx, reqBody, apiKey)
 				if err != nil {
 					ch <- StreamChunk{Error: fmt.Errorf("request failed after OAuth refresh: %w", err)}
 					return
@@ -200,9 +202,14 @@ func (c *AnthropicClient) CompleteStreamWithTools(ctx context.Context, messages 
 			}
 		}
 		defer resp.Body.Close()
+		stream.start()
 
 		if resp.StatusCode != http.StatusOK {
-			body, _ := io.ReadAll(resp.Body)
+			body, err := io.ReadAll(resp.Body)
+			if err := stream.readError(err); err != nil {
+				ch <- StreamChunk{Error: err, Done: true}
+				return
+			}
 			ch <- StreamChunk{Error: fmt.Errorf("API error (status %d): %s", resp.StatusCode, strings.TrimSpace(string(body)))}
 			return
 		}
@@ -210,15 +217,13 @@ func (c *AnthropicClient) CompleteStreamWithTools(ctx context.Context, messages 
 		toolCalls := make(map[int]*ToolCall)
 		toolCallArgs := make(map[int]*strings.Builder)
 		finishReason := ""
+		messageStopped := false
 
 		scanner := bufio.NewScanner(resp.Body)
 		scanner.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
 
 		var dataLines []string
 		handleEvent := func(data string) (bool, error) {
-			if data == "" {
-				return false, nil
-			}
 			if data == "[DONE]" {
 				return true, nil
 			}
@@ -238,9 +243,8 @@ func (c *AnthropicClient) CompleteStreamWithTools(ctx context.Context, messages 
 					Message string `json:"message"`
 				} `json:"error,omitempty"`
 			}
-			if err := json.Unmarshal([]byte(data), &evt); err != nil {
-				// Ignore malformed keepalive chunks instead of killing stream.
-				return false, nil
+			if ok, err := stream.parse(data, &evt); !ok {
+				return false, err
 			}
 
 			switch evt.Type {
@@ -292,6 +296,7 @@ func (c *AnthropicClient) CompleteStreamWithTools(ctx context.Context, messages 
 				}
 				return true, fmt.Errorf("Anthropic stream error")
 			case "message_stop":
+				messageStopped = true
 				return true, nil
 			}
 
@@ -309,8 +314,8 @@ func (c *AnthropicClient) CompleteStreamWithTools(ctx context.Context, messages 
 
 		for scanner.Scan() {
 			select {
-			case <-ctx.Done():
-				ch <- StreamChunk{Error: ctx.Err(), Done: true}
+			case <-stream.ctx.Done():
+				ch <- StreamChunk{Error: context.Cause(stream.ctx), Done: true}
 				return
 			default:
 			}
@@ -328,20 +333,21 @@ func (c *AnthropicClient) CompleteStreamWithTools(ctx context.Context, messages 
 				continue
 			}
 
-			if strings.HasPrefix(line, "data:") {
-				dataLines = append(dataLines, strings.TrimSpace(strings.TrimPrefix(line, "data:")))
+			if data, ok := streamData(line); ok {
+				dataLines = append(dataLines, data)
 			}
 		}
 
-		if stop, err := flushData(); err != nil {
+		if err := stream.readError(scanner.Err()); err != nil {
+			ch <- StreamChunk{Error: fmt.Errorf("stream read error: %w", err), Done: true}
+			return
+		}
+		if _, err := flushData(); err != nil {
 			ch <- StreamChunk{Error: err, Done: true}
 			return
-		} else if stop {
-			// no-op
 		}
-
-		if err := scanner.Err(); err != nil {
-			ch <- StreamChunk{Error: fmt.Errorf("stream read error: %w", err), Done: true}
+		if !messageStopped {
+			ch <- StreamChunk{FinishReason: "incomplete", Done: true}
 			return
 		}
 
@@ -458,9 +464,7 @@ func (c *AnthropicClient) startStreamRequest(ctx context.Context, reqBody Anthro
 
 	c.applyHeaders(req, apiKey, reqBody.Thinking, true)
 
-	// Streaming requests should not use the static client timeout.
-	streamClient := &http.Client{}
-	return streamClient.Do(req)
+	return streamHTTPClient(c.config.StreamTimeouts).Do(req)
 }
 
 func (c *AnthropicClient) messagesURL(apiKey string) string {

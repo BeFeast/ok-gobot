@@ -2,6 +2,7 @@ package bot
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"strings"
@@ -60,21 +61,34 @@ func (b *Bot) handleBtwCommand(c telebot.Context) error {
 			Session:     session,
 			History:     history,
 			Context:     context.Background(),
+			Detached:    true,
 			MemoryScope: b.memoryRecallContext(chatID, senderIDFromMessage(c.Message()), string(chat.Type), btwKey),
 			ExecAllowed: b.operatorPrivateChat(senderIDFromMessage(c.Message()), string(chat.Type)),
 		})
 
 		var result *agent.AgentResponse
+		var runErr error
 		for ev := range events {
 			if ev.Type == agent.RunEventDone {
 				result = ev.Result
 			}
+			runErr = ev.Err
 		}
 
 		if result == nil {
-			if ackMsg != nil {
-				b.api.Edit(ackMsg, "❌ Side query failed.") //nolint:errcheck
+			text := "❌ Side query failed."
+			switch {
+			case errors.Is(runErr, context.DeadlineExceeded):
+				text = "⌛ Side query timed out."
+			case errors.Is(runErr, context.Canceled):
+				text = "🛑 Side query stopped."
 			}
+			if ackMsg != nil {
+				if _, err := b.api.Edit(ackMsg, text); err == nil {
+					return
+				}
+			}
+			b.api.Send(chat, text) //nolint:errcheck
 			return
 		}
 

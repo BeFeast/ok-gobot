@@ -181,6 +181,12 @@ the model is told to read the skill's `SKILL.md` and follow it for `<request>`.
 Sending the command without a request opens a guided `ForceReply` asking what
 the skill should do. Approval gating for `host_task`/`exec` is unchanged.
 
+The `exec` status line reports `snapshot=readonly` for read-only commands.
+For changes, it reports `snapshot=none` when no snapshotter ran,
+`snapshot=FAILED` when no backend captured a restore point, or the observed
+backend outcomes. A partial btrfs result lists each captured root with its
+restore path and marks each failed root separately.
+
 The menu is re-registered at startup, on `/reload`, and whenever the bootstrap
 watcher sees a skill installed or removed.
 

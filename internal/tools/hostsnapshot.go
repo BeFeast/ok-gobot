@@ -2,7 +2,9 @@ package tools
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -64,9 +66,9 @@ func NewBtrfsSnapshotter() *BtrfsSnapshotter {
 	}
 }
 
-func (b *BtrfsSnapshotter) Snapshot(ctx context.Context, tag string) (string, error) {
+func (b *BtrfsSnapshotter) snapshot(ctx context.Context) (captured, failed []string, err error) {
 	if b == nil || len(b.Subvolumes) == 0 {
-		return "", fmt.Errorf("btrfs snapshotter not configured")
+		return nil, []string{"btrfs:FAILED"}, fmt.Errorf("btrfs snapshotter not configured")
 	}
 	timeout := b.Timeout
 	if timeout <= 0 {
@@ -76,18 +78,20 @@ func (b *BtrfsSnapshotter) Snapshot(ctx context.Context, tag string) (string, er
 	defer cancel()
 
 	stamp := time.Now().Format("20060102T150405.000")
-	var made []string
+	var failures []error
 	for _, sv := range b.Subvolumes {
 		base := filepath.Base(sv)
 		dest := filepath.Join(b.SnapshotsDir, base+"-"+stamp)
 		cmd := exec.CommandContext(ctx, b.Binary, "subvolume", "snapshot", "-r", sv, dest)
 		if out, err := cmd.CombinedOutput(); err != nil {
-			return "", fmt.Errorf("btrfs snapshot %s failed: %w: %s", base, err, strings.TrimSpace(string(out)))
+			failed = append(failed, fmt.Sprintf("btrfs:%q=FAILED", sv))
+			failures = append(failures, fmt.Errorf("btrfs snapshot %s failed: %w: %s", sv, err, strings.TrimSpace(string(out))))
+			continue
 		}
-		made = append(made, base)
+		captured = append(captured, fmt.Sprintf("btrfs:%q=%q", sv, dest))
 		b.prune(ctx, base)
 	}
-	return stamp, nil
+	return captured, failed, errors.Join(failures...)
 }
 
 // prune deletes all but the newest Keep snapshots for a subvolume base name.
@@ -207,8 +211,10 @@ func (s *ResticSnapshotter) Snapshot(ctx context.Context, tag string) (string, e
 
 // RunSnapshotter captures a restore point across both storage backends: instant
 // btrfs snapshots for the migrated workspaces and a restic snapshot for the
-// ext4-resident ones. Best-effort — a failure in one backend never blocks the
-// run (yolo); the note records what was actually captured.
+// ext4-resident ones. A failure in one backend never blocks the run; the id
+// records what was actually captured. When no backend captured anything,
+// Snapshot returns an error so the caller can report that no restore point
+// exists.
 type RunSnapshotter struct {
 	Btrfs  *BtrfsSnapshotter
 	Restic *ResticSnapshotter
@@ -226,25 +232,93 @@ func (r *RunSnapshotter) Snapshot(ctx context.Context, tag string) (string, erro
 	if r == nil {
 		return "", fmt.Errorf("snapshotter not configured")
 	}
-	var parts []string
+	var captured, failed []string
+	var errs []error
 	if r.Btrfs != nil {
-		if id, err := r.Btrfs.Snapshot(ctx, tag); err != nil {
-			parts = append(parts, "btrfs:FAILED")
-		} else {
-			parts = append(parts, "btrfs:"+id)
-		}
+		made, missed, err := r.Btrfs.snapshot(ctx)
+		captured = append(captured, made...)
+		failed = append(failed, missed...)
+		errs = append(errs, err)
 	}
 	if r.Restic != nil {
 		if id, err := r.Restic.Snapshot(ctx, tag); err != nil {
-			parts = append(parts, "restic:FAILED")
+			failed = append(failed, "restic:FAILED")
+			errs = append(errs, err)
 		} else if id != "" {
-			parts = append(parts, "restic:"+id)
+			captured = append(captured, "restic:"+id)
 		} else {
-			parts = append(parts, "restic:unchanged")
+			captured = append(captured, "restic:unchanged")
 		}
 	}
-	if len(parts) == 0 {
-		return "", fmt.Errorf("no snapshot backend available")
+	if len(captured) == 0 {
+		if len(failed) == 0 {
+			return "", fmt.Errorf("no snapshot backend available")
+		}
+		return "", fmt.Errorf("every snapshot backend failed: %w", errors.Join(errs...))
 	}
-	return strings.Join(parts, " "), nil
+	if err := errors.Join(errs...); err != nil {
+		log.Printf("[exec] partial pre-run snapshot: %v", err)
+	}
+	return strings.Join(append(captured, failed...), ","), nil
+}
+
+// SnapshotCoverage describes which restore points a snapshotter can take on
+// this host, as found by a cheap probe (no snapshot is taken).
+type SnapshotCoverage struct {
+	// Backends lists the usable backends, e.g. "btrfs", "restic".
+	Backends []string
+	// Roots lists the directories a snapshot would capture.
+	Roots []string
+}
+
+// Available reports whether at least one backend looks usable.
+func (c SnapshotCoverage) Available() bool { return len(c.Backends) > 0 }
+
+// SnapshotProber is implemented by snapshotters that can report their coverage
+// without taking a snapshot.
+type SnapshotProber interface {
+	Probe() SnapshotCoverage
+}
+
+// Probe checks the host layout cheaply: the btrfs paths and binary, the restic
+// binary, password file, initialized repository and existing roots. A backend
+// that passes the probe can still fail at snapshot time; the exec status line
+// reports the real outcome.
+func (r *RunSnapshotter) Probe() SnapshotCoverage {
+	var cov SnapshotCoverage
+	if r == nil {
+		return cov
+	}
+	if b := r.Btrfs; b != nil && len(b.Subvolumes) > 0 && binaryAvailable(b.Binary) {
+		if _, err := os.Stat(b.SnapshotsDir); err == nil {
+			var subs []string
+			for _, sv := range b.Subvolumes {
+				if _, err := os.Stat(sv); err == nil {
+					subs = append(subs, sv)
+				}
+			}
+			if len(subs) > 0 {
+				cov.Backends = append(cov.Backends, "btrfs")
+				cov.Roots = append(cov.Roots, subs...)
+			}
+		}
+	}
+	if s := r.Restic; s != nil && binaryAvailable(s.Binary) {
+		_, pfErr := os.Stat(s.PasswordFile)
+		_, cfgErr := os.Stat(filepath.Join(s.Repo, "config"))
+		roots := s.existingRoots()
+		if pfErr == nil && cfgErr == nil && len(roots) > 0 {
+			cov.Backends = append(cov.Backends, "restic")
+			cov.Roots = append(cov.Roots, roots...)
+		}
+	}
+	return cov
+}
+
+func binaryAvailable(name string) bool {
+	if name == "" {
+		return false
+	}
+	_, err := exec.LookPath(name)
+	return err == nil
 }

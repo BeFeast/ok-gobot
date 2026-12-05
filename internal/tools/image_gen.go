@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"ok-gobot/internal/ai"
+	"ok-gobot/internal/privfs"
 )
 
 // ImageGenerator interface for image generation providers
@@ -131,8 +132,10 @@ func (g *OpenAIImageGenerator) Generate(ctx context.Context, prompt string, opts
 	}
 
 	// Save to temp file
-	tempDir := filepath.Join(os.TempDir(), "okgobot-images")
-	os.MkdirAll(tempDir, 0700)
+	tempDir := privfs.UserTempPath("okgobot-images")
+	if err := privfs.EnsureDir(tempDir); err != nil {
+		return nil, fmt.Errorf("image dir: %w", err)
+	}
 
 	filename := fmt.Sprintf("img_%d.png", time.Now().UnixNano())
 	filePath := filepath.Join(tempDir, filename)
@@ -177,7 +180,7 @@ func (g *nativeImageGenerator) Generate(ctx context.Context, prompt string, opts
 		return nil, err
 	}
 
-	if err := os.MkdirAll(g.tempDir, 0700); err != nil {
+	if err := privfs.EnsureDir(g.tempDir); err != nil {
 		return nil, fmt.Errorf("failed to create image dir: %w", err)
 	}
 	filePath := filepath.Join(g.tempDir, fmt.Sprintf("img_%d.png", time.Now().UnixNano()))
@@ -209,8 +212,7 @@ type ImageTool struct {
 
 // NewImageTool creates a new image generation tool
 func NewImageTool(apiKey, baseURL string) *ImageTool {
-	tempDir := filepath.Join(os.TempDir(), "okgobot-images")
-	os.MkdirAll(tempDir, 0700)
+	tempDir := privfs.UserTempPath("okgobot-images")
 
 	return &ImageTool{
 		generator:    NewOpenAIImageGenerator(apiKey, baseURL),
@@ -224,8 +226,7 @@ func NewImageTool(apiKey, baseURL string) *ImageTool {
 // backend's native image capability. model/size/quality are configured
 // defaults; per-call parameters override them.
 func NewNativeImageTool(client ai.ImageGenerationClient, model, size, quality string) *ImageTool {
-	tempDir := filepath.Join(os.TempDir(), "okgobot-images")
-	os.MkdirAll(tempDir, 0700)
+	tempDir := privfs.UserTempPath("okgobot-images")
 
 	return &ImageTool{
 		generator: &nativeImageGenerator{

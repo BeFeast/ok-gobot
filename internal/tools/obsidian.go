@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -88,52 +89,34 @@ func (o *ObsidianTool) Execute(ctx context.Context, args ...string) (string, err
 	}
 }
 
-// resolveVaultPath resolves and validates a path is within the vault, following symlinks.
-func (o *ObsidianTool) resolveVaultPath(relativePath string) (string, error) {
+func (o *ObsidianTool) openVaultPath(relativePath string, create bool) (*os.Root, string, error) {
 	if o == nil || strings.TrimSpace(o.VaultPath) == "" {
-		return "", fmt.Errorf("Obsidian vault directory is not configured")
+		return nil, "", fmt.Errorf("Obsidian vault directory is not configured")
 	}
-	relativePath = filepath.Clean(relativePath)
-	if strings.HasPrefix(relativePath, "..") {
-		return "", fmt.Errorf("invalid path: cannot traverse outside vault")
-	}
-	fullPath := filepath.Join(o.VaultPath, relativePath)
+	return openWorkspacePath(context.Background(), o.Name(), o.VaultPath, relativePath, create)
+}
 
-	resolvedVault, err := filepath.EvalSymlinks(o.VaultPath)
-	if err != nil {
-		resolvedVault = o.VaultPath
+// notePath adds the default extension before the resulting path is opened.
+// Explicit extensions such as .yaml are kept.
+func notePath(path string) string {
+	path = filepath.Clean(path)
+	if filepath.Ext(path) == "" {
+		return path + ".md"
 	}
-
-	// For existing paths, resolve symlinks; for new paths, resolve parent.
-	resolvedPath, err := filepath.EvalSymlinks(fullPath)
-	if err != nil {
-		parent, pErr := filepath.EvalSymlinks(filepath.Dir(fullPath))
-		if pErr != nil {
-			parent = filepath.Dir(fullPath)
-		}
-		resolvedPath = filepath.Join(parent, filepath.Base(fullPath))
-	}
-
-	rootWithSep := resolvedVault + string(os.PathSeparator)
-	if resolvedPath != resolvedVault && !strings.HasPrefix(resolvedPath, rootWithSep) {
-		return "", fmt.Errorf("path resolves outside vault")
-	}
-	return fullPath, nil
+	return path
 }
 
 // ReadNote reads a note from the vault
 func (o *ObsidianTool) ReadNote(relativePath string) (string, error) {
-	fullPath, err := o.resolveVaultPath(relativePath)
+	root, rel, err := o.openVaultPath(notePath(relativePath), false)
+	if os.IsNotExist(err) {
+		return "", fmt.Errorf("note not found: %s", relativePath)
+	}
 	if err != nil {
 		return "", err
 	}
-
-	// Extensionless paths are notes; explicit extensions such as .yaml are kept.
-	if filepath.Ext(fullPath) == "" {
-		fullPath += ".md"
-	}
-
-	content, err := os.ReadFile(fullPath)
+	defer root.Close()
+	content, err := root.ReadFile(rel)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return "", fmt.Errorf("note not found: %s", relativePath)
@@ -149,35 +132,30 @@ func (o *ObsidianTool) WriteNote(relativePath string, content string) error {
 	if o.ReadOnly {
 		return ErrObsidianReadOnly
 	}
-	fullPath, err := o.resolveVaultPath(relativePath)
-	if err != nil {
-		return err
-	}
-
+	path := notePath(relativePath)
 	if err := o.checkFixedLayout(relativePath); err != nil {
 		return err
 	}
-
-	// Extensionless paths are notes; explicit extensions such as .yaml are kept.
-	if filepath.Ext(fullPath) == "" {
-		fullPath += ".md"
+	root, rel, err := o.openVaultPath(path, true)
+	if err != nil {
+		return err
 	}
-
-	// Ensure directory exists
-	dir := filepath.Dir(fullPath)
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return fmt.Errorf("failed to create directory: %w", err)
-	}
+	defer root.Close()
 
 	// Markdown notes receive creation frontmatter; explicit non-Markdown files
 	// such as routing YAML are written byte-for-byte.
-	if strings.EqualFold(filepath.Ext(fullPath), ".md") && !strings.HasPrefix(content, "---") {
+	if strings.EqualFold(filepath.Ext(path), ".md") && !strings.HasPrefix(content, "---") {
 		frontmatter := fmt.Sprintf("---\ncreated: %s\n---\n\n",
 			time.Now().Format("2006-01-02 15:04"))
 		content = frontmatter + content
 	}
 
-	return os.WriteFile(fullPath, []byte(content), 0644)
+	// Write through os.Root at the vault so a symlink cannot redirect the
+	// directory creation or the write outside the vault.
+	if err := writeRootFile(root, rel, []byte(content)); err != nil {
+		return fmt.Errorf("failed to write note: %w", err)
+	}
+	return nil
 }
 
 // layoutContract marks a vault whose top-level folders are fixed by a
@@ -207,12 +185,14 @@ func (o *ObsidianTool) checkFixedLayout(relativePath string) error {
 
 // ListNotes lists notes in a directory
 func (o *ObsidianTool) ListNotes(relativePath string) (string, error) {
-	fullPath, err := o.resolveVaultPath(relativePath)
+	root, rel, err := o.openVaultPath(relativePath, false)
 	if err != nil {
 		return "", err
 	}
 
-	entries, err := os.ReadDir(fullPath)
+	defer root.Close()
+
+	entries, err := fs.ReadDir(root.FS(), filepath.ToSlash(rel))
 	if err != nil {
 		return "", err
 	}

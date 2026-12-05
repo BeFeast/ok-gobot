@@ -2,6 +2,7 @@ package bootstrap
 
 import (
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -22,11 +23,24 @@ type VersionEntry struct {
 // directory before a modification. skillFilePath is the absolute path to the
 // SKILL.md file. maxVersions controls pruning (0 → DefaultMaxVersions).
 func SaveSkillVersion(skillFilePath string, maxVersions int) error {
+	root, err := os.OpenRoot(filepath.Dir(skillFilePath))
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	return SaveSkillVersionInRoot(root, filepath.Base(skillFilePath), maxVersions)
+}
+
+// SaveSkillVersionInRoot backs up a skill using only paths within root.
+func SaveSkillVersionInRoot(root *os.Root, skillFilePath string, maxVersions int) error {
 	if maxVersions <= 0 {
 		maxVersions = DefaultMaxVersions
 	}
 
-	content, err := os.ReadFile(skillFilePath)
+	content, err := root.ReadFile(skillFilePath)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil // nothing to back up yet
@@ -36,7 +50,7 @@ func SaveSkillVersion(skillFilePath string, maxVersions int) error {
 
 	skillDir := filepath.Dir(skillFilePath)
 	versionsDir := filepath.Join(skillDir, ".versions")
-	if err := os.MkdirAll(versionsDir, 0o755); err != nil {
+	if err := root.MkdirAll(versionsDir, 0o755); err != nil {
 		return fmt.Errorf("failed to create versions directory: %w", err)
 	}
 
@@ -44,11 +58,11 @@ func SaveSkillVersion(skillFilePath string, maxVersions int) error {
 	// Include microseconds so rapid successive saves produce distinct filenames.
 	timestamp := fmt.Sprintf("%s%06d", now.Format("20060102150405"), now.Nanosecond()/1000)
 	versionFile := filepath.Join(versionsDir, "SKILL.md.v"+timestamp)
-	if err := os.WriteFile(versionFile, content, 0o644); err != nil {
+	if err := root.WriteFile(versionFile, content, 0o644); err != nil {
 		return fmt.Errorf("failed to write version file: %w", err)
 	}
 
-	return pruneOldVersions(versionsDir, maxVersions)
+	return pruneOldVersions(root, versionsDir, maxVersions)
 }
 
 // ListSkillVersions returns the version history for a skill directory,
@@ -122,8 +136,8 @@ func RollbackSkillVersion(skillDir, versionFilename string) error {
 }
 
 // pruneOldVersions removes oldest version files when the count exceeds maxVersions.
-func pruneOldVersions(versionsDir string, maxVersions int) error {
-	entries, err := os.ReadDir(versionsDir)
+func pruneOldVersions(root *os.Root, versionsDir string, maxVersions int) error {
+	entries, err := fs.ReadDir(root.FS(), filepath.ToSlash(versionsDir))
 	if err != nil {
 		return nil
 	}
@@ -142,7 +156,7 @@ func pruneOldVersions(versionsDir string, maxVersions int) error {
 
 	sort.Strings(names) // timestamp format is lexicographically sortable
 	for len(names) > maxVersions {
-		_ = os.Remove(filepath.Join(versionsDir, names[0]))
+		_ = root.Remove(filepath.Join(versionsDir, names[0]))
 		names = names[1:]
 	}
 

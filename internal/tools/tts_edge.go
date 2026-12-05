@@ -16,11 +16,8 @@ type EdgeTTSProvider struct {
 
 // NewEdgeTTSProvider creates a new Edge TTS provider
 func NewEdgeTTSProvider() *EdgeTTSProvider {
-	tempDir := filepath.Join(os.TempDir(), "okgobot-tts")
-	os.MkdirAll(tempDir, 0755)
-
 	return &EdgeTTSProvider{
-		tempDir: tempDir,
+		tempDir: ttsTempDir(),
 	}
 }
 
@@ -38,6 +35,10 @@ func (e *EdgeTTSProvider) Synthesize(ctx context.Context, text, voice string) (s
 	// Validate voice
 	if !e.isValidVoice(voice) {
 		return "", fmt.Errorf("invalid voice: %s (valid: %v)", voice, e.AvailableVoices())
+	}
+
+	if e.tempDir == "" {
+		return "", fmt.Errorf("no private TTS temp directory available")
 	}
 
 	// Generate unique filename
@@ -60,6 +61,8 @@ func (e *EdgeTTSProvider) Synthesize(ctx context.Context, text, voice string) (s
 	if _, err := os.Stat(mp3Path); err != nil {
 		return "", fmt.Errorf("edge-tts did not create output file: %w", err)
 	}
+	// edge-tts writes under the process umask; audio is bot-private.
+	_ = os.Chmod(mp3Path, 0o600)
 
 	// Convert to OGG for Telegram voice messages (if ffmpeg available)
 	oggPath := convertToOGG(mp3Path)

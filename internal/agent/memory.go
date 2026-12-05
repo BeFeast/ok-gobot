@@ -56,7 +56,7 @@ func (m *Memory) getNote(date, scopeDir string) (*DailyNote, error) {
 	if scopeDir != "" {
 		memoryDir = filepath.Join(memoryDir, filepath.FromSlash(scopeDir))
 	}
-	if err := os.MkdirAll(memoryDir, 0755); err != nil {
+	if err := os.MkdirAll(memoryDir, 0o700); err != nil {
 		return nil, fmt.Errorf("failed to create memory directory: %w", err)
 	}
 
@@ -86,7 +86,7 @@ func (m *Memory) EnsureTodayNote() error {
 		return nil // already exists
 	}
 	header := fmt.Sprintf("# Memory: %s\n\n", note.Date)
-	return os.WriteFile(note.Path, []byte(header), 0644)
+	return os.WriteFile(note.Path, []byte(header), 0o600)
 }
 
 // AppendToToday appends content to today's note
@@ -130,7 +130,7 @@ func (m *Memory) appendToTodayRaw(scopeDir, entry string) error {
 	}
 
 	// Append to file
-	f, err := os.OpenFile(note.Path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+	f, err := os.OpenFile(note.Path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
 		return fmt.Errorf("failed to open note: %w", err)
 	}
@@ -179,7 +179,7 @@ func (m *Memory) LoadLongTermMemory() (string, error) {
 // UpdateLongTermMemory updates MEMORY.md with new content
 func (m *Memory) UpdateLongTermMemory(content string) error {
 	path := filepath.Join(m.BasePath, "MEMORY.md")
-	return os.WriteFile(path, []byte(content), 0644)
+	return os.WriteFile(path, []byte(content), 0o600)
 }
 
 // GetRecentContext loads the last N days of memory for context

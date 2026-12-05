@@ -4,18 +4,20 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"time"
 
 	"ok-gobot/internal/ai"
 	"ok-gobot/internal/browser"
 	"ok-gobot/internal/memory"
 	"ok-gobot/internal/recommend"
+	"ok-gobot/internal/shellcmd"
 )
 
 // ImageGenSettings carries the native image_gen defaults as one typed blob.
@@ -214,22 +216,16 @@ func (l *LocalCommand) run(ctx context.Context, command string, timeout time.Dur
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, "bash", "-c", command)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		if err == syscall.ESRCH {
-			return os.ErrProcessDone
-		}
-		return err
-	}
-	cmd.WaitDelay = time.Second
+	cmd := shellcmd.New(ctx, "bash", "-c", command)
 
 	if l.WorkDir != "" {
 		cmd.Dir = l.WorkDir
 	}
 
 	output, err := cmd.CombinedOutput()
+	if errors.Is(err, exec.ErrWaitDelay) {
+		return strings.TrimSuffix(string(output), "\n") + "\n[local] background process detached (output stopped)", nil
+	}
 	if ctx.Err() != nil {
 		return string(output), fmt.Errorf("local command interrupted: %w", ctx.Err())
 	}
@@ -239,7 +235,7 @@ func (l *LocalCommand) run(ctx context.Context, command string, timeout time.Dur
 // FileTool provides file operations
 type FileTool struct {
 	BasePath        string
-	VersionSaveFunc func(path string) error // optional hook: called before writing SKILL.md
+	VersionSaveFunc func(root *os.Root, path string) error // optional hook: called before writing SKILL.md
 }
 
 func (f *FileTool) Name() string {
@@ -251,36 +247,34 @@ func (f *FileTool) Description() string {
 }
 
 func (f *FileTool) Read(path string) (string, error) {
-	fullPath, err := resolvePath(f.BasePath, path)
-	if err != nil {
-		return "", err
-	}
+	return f.read(context.Background(), path)
+}
 
-	content, err := os.ReadFile(fullPath)
+func (f *FileTool) read(ctx context.Context, path string) (string, error) {
+	root, rel, err := openWorkspacePath(ctx, f.Name(), f.BasePath, path, false)
 	if err != nil {
 		return "", err
 	}
-	return string(content), nil
+	defer root.Close()
+	content, err := root.ReadFile(rel)
+	return string(content), err
 }
 
 func (f *FileTool) Write(path string, content string) error {
-	fullPath, err := resolvePath(f.BasePath, path)
+	return f.write(context.Background(), path, content)
+}
+
+func (f *FileTool) write(ctx context.Context, path, content string) error {
+	root, rel, err := openWorkspacePath(ctx, f.Name(), f.BasePath, path, true)
 	if err != nil {
 		return err
 	}
+	defer root.Close()
 
-	// Auto-version SKILL.md files before overwriting
-	if filepath.Base(fullPath) == "SKILL.md" && f.VersionSaveFunc != nil {
-		_ = f.VersionSaveFunc(fullPath) // best-effort; don't fail the write on versioning errors
+	if filepath.Base(path) == "SKILL.md" && f.VersionSaveFunc != nil {
+		_ = f.VersionSaveFunc(root, rel)
 	}
-
-	// Ensure directory exists
-	dir := filepath.Dir(fullPath)
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return err
-	}
-
-	return os.WriteFile(fullPath, []byte(content), 0644)
+	return writeRootFile(root, rel, []byte(content))
 }
 
 // resolvePath resolves a path against the workspace root with traversal protection.
@@ -310,28 +304,24 @@ func resolvePath(workspaceRoot, path string) (string, error) {
 		return "", fmt.Errorf("path %q is outside allowed directory %q", path, workspaceRoot)
 	}
 
-	// Then resolve symlinks to catch symlink-based escapes.
-	// Only resolve if the target (or its parent for new files) actually exists.
+	// Then resolve symlinks to catch symlink-based escapes: the longest
+	// existing ancestor is resolved and the missing components appended, so
+	// link/newdir/file is caught too. Any other resolution error fails closed.
 	resolvedRoot, err := filepath.EvalSymlinks(cleanRoot)
 	if err != nil {
-		// Root doesn't exist — skip symlink check.
-		return fullPath, nil
-	}
-
-	resolvedPath, err := filepath.EvalSymlinks(fullPath)
-	if err != nil {
-		// File may not exist yet — resolve the parent directory.
-		parentDir := filepath.Dir(fullPath)
-		resolvedParent, parentErr := filepath.EvalSymlinks(parentDir)
-		if parentErr != nil {
-			// Parent doesn't exist either — skip symlink check.
+		if errors.Is(err, fs.ErrNotExist) {
+			// Root doesn't exist yet: nothing inside it can be a symlink.
 			return fullPath, nil
 		}
-		resolvedPath = filepath.Join(resolvedParent, filepath.Base(fullPath))
+		return "", fmt.Errorf("cannot resolve allowed directory %q: %w", workspaceRoot, err)
 	}
 
-	resolvedRootWithSep := resolvedRoot + string(os.PathSeparator)
-	if resolvedPath != resolvedRoot && !strings.HasPrefix(resolvedPath, resolvedRootWithSep) {
+	resolvedPath, err := resolveExistingPrefix(fullPath)
+	if err != nil {
+		return "", fmt.Errorf("path %q cannot be resolved safely: %w", path, err)
+	}
+
+	if !pathWithin(resolvedPath, resolvedRoot) {
 		return "", fmt.Errorf("path %q resolves outside allowed directory %q (symlink escape)", path, workspaceRoot)
 	}
 
@@ -348,12 +338,12 @@ func (f *FileTool) Execute(ctx context.Context, args ...string) (string, error) 
 
 	switch operation {
 	case "read":
-		return f.Read(path)
+		return f.read(ctx, path)
 	case "write":
 		if len(args) < 3 {
 			return "", fmt.Errorf("content required for write")
 		}
-		return "", f.Write(path, strings.Join(args[2:], " "))
+		return "", f.write(ctx, path, strings.Join(args[2:], " "))
 	default:
 		return "", fmt.Errorf("unknown operation: %s", operation)
 	}
@@ -619,9 +609,9 @@ type ToolsConfig struct {
 	SessionTranscriptsDB *sql.DB                     // sqlite DB providing access to session_messages_v2
 	PatternStore         recommend.PatternStore
 	EmergencyStop        EmergencyStopProvider
-	AIClient             ai.Client               // used by frontend_verify for LLM-based visual comparison
-	SkillVersionSaveFunc func(path string) error // optional: called before SKILL.md is written or patched
-	ImageGen             ImageGenSettings        // native image_gen defaults (model/size/quality)
+	AIClient             ai.Client                              // used by frontend_verify for LLM-based visual comparison
+	SkillVersionSaveFunc func(root *os.Root, path string) error // optional: called before SKILL.md is written or patched
+	ImageGen             ImageGenSettings                       // native image_gen defaults (model/size/quality)
 }
 
 // LoadFromConfig loads tools from TOOLS.md

@@ -242,23 +242,13 @@ func installDaemon() error {
 		}
 	}
 
-	// Generate service file content
-	var tmpl *template.Template
-	var content bytes.Buffer
-
-	switch runtime.GOOS {
-	case "darwin":
-		tmpl = template.Must(template.New("launchd").Parse(launchdPlistTemplate))
-	case "linux":
-		tmpl = template.Must(template.New("systemd").Parse(systemdServiceTemplate))
-	}
-
-	if err := tmpl.Execute(&content, cfg); err != nil {
-		return fmt.Errorf("failed to generate service file: %w", err)
+	content, err := renderServiceFile(runtime.GOOS, cfg)
+	if err != nil {
+		return err
 	}
 
 	// Write service file
-	if err := os.WriteFile(servicePath, content.Bytes(), 0644); err != nil {
+	if err := os.WriteFile(servicePath, content, 0644); err != nil {
 		return fmt.Errorf("failed to write service file: %w", err)
 	}
 
@@ -270,6 +260,25 @@ func installDaemon() error {
 	fmt.Printf("  3. Run 'ok-gobot daemon logs' to view logs\n")
 
 	return nil
+}
+
+// renderServiceFile renders the launchd plist (darwin) or systemd unit
+// (linux) for cfg.
+func renderServiceFile(goos string, cfg *serviceConfig) ([]byte, error) {
+	var tmpl *template.Template
+	switch goos {
+	case "darwin":
+		tmpl = template.Must(template.New("launchd").Parse(launchdPlistTemplate))
+	case "linux":
+		tmpl = template.Must(template.New("systemd").Parse(systemdServiceTemplate))
+	default:
+		return nil, fmt.Errorf("unsupported platform: %s", goos)
+	}
+	var content bytes.Buffer
+	if err := tmpl.Execute(&content, cfg); err != nil {
+		return nil, fmt.Errorf("failed to generate service file: %w", err)
+	}
+	return content.Bytes(), nil
 }
 
 // uninstallDaemon stops and removes the service
