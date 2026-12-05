@@ -213,7 +213,7 @@ func TestStopWaitsForRunningJobsInEveryCaller(t *testing.T) {
 	sched := NewScheduler(newTestStore(t), nil)
 	entered := make(chan struct{}, 1)
 	release := make(chan struct{})
-	// A native entry touches no SQLite; it fires on the next second.
+	// A native entry fires on the next second.
 	if err := sched.ReplaceNativeJobs("test", []string{"* * * * * *"}, func() {
 		select {
 		case entered <- struct{}{}:

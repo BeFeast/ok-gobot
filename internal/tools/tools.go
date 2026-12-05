@@ -490,18 +490,46 @@ func (g *emergencyStopGuard) Unwrap() Tool {
 }
 
 func (g *emergencyStopGuard) Execute(ctx context.Context, args ...string) (string, error) {
-	if err := g.check(); err != nil {
+	var allowed bool
+	if len(args) > 0 {
+		var state string
+		if len(args) > 2 {
+			state = args[2]
+		}
+		allowed = g.allowsCronOperation(args[0], state)
+	}
+	if err := g.check(allowed); err != nil {
 		return "", err
 	}
 	return g.tool.Execute(ctx, args...)
 }
 
-func (g *emergencyStopGuard) check() error {
+func (g *emergencyStopGuard) allowsCronOperation(command, state string) bool {
+	if _, ok := g.tool.(*CronTool); !ok {
+		return false
+	}
+	switch command {
+	case "list", "remove", "delete":
+		return true
+	case "toggle":
+		enabled, err := parseToggleState(state)
+		return err == nil && !enabled
+	default:
+		return false
+	}
+}
+
+func (g *emergencyStopGuard) checkJSON(params map[string]string) error {
+	command, state := cronJSONCommandAndState(params)
+	return g.check(g.allowsCronOperation(command, state))
+}
+
+func (g *emergencyStopGuard) check(allowedDuringStop bool) error {
 	enabled, err := g.provider.IsEmergencyStopEnabled()
 	if err != nil {
 		return fmt.Errorf("failed to read estop state: %w", err)
 	}
-	if enabled {
+	if enabled && !allowedDuringStop {
 		return &ToolDenial{
 			ToolName:    g.tool.Name(),
 			Family:      g.family,
@@ -527,7 +555,7 @@ type emergencyStopGuardWithJSON struct {
 }
 
 func (g *emergencyStopGuardWithJSON) ExecuteJSON(ctx context.Context, params map[string]string) (string, error) {
-	if err := g.check(); err != nil {
+	if err := g.checkJSON(params); err != nil {
 		return "", err
 	}
 	return g.json.ExecuteJSON(ctx, params)
@@ -544,7 +572,7 @@ func (g *emergencyStopGuardWithSchemaAndJSON) GetSchema() map[string]interface{}
 }
 
 func (g *emergencyStopGuardWithSchemaAndJSON) ExecuteJSON(ctx context.Context, params map[string]string) (string, error) {
-	if err := g.check(); err != nil {
+	if err := g.checkJSON(params); err != nil {
 		return "", err
 	}
 	return g.json.ExecuteJSON(ctx, params)
