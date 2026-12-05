@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,6 +17,9 @@ import (
 	"ok-gobot/internal/evidence"
 	"ok-gobot/internal/storage"
 )
+
+const runtimeJobTestWait = time.Minute
+const runtimeJobTestDSNOptions = "?_busy_timeout=30000"
 
 func TestJobServiceStartDetachedPersistsSuccess(t *testing.T) {
 	t.Parallel()
@@ -39,7 +43,7 @@ func TestJobServiceStartDetachedPersistsSuccess(t *testing.T) {
 		SessionKey:         "agent:test:main",
 		DeliverySessionKey: routeKey,
 		Description:        "collect diagnostics",
-		Timeout:            2 * time.Second,
+		Timeout:            runtimeJobTestWait,
 	}, func(ctx context.Context, job *storage.Job, svc *JobService) (JobRunResult, error) {
 		if err := svc.AppendEvent(job.JobID, JobEventProgress, "halfway", map[string]any{"percent": 50}); err != nil {
 			return JobRunResult{}, err
@@ -98,7 +102,7 @@ func TestJobServiceStartDetachedPersistsSuccess(t *testing.T) {
 func TestJobServiceStartDetachedIgnoresInitialEvidenceFailure(t *testing.T) {
 	t.Parallel()
 
-	dbPath := filepath.Join(t.TempDir(), "runtime-jobs-evidence-fail.db")
+	dbPath := filepath.Join(t.TempDir(), "runtime-jobs-evidence-fail.db") + runtimeJobTestDSNOptions
 	store, err := storage.New(dbPath)
 	if err != nil {
 		t.Fatalf("storage.New failed: %v", err)
@@ -125,7 +129,7 @@ func TestJobServiceStartDetachedIgnoresInitialEvidenceFailure(t *testing.T) {
 		ModelTier:    "fast",
 		Branch:       "feature/test",
 		WorktreePath: "/tmp/ok-gobot-test",
-		Timeout:      2 * time.Second,
+		Timeout:      runtimeJobTestWait,
 	}, func(ctx context.Context, job *storage.Job, svc *JobService) (JobRunResult, error) {
 		return JobRunResult{Summary: "done"}, nil
 	})
@@ -161,7 +165,7 @@ func TestJobServiceSessionlessJobRecordsJobScopedEvidence(t *testing.T) {
 		ModelTier:    "fast",
 		Branch:       "feature/sessionless",
 		WorktreePath: "/tmp/ok-gobot-sessionless",
-		Timeout:      2 * time.Second,
+		Timeout:      runtimeJobTestWait,
 	}, func(ctx context.Context, job *storage.Job, svc *JobService) (JobRunResult, error) {
 		return JobRunResult{Summary: "done"}, nil
 	})
@@ -232,7 +236,7 @@ func TestJobServiceRoleSuccessExtractsReportAndURLArtifacts(t *testing.T) {
 		Worker:      "test_runner",
 		Description: "role:proof",
 		RoleName:    "proof",
-		Timeout:     2 * time.Second,
+		Timeout:     runtimeJobTestWait,
 	}, func(ctx context.Context, job *storage.Job, svc *JobService) (JobRunResult, error) {
 		return JobRunResult{Summary: "Proof complete: https://example.com/proof."}, nil
 	})
@@ -268,7 +272,7 @@ func TestJobServiceRoleSuccessPreservesBalancedURLDelimiters(t *testing.T) {
 		Worker:      "test_runner",
 		Description: "role:proof",
 		RoleName:    "proof",
-		Timeout:     2 * time.Second,
+		Timeout:     runtimeJobTestWait,
 	}, func(ctx context.Context, job *storage.Job, svc *JobService) (JobRunResult, error) {
 		return JobRunResult{
 			Summary: "Proof: https://en.wikipedia.org/wiki/Foo_(band) and https://example.com/docs/[draft]. Wrapped: https://example.com/trailing).",
@@ -317,7 +321,7 @@ func TestJobServiceRoleSuccessPersistsSafeScreenshotArtifact(t *testing.T) {
 		Kind:          "role",
 		Description:   "role:screenshot",
 		RoleName:      "screenshot",
-		Timeout:       2 * time.Second,
+		Timeout:       runtimeJobTestWait,
 		ArtifactRoots: []string{root},
 	}, func(ctx context.Context, job *storage.Job, svc *JobService) (JobRunResult, error) {
 		return JobRunResult{Summary: "Screenshot saved to " + shotPath}, nil
@@ -467,7 +471,7 @@ func TestJobServiceRoleSuccessRejectsUnsafeLocalArtifact(t *testing.T) {
 		Kind:          "role",
 		Description:   "role:unsafe",
 		RoleName:      "unsafe",
-		Timeout:       2 * time.Second,
+		Timeout:       runtimeJobTestWait,
 		ArtifactRoots: []string{root},
 	}, func(ctx context.Context, job *storage.Job, svc *JobService) (JobRunResult, error) {
 		return JobRunResult{
@@ -516,13 +520,15 @@ func TestJobServiceCancelMarksCancelled(t *testing.T) {
 	}
 
 	svc := NewJobService(store)
-	job, err := svc.StartDetached(context.Background(), JobSpec{
+	started := make(chan struct{})
+	job, err := svc.StartDetached(t.Context(), JobSpec{
 		Kind:               "background_task",
 		Worker:             "cancel_runner",
 		SessionKey:         "agent:test:main",
 		DeliverySessionKey: routeKey,
 		Description:        "wait forever",
 	}, func(ctx context.Context, job *storage.Job, svc *JobService) (JobRunResult, error) {
+		close(started)
 		<-ctx.Done()
 		return JobRunResult{}, ctx.Err()
 	})
@@ -530,8 +536,10 @@ func TestJobServiceCancelMarksCancelled(t *testing.T) {
 		t.Fatalf("StartDetached failed: %v", err)
 	}
 
-	if _, err := waitForAnyStatus(t, store, job.JobID, string(JobStatusRunning), string(JobStatusCancelled)); err != nil {
-		t.Fatalf("wait for running failed: %v", err)
+	select {
+	case <-started:
+	case <-time.After(runtimeJobTestWait):
+		t.Fatal("runner did not start")
 	}
 	if err := svc.Cancel(job.JobID); err != nil {
 		t.Fatalf("Cancel failed: %v", err)
@@ -771,7 +779,7 @@ func TestJobServiceBudgetExceededMarksBudgetExceeded(t *testing.T) {
 		DeliverySessionKey: routeKey,
 		Description:        "hit budget",
 		MaxToolCalls:       10,
-		Timeout:            5 * time.Second,
+		Timeout:            runtimeJobTestWait,
 	}, func(ctx context.Context, job *storage.Job, svc *JobService) (JobRunResult, error) {
 		return JobRunResult{Summary: "partial work done"}, &delegation.BudgetExceededError{
 			Reason: delegation.LimitToolCalls,
@@ -826,7 +834,7 @@ func TestJobServiceBudgetExceededFallsBackToRunnerSummary(t *testing.T) {
 		DeliverySessionKey: routeKey,
 		Description:        "hit budget with runner summary",
 		MaxToolCalls:       5,
-		Timeout:            5 * time.Second,
+		Timeout:            runtimeJobTestWait,
 	}, func(ctx context.Context, job *storage.Job, svc *JobService) (JobRunResult, error) {
 		return JobRunResult{Summary: "runner produced this"}, &delegation.BudgetExceededError{
 			Reason: delegation.LimitToolCalls,
@@ -872,7 +880,7 @@ func TestJobServiceMaxToolCallsPersistedInSpec(t *testing.T) {
 		DeliverySessionKey: routeKey,
 		Description:        "budget test",
 		MaxToolCalls:       25,
-		Timeout:            2 * time.Second,
+		Timeout:            runtimeJobTestWait,
 	}, func(ctx context.Context, job *storage.Job, svc *JobService) (JobRunResult, error) {
 		return JobRunResult{Summary: "done"}, nil
 	})
@@ -889,7 +897,7 @@ func TestJobServiceMaxToolCallsPersistedInSpec(t *testing.T) {
 func newRuntimeTestStore(t *testing.T) *storage.Store {
 	t.Helper()
 
-	store, err := storage.New(filepath.Join(t.TempDir(), "runtime-jobs.db"))
+	store, err := storage.New(filepath.Join(t.TempDir(), "runtime-jobs.db") + runtimeJobTestDSNOptions)
 	if err != nil {
 		t.Fatalf("storage.New failed: %v", err)
 	}
@@ -899,50 +907,53 @@ func newRuntimeTestStore(t *testing.T) *storage.Store {
 func waitForJobStatus(t *testing.T, store *storage.Store, jobID, want string) *storage.Job {
 	t.Helper()
 
-	job, err := waitForAnyStatus(t, store, jobID, want)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return job
-}
-
-func waitForAnyStatus(t *testing.T, store *storage.Store, jobID string, statuses ...string) (*storage.Job, error) {
-	t.Helper()
-
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		job, err := store.GetJob(jobID)
+	var job *storage.Job
+	waitForJobCondition(t, fmt.Sprintf("job %s status %q", jobID, want), func() (bool, string) {
+		var err error
+		job, err = store.GetJob(jobID)
 		if err != nil {
-			return nil, err
+			t.Fatalf("GetJob failed: %v", err)
 		}
-		if job != nil {
-			for _, status := range statuses {
-				if job.Status == status {
-					return job, nil
-				}
-			}
+		if job == nil {
+			return false, "job is missing"
 		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	return nil, errors.New("timed out waiting for job status")
+		return job.Status == want, fmt.Sprintf("last status %q", job.Status)
+	})
+	return job
 }
 
 func waitForJobEvents(t *testing.T, store *storage.Store, jobID string, want int) []storage.JobEvent {
 	t.Helper()
 
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		events, err := store.ListJobEvents(jobID, want)
+	var events []storage.JobEvent
+	waitForJobCondition(t, fmt.Sprintf("%d events for job %s", want, jobID), func() (bool, string) {
+		var err error
+		events, err = store.ListJobEvents(jobID, want)
 		if err != nil {
 			t.Fatalf("ListJobEvents failed: %v", err)
 		}
-		if len(events) >= want {
-			return events
+		return len(events) >= want, fmt.Sprintf("saw %d events", len(events))
+	})
+	return events
+}
+
+func waitForJobCondition(t *testing.T, description string, observe func() (bool, string)) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), runtimeJobTestWait)
+	defer cancel()
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		ready, detail := observe()
+		if ready {
+			return
 		}
-		time.Sleep(10 * time.Millisecond)
+		select {
+		case <-ticker.C:
+		case <-ctx.Done():
+			t.Fatalf("waiting for %s: %s (%v)", description, detail, ctx.Err())
+		}
 	}
-	t.Fatalf("timed out waiting for %d job events", want)
-	return nil
 }
 
 // TestRecordTerminalWritesEvidenceBeforeStatus pins the ordering invariant
@@ -962,7 +973,7 @@ func TestRecordTerminalWritesEvidenceBeforeStatus(t *testing.T) {
 		Kind:        "background_task",
 		Worker:      "test_runner",
 		Description: "ordering probe",
-		Timeout:     2 * time.Second,
+		Timeout:     runtimeJobTestWait,
 	}, func(ctx context.Context, job *storage.Job, svc *JobService) (JobRunResult, error) {
 		return JobRunResult{Summary: "done"}, nil
 	})

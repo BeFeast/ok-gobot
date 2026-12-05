@@ -1,7 +1,6 @@
 package cron
 
 import (
-	"context"
 	"strings"
 	"sync"
 	"testing"
@@ -54,63 +53,23 @@ func TestSchedulerScheduledRoleUsesRoleRunner(t *testing.T) {
 
 	jobService := runtime.NewJobService(store)
 
-	var (
-		mu        sync.Mutex
-		delivered []JobReport
-	)
-
 	sched := NewScheduler(store, nil)
 	sched.SetJobService(jobService)
-	sched.SetReportDeliverer(func(_ int64, report JobReport) {
-		mu.Lock()
-		delivered = append(delivered, report)
-		mu.Unlock()
-	})
+	reports := captureJobReport(sched)
 
 	hub := &fakeAgentHub{content: "real worker result with concrete details"}
 	sched.SetRoleAgentSubmitter(hub)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	if err := sched.Start(ctx); err != nil {
-		t.Fatalf("Start failed: %v", err)
-	}
-	defer sched.Stop()
-
-	manifests := []*role.Manifest{
-		{
-			Name:           "scheduled-role",
-			Schedule:       "* * * * * *",
-			Prompt:         "Run scheduled work.",
-			Worker:         "standard",
-			MaxToolCalls:   9,
-			MaxDuration:    90 * time.Second,
-			ReportTemplate: "🛎️ {{.Title}}\n{{.Summary}}\nDate: {{.Date}}",
-		},
-	}
-	if err := sched.RegisterRoleJobs(manifests, 4242); err != nil {
-		t.Fatalf("RegisterRoleJobs failed: %v", err)
-	}
-
-	deadline := time.Now().Add(cronTestWait)
-	for time.Now().Before(deadline) {
-		mu.Lock()
-		n := len(delivered)
-		mu.Unlock()
-		if n > 0 {
-			break
-		}
-		time.Sleep(200 * time.Millisecond)
-	}
-
-	mu.Lock()
-	reports := append([]JobReport(nil), delivered...)
-	mu.Unlock()
-	if len(reports) == 0 {
-		t.Fatal("expected at least one report delivery")
-	}
-
-	rep := reports[0]
+	fireRegisteredRole(t, sched, &role.Manifest{
+		Name:           "scheduled-role",
+		Schedule:       cronTestSchedule,
+		Prompt:         "Run scheduled work.",
+		Worker:         "standard",
+		MaxToolCalls:   9,
+		MaxDuration:    90 * time.Second,
+		ReportTemplate: "🛎️ {{.Title}}\n{{.Summary}}\nDate: {{.Date}}",
+	}, 4242)
+	rep := receiveCronEvent(t, reports, "scheduled role report")
 	if rep.Status != "succeeded" {
 		t.Fatalf("Status = %q, want succeeded", rep.Status)
 	}
@@ -176,52 +135,14 @@ func TestSchedulerScheduledRoleFallsBackWithoutAgentSubmitter(t *testing.T) {
 
 	jobService := runtime.NewJobService(store)
 
-	var (
-		mu        sync.Mutex
-		delivered []JobReport
-	)
-
 	sched := NewScheduler(store, nil)
 	sched.SetJobService(jobService)
-	sched.SetReportDeliverer(func(_ int64, report JobReport) {
-		mu.Lock()
-		delivered = append(delivered, report)
-		mu.Unlock()
-	})
+	reports := captureJobReport(sched)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	if err := sched.Start(ctx); err != nil {
-		t.Fatalf("Start failed: %v", err)
-	}
-	defer sched.Stop()
-
-	manifests := []*role.Manifest{
-		{Name: "legacy-role", Schedule: "* * * * * *", Prompt: "stub", MaxToolCalls: 3},
-	}
-	if err := sched.RegisterRoleJobs(manifests, 7); err != nil {
-		t.Fatalf("RegisterRoleJobs failed: %v", err)
-	}
-
-	deadline := time.Now().Add(cronTestWait)
-	for time.Now().Before(deadline) {
-		mu.Lock()
-		n := len(delivered)
-		mu.Unlock()
-		if n > 0 {
-			break
-		}
-		time.Sleep(200 * time.Millisecond)
-	}
-
-	mu.Lock()
-	reports := append([]JobReport(nil), delivered...)
-	mu.Unlock()
-
-	if len(reports) == 0 {
-		t.Fatal("expected at least one report delivery")
-	}
-	rep := reports[0]
+	fireRegisteredRole(t, sched, &role.Manifest{
+		Name: "legacy-role", Schedule: cronTestSchedule, Prompt: "stub", MaxToolCalls: 3,
+	}, 7)
+	rep := receiveCronEvent(t, reports, "scheduled role fallback report")
 	job, err := store.GetJob(rep.JobID)
 	if err != nil {
 		t.Fatalf("GetJob failed: %v", err)

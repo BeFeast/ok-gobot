@@ -342,11 +342,14 @@ func newInterruptTestBot(t *testing.T, tg *fakeTelegramAPI) (*Bot, *storage.Stor
 	return testBot, store, slow
 }
 
+const botIntegrationWait = 45 * time.Second
+const botTestDSNOptions = "?_busy_timeout=30000"
+
 func newHubTestBot(t *testing.T, tg *fakeTelegramAPI, aiClient ai.Client, tool tools.Tool) (*Bot, *storage.Store) {
 	t.Helper()
 
 	root := t.TempDir()
-	store, err := storage.New(path.Join(root, "bot.db"))
+	store, err := storage.New(path.Join(root, "bot.db") + botTestDSNOptions)
 	if err != nil {
 		t.Fatalf("storage.New() error = %v", err)
 	}

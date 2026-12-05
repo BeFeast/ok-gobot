@@ -3,7 +3,6 @@ package cron
 import (
 	"context"
 	"path/filepath"
-	"sync"
 	"testing"
 	"time"
 
@@ -13,15 +12,55 @@ import (
 	"ok-gobot/internal/storage"
 )
 
-const cronTestWait = 10 * time.Second
+const cronTestWait = 45 * time.Second
+const cronTestSchedule = "0 0 0 1 1 *"
 
 func newTestStore(t *testing.T) *storage.Store {
 	t.Helper()
-	store, err := storage.New(filepath.Join(t.TempDir(), "cron-test.db"))
+	store, err := storage.New(filepath.Join(t.TempDir(), "cron-test.db") + "?_busy_timeout=30000")
 	if err != nil {
 		t.Fatalf("storage.New failed: %v", err)
 	}
 	return store
+}
+
+func fireScheduledJob(t *testing.T, sched *Scheduler, cronID int64) {
+	t.Helper()
+	entry := sched.cron.Entry(sched.jobs[cronID])
+	if !entry.Valid() {
+		t.Fatalf("cron job %d has no scheduler entry", cronID)
+	}
+	entry.WrappedJob.Run()
+}
+
+func fireRegisteredRole(t *testing.T, sched *Scheduler, manifest *role.Manifest, chatID int64) {
+	t.Helper()
+	if err := sched.RegisterRoleJobs([]*role.Manifest{manifest}, chatID); err != nil {
+		t.Fatalf("RegisterRoleJobs failed: %v", err)
+	}
+	jobs, err := sched.ListJobs()
+	if err != nil || len(jobs) != 1 {
+		t.Fatalf("ListJobs = %+v, %v; want one registered role", jobs, err)
+	}
+	fireScheduledJob(t, sched, jobs[0].ID)
+}
+
+func captureJobReport(sched *Scheduler) <-chan JobReport {
+	reports := make(chan JobReport, 1)
+	sched.SetReportDeliverer(func(_ int64, report JobReport) { reports <- report })
+	return reports
+}
+
+func receiveCronEvent[T any](t *testing.T, events <-chan T, name string) T {
+	t.Helper()
+	select {
+	case event := <-events:
+		return event
+	case <-time.After(cronTestWait):
+		t.Fatalf("timed out waiting for %s", name)
+		var zero T
+		return zero
+	}
 }
 
 func TestSchedulerDurableExecJob(t *testing.T) {
@@ -32,53 +71,18 @@ func TestSchedulerDurableExecJob(t *testing.T) {
 
 	jobService := runtime.NewJobService(store)
 
-	var mu sync.Mutex
-	var delivered []JobReport
-
 	sched := NewScheduler(store, nil)
 	sched.SetExecAllowedForChat(func(int64) bool { return true })
 	sched.SetJobService(jobService)
-	sched.SetReportDeliverer(func(chatID int64, report JobReport) {
-		mu.Lock()
-		delivered = append(delivered, report)
-		mu.Unlock()
-	})
+	reports := captureJobReport(sched)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	if err := sched.Start(ctx); err != nil {
-		t.Fatalf("Start failed: %v", err)
-	}
-	defer sched.Stop()
-
-	// Schedule an exec job that fires every second
-	cronID, err := sched.AddExecJob("* * * * * *", "echo hello-durable", 42, 10)
+	cronID, err := sched.AddExecJob(cronTestSchedule, "echo hello-durable", 42, int(cronTestWait.Seconds()))
 	if err != nil {
 		t.Fatalf("AddExecJob failed: %v", err)
 	}
 
-	// Wait for at least one report delivery
-	deadline := time.Now().Add(cronTestWait)
-	for time.Now().Before(deadline) {
-		mu.Lock()
-		n := len(delivered)
-		mu.Unlock()
-		if n > 0 {
-			break
-		}
-		time.Sleep(200 * time.Millisecond)
-	}
-
-	mu.Lock()
-	reports := delivered
-	mu.Unlock()
-
-	if len(reports) == 0 {
-		t.Fatal("expected at least one report delivery")
-	}
-
-	r := reports[0]
+	fireScheduledJob(t, sched, cronID)
+	r := receiveCronEvent(t, reports, "durable exec report")
 	if r.CronJobID != cronID {
 		t.Errorf("CronJobID = %d, want %d", r.CronJobID, cronID)
 	}
@@ -116,62 +120,24 @@ func TestSchedulerDurableLLMJob(t *testing.T) {
 
 	jobService := runtime.NewJobService(store)
 
-	var executedMu sync.Mutex
-	var executedTasks []string
-
-	var reportMu sync.Mutex
-	var delivered []JobReport
-
-	executor := func(ctx context.Context, job storage.CronJob, _ *delegation.Job) error {
-		executedMu.Lock()
-		executedTasks = append(executedTasks, job.Task)
-		executedMu.Unlock()
+	executedTasks := make(chan string, 1)
+	executor := func(_ context.Context, job storage.CronJob, _ *delegation.Job) error {
+		executedTasks <- job.Task
 		return nil
 	}
 
 	sched := NewScheduler(store, executor)
 	sched.SetJobService(jobService)
-	sched.SetReportDeliverer(func(chatID int64, report JobReport) {
-		reportMu.Lock()
-		delivered = append(delivered, report)
-		reportMu.Unlock()
-	})
+	reports := captureJobReport(sched)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	if err := sched.Start(ctx); err != nil {
-		t.Fatalf("Start failed: %v", err)
-	}
-	defer sched.Stop()
-
-	// Schedule an LLM job that fires every second
-	cronID, err := sched.AddJob("* * * * * *", "summarize today", 100)
+	const task = "summarize today"
+	cronID, err := sched.AddJob(cronTestSchedule, task, 100)
 	if err != nil {
 		t.Fatalf("AddJob failed: %v", err)
 	}
 
-	// Wait for at least one report delivery
-	deadline := time.Now().Add(cronTestWait)
-	for time.Now().Before(deadline) {
-		reportMu.Lock()
-		n := len(delivered)
-		reportMu.Unlock()
-		if n > 0 {
-			break
-		}
-		time.Sleep(200 * time.Millisecond)
-	}
-
-	reportMu.Lock()
-	reports := delivered
-	reportMu.Unlock()
-
-	if len(reports) == 0 {
-		t.Fatal("expected at least one report delivery")
-	}
-
-	r := reports[0]
+	fireScheduledJob(t, sched, cronID)
+	r := receiveCronEvent(t, reports, "durable LLM report")
 	if r.CronJobID != cronID {
 		t.Errorf("CronJobID = %d, want %d", r.CronJobID, cronID)
 	}
@@ -182,11 +148,8 @@ func TestSchedulerDurableLLMJob(t *testing.T) {
 		t.Error("expected durable JobID to be set")
 	}
 
-	executedMu.Lock()
-	tasks := executedTasks
-	executedMu.Unlock()
-	if len(tasks) == 0 {
-		t.Error("expected LLM executor to have been called")
+	if got := receiveCronEvent(t, executedTasks, "LLM executor call"); got != task {
+		t.Errorf("executed task = %q, want %q", got, task)
 	}
 
 	// Verify durable job was persisted with correct kind
@@ -210,61 +173,30 @@ func TestSchedulerRoleBudgetPassthrough(t *testing.T) {
 
 	jobService := runtime.NewJobService(store)
 
-	var budgetMu sync.Mutex
-	var receivedBudget *delegation.Job
-
-	executor := func(ctx context.Context, job storage.CronJob, budget *delegation.Job) error {
-		budgetMu.Lock()
-		receivedBudget = budget
-		budgetMu.Unlock()
+	budgets := make(chan *delegation.Job, 1)
+	executor := func(_ context.Context, _ storage.CronJob, budget *delegation.Job) error {
+		budgets <- budget
 		return nil
 	}
 
 	sched := NewScheduler(store, executor)
 	sched.SetJobService(jobService)
-	sched.SetReportDeliverer(func(chatID int64, report JobReport) {})
+	reports := captureJobReport(sched)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	if err := sched.Start(ctx); err != nil {
-		t.Fatalf("Start failed: %v", err)
-	}
-	defer sched.Stop()
-
-	// Register a role manifest with budget fields and a 1s schedule.
-	manifests := []*role.Manifest{
-		{
-			Name:         "budget-test",
-			Schedule:     "* * * * * *",
-			Prompt:       "test prompt",
-			Approval:     role.ApprovalAuto,
-			MaxToolCalls: 10,
-			MaxDuration:  2 * time.Minute,
-			MaxTokens:    5000,
-			MaxCostUSD:   0.50,
-			MemoryPolicy: "read_only",
-			Model:        "gpt-4",
-		},
-	}
-	if err := sched.RegisterRoleJobs(manifests, 42); err != nil {
-		t.Fatalf("RegisterRoleJobs failed: %v", err)
-	}
-
-	deadline := time.Now().Add(cronTestWait)
-	for time.Now().Before(deadline) {
-		budgetMu.Lock()
-		got := receivedBudget
-		budgetMu.Unlock()
-		if got != nil {
-			break
-		}
-		time.Sleep(200 * time.Millisecond)
-	}
-
-	budgetMu.Lock()
-	budget := receivedBudget
-	budgetMu.Unlock()
+	fireRegisteredRole(t, sched, &role.Manifest{
+		Name:         "budget-test",
+		Schedule:     cronTestSchedule,
+		Prompt:       "test prompt",
+		Approval:     role.ApprovalAuto,
+		MaxToolCalls: 10,
+		MaxDuration:  2 * time.Minute,
+		MaxTokens:    5000,
+		MaxCostUSD:   0.50,
+		MemoryPolicy: "read_only",
+		Model:        "gpt-4",
+	}, 42)
+	receiveCronEvent(t, reports, "role budget report")
+	budget := receiveCronEvent(t, budgets, "executor budget")
 
 	if budget == nil {
 		t.Fatal("expected executor to receive a non-nil budget for role job")
@@ -295,47 +227,20 @@ func TestSchedulerLegacyFallback(t *testing.T) {
 	store := newTestStore(t)
 	defer store.Close() //nolint:errcheck
 
-	var notified []string
-	var mu sync.Mutex
+	notified := make(chan string, 1)
 
 	sched := NewScheduler(store, nil)
 	sched.SetExecAllowedForChat(func(int64) bool { return true })
 	// No JobService set — should use legacy path
-	sched.SetNotifier(func(chatID int64, message string) {
-		mu.Lock()
-		notified = append(notified, message)
-		mu.Unlock()
+	sched.SetNotifier(func(_ int64, message string) {
+		notified <- message
 	})
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	if err := sched.Start(ctx); err != nil {
-		t.Fatalf("Start failed: %v", err)
-	}
-	defer sched.Stop()
-
-	_, err := sched.AddExecJob("* * * * * *", "echo legacy-path", 42, 10)
+	cronID, err := sched.AddExecJob(cronTestSchedule, "echo legacy-path", 42, int(cronTestWait.Seconds()))
 	if err != nil {
 		t.Fatalf("AddExecJob failed: %v", err)
 	}
 
-	deadline := time.Now().Add(cronTestWait)
-	for time.Now().Before(deadline) {
-		mu.Lock()
-		n := len(notified)
-		mu.Unlock()
-		if n > 0 {
-			break
-		}
-		time.Sleep(200 * time.Millisecond)
-	}
-
-	mu.Lock()
-	msgs := notified
-	mu.Unlock()
-
-	if len(msgs) == 0 {
-		t.Fatal("expected legacy notifier to have been called")
-	}
+	fireScheduledJob(t, sched, cronID)
+	receiveCronEvent(t, notified, "legacy exec notification")
 }

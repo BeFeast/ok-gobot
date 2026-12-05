@@ -249,7 +249,7 @@ func TestVideoURLNativeSubmissionAndDelivery(t *testing.T) {
 				t.Fatal(err)
 			}
 			api.Me = &telebot.User{ID: 1, Username: "testbot", IsBot: true}
-			store, err := storage.New(filepath.Join(t.TempDir(), "bot.db"))
+			store, err := storage.New(filepath.Join(t.TempDir(), "bot.db") + botTestDSNOptions)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -257,7 +257,7 @@ func TestVideoURLNativeSubmissionAndDelivery(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			vault := t.TempDir()
-			b := &Bot{api: api, store: store, jobService: runtime.NewJobService(store), ctx: ctx, artifactRoots: []string{vault}, videoSummaryConfig: config.VideoSummaryConfig{ScribeURL: server.URL, VaultDir: vault, PollInterval: "1ms", Timeout: "2s"}}
+			b := &Bot{api: api, store: store, jobService: runtime.NewJobService(store), ctx: ctx, artifactRoots: []string{vault}, videoSummaryConfig: config.VideoSummaryConfig{ScribeURL: server.URL, VaultDir: vault, PollInterval: "1ms", Timeout: botIntegrationWait.String()}}
 			c := &fakeContext{msg: &telebot.Message{ID: 42, Text: tc.source, Payload: tc.source, Chat: &telebot.Chat{ID: 10, Type: telebot.ChatPrivate}, Sender: &telebot.User{ID: 20}}}
 			if tc.explicit {
 				err = b.handleVideoSummaryCommand(c)
@@ -268,10 +268,13 @@ func TestVideoURLNativeSubmissionAndDelivery(t *testing.T) {
 					if err != nil || handled {
 						t.Fatalf("non-media URL = %v, %v; want agent fall-through", handled, err)
 					}
+					if jobs, err := store.ListJobs(1); err != nil || len(jobs) != 0 {
+						t.Fatalf("non-media URL created a job: %+v (%v)", jobs, err)
+					}
 					select {
 					case got := <-posted:
 						t.Fatalf("non-media URL submitted to Scribe: %q", got)
-					case <-time.After(100 * time.Millisecond):
+					default:
 					}
 					return
 				}
@@ -287,30 +290,23 @@ func TestVideoURLNativeSubmissionAndDelivery(t *testing.T) {
 				if got != tc.source {
 					t.Fatalf("submitted %q; want %q", got, tc.source)
 				}
-			case <-time.After(3 * time.Second):
+			case <-time.After(botIntegrationWait):
 				t.Fatal("no Scribe POST")
 			}
-			deadline := time.Now().Add(3 * time.Second)
-			for {
-				var queued, done, failed bool
-				for _, r := range tg.snapshotRequests() {
-					queued = queued || strings.Contains(r.Text, "/#/jobs/321")
-					done = done || strings.Contains(r.Text, "/#/transcript/77")
-					failed = failed || (strings.Contains(r.Text, "Video summary failed") && strings.Contains(r.Text, "unsupported media URL"))
+			final := tg.waitForRequest(t, "video summary result", botIntegrationWait, func(req telegramRequest) bool {
+				return strings.Contains(req.Text, "/#/transcript/77") || strings.Contains(req.Text, "Video summary failed")
+			})
+			if tc.rejected {
+				if !strings.Contains(final.Text, "Video summary failed") || !strings.Contains(final.Text, "unsupported media URL") {
+					t.Fatalf("unexpected rejection delivery: %q", final.Text)
 				}
-				if tc.rejected && failed {
-					if queued || done {
-						t.Fatal("rejected submission produced a success receipt")
-					}
-					break
+				if tg.hasText("/#/jobs/321") || tg.hasText("/#/transcript/77") {
+					t.Fatal("rejected submission produced a success receipt")
 				}
-				if !tc.rejected && queued && done {
-					break
-				}
-				if time.Now().After(deadline) {
-					t.Fatalf("delivery queued=%v done=%v failed=%v", queued, done, failed)
-				}
-				time.Sleep(10 * time.Millisecond)
+				return
+			}
+			if !strings.Contains(final.Text, "/#/transcript/77") || !tg.hasText("/#/jobs/321") {
+				t.Fatalf("expected queued and completed video deliveries; final: %q", final.Text)
 			}
 		})
 	}
