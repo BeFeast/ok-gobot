@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"ok-gobot/internal/untrusted"
 )
 
 // PatchTool applies unified diff patches to files
@@ -48,7 +50,7 @@ func (p *PatchTool) Execute(ctx context.Context, args ...string) (string, error)
 
 // applyPatch parses a unified diff and applies it to the target file
 func (p *PatchTool) applyPatch(ctx context.Context, targetPath, patchContent string) error {
-	root, rel, err := openWorkspacePath(ctx, p.Name(), p.BasePath, targetPath, false)
+	root, rel, err := openWorkspaceWritePath(ctx, p.Name(), p.BasePath, targetPath, false)
 	if err != nil {
 		return err
 	}
@@ -59,6 +61,11 @@ func (p *PatchTool) applyPatch(ctx context.Context, targetPath, patchContent str
 		return fmt.Errorf("failed to open file for patch: %w", err)
 	}
 	defer file.Close()
+	if untrusted.Seen(ctx) {
+		if err := guardPromptWriteHandle(root, rel, file, p.Name()); err != nil {
+			return err
+		}
+	}
 
 	content, err := io.ReadAll(file)
 	if err != nil {

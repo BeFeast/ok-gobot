@@ -52,9 +52,9 @@ func TestDescribeSavedDocumentInlinesText(t *testing.T) {
 	for _, want := range []string{
 		"[Document: notes.md, 12 bytes] saved to /soul/inbox/20025-notes.md",
 		"Tech review",
-		"--- contents of notes.md ---",
+		"<untrusted_content>",
 		"# Title\nbody",
-		"--- end of notes.md ---",
+		"</untrusted_content>",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("description lacks %q:\n%s", want, got)
@@ -72,7 +72,7 @@ func TestDescribeSavedDocumentPointsAtBinary(t *testing.T) {
 	if !strings.Contains(got, "read it with the file tool") {
 		t.Errorf("binary document should point the model at the file tool:\n%s", got)
 	}
-	if strings.Contains(got, "--- contents") {
-		t.Errorf("binary document must not be inlined:\n%s", got)
+	if !strings.Contains(got, "<untrusted_content>") {
+		t.Errorf("binary document metadata must be marked:\n%s", got)
 	}
 }

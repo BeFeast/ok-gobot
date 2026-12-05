@@ -18,6 +18,7 @@ import (
 	"ok-gobot/internal/memory"
 	"ok-gobot/internal/recommend"
 	"ok-gobot/internal/shellcmd"
+	"ok-gobot/internal/untrusted"
 )
 
 // ImageGenSettings carries the native image_gen defaults as one typed blob.
@@ -257,6 +258,13 @@ func (f *FileTool) read(ctx context.Context, path string) (string, error) {
 	}
 	defer root.Close()
 	content, err := root.ReadFile(rel)
+	if err == nil && f.BasePath != "" {
+		inbox, resolveErr := resolveExistingPrefix(filepath.Join(f.BasePath, "inbox"))
+		if resolveErr == nil && pathWithin(filepath.Join(root.Name(), rel), inbox) {
+			untrusted.Mark(ctx)
+			return untrusted.Wrap("attachment file", string(content)), nil
+		}
+	}
 	return string(content), err
 }
 
@@ -265,7 +273,7 @@ func (f *FileTool) Write(path string, content string) error {
 }
 
 func (f *FileTool) write(ctx context.Context, path, content string) error {
-	root, rel, err := openWorkspacePath(ctx, f.Name(), f.BasePath, path, true)
+	root, rel, err := openWorkspaceWritePath(ctx, f.Name(), f.BasePath, path, true)
 	if err != nil {
 		return err
 	}
@@ -273,6 +281,23 @@ func (f *FileTool) write(ctx context.Context, path, content string) error {
 
 	if filepath.Base(path) == "SKILL.md" && f.VersionSaveFunc != nil {
 		_ = f.VersionSaveFunc(root, rel)
+	}
+	if untrusted.Seen(ctx) {
+		if err := root.MkdirAll(filepath.Dir(rel), 0o755); err != nil {
+			return err
+		}
+		file, err := root.OpenFile(rel, os.O_WRONLY|os.O_CREATE, 0o644)
+		if err != nil {
+			return err
+		}
+		defer file.Close()
+		if err := guardPromptWriteHandle(root, rel, file, f.Name()); err != nil {
+			return err
+		}
+		if _, err := file.WriteString(content); err != nil {
+			return err
+		}
+		return file.Truncate(int64(len(content)))
 	}
 	return writeRootFile(root, rel, []byte(content))
 }

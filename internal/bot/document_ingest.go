@@ -11,12 +11,13 @@ import (
 	"gopkg.in/telebot.v4"
 
 	"ok-gobot/internal/privfs"
+	"ok-gobot/internal/untrusted"
 )
 
 // maxInlineDocumentBytes bounds how much of a text document is pasted into the
 // model's turn. Larger files are only saved; the model reads them with the
 // file tool.
-const maxInlineDocumentBytes = 48 * 1024
+const maxInlineDocumentBytes = untrusted.MaxBytes
 
 // documentInboxDirName is the directory under the soul workspace where
 // incoming Telegram documents are kept.
@@ -105,19 +106,17 @@ func describeSavedDocument(name, caption string, saved savedDocument) string {
 	if strings.TrimSpace(name) == "" {
 		name = filepath.Base(saved.path)
 	}
-	var sb strings.Builder
-	fmt.Fprintf(&sb, "[Document: %s, %d bytes] saved to %s", name, saved.size, saved.path)
+	document := fmt.Sprintf("[Document: %s, %d bytes] saved to %s", name, saved.size, saved.path)
 	if saved.inline == "" {
-		sb.WriteString(" — read it with the file tool.")
+		document += " — read it with the file tool."
+	} else {
+		document += "\n\n" + strings.TrimRight(saved.inline, "\n")
 	}
+	content := untrusted.Wrap("Telegram document", document)
 	if strings.TrimSpace(caption) != "" {
-		sb.WriteString("\n")
-		sb.WriteString(caption)
+		content = caption + "\n\n" + content
 	}
-	if saved.inline != "" {
-		fmt.Fprintf(&sb, "\n\n--- contents of %s ---\n%s\n--- end of %s ---", name, strings.TrimRight(saved.inline, "\n"), name)
-	}
-	return sb.String()
+	return content
 }
 
 var textDocumentExtensions = map[string]bool{

@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"ok-gobot/internal/untrusted"
 )
 
 // resolveExistingPrefix resolves symlinks in the longest existing ancestor of
@@ -111,6 +113,14 @@ func openRootComponent(parent *os.Root, name string, create bool) (*os.Root, err
 // filesystem policy. Resolve in-root symlinks to handle absolute link targets,
 // then use only the relative resolved path under the opened root.
 func openWorkspacePath(ctx context.Context, tool, base, path string, create bool) (*os.Root, string, error) {
+	return openWorkspaceTarget(ctx, tool, base, path, create, false)
+}
+
+func openWorkspaceWritePath(ctx context.Context, tool, base, path string, create bool) (*os.Root, string, error) {
+	return openWorkspaceTarget(ctx, tool, base, path, create, untrusted.Seen(ctx))
+}
+
+func openWorkspaceTarget(ctx context.Context, tool, base, path string, create, protectPrompt bool) (*os.Root, string, error) {
 	fullPath := path
 	if !filepath.IsAbs(path) && base != "" {
 		fullPath = filepath.Join(base, path)
@@ -140,6 +150,9 @@ func openWorkspacePath(ctx context.Context, tool, base, path string, create bool
 	}
 	if !pathWithin(resolvedPath, resolvedBase) {
 		return nil, "", fmt.Errorf("path %q resolves outside allowed directory %q (symlink escape)", path, base)
+	}
+	if protectPrompt && protectedPromptPath(base, fullPath, resolvedBase, resolvedPath) {
+		return nil, "", promptWriteDenial(tool)
 	}
 
 	boundary, err := filesystemBoundary(ctx, tool, base, resolvedBase, resolvedPath)

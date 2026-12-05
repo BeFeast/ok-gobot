@@ -16,6 +16,7 @@ import (
 	"ok-gobot/internal/logger"
 	"ok-gobot/internal/memory"
 	"ok-gobot/internal/tools"
+	"ok-gobot/internal/untrusted"
 )
 
 // DefaultToolTimeout is how long a chat waits before reporting that a tool
@@ -191,6 +192,7 @@ func (a *ToolCallingAgent) ProcessRequestWithContent(
 	session string,
 	history []ai.ChatMessage,
 ) (*AgentResponse, error) {
+	ctx = untrusted.WithRun(ctx)
 	logger.Debugf(
 		"ToolAgent: processing request, message len=%d, blocks=%d, history=%d",
 		len(userMessage),
@@ -224,6 +226,16 @@ func (a *ToolCallingAgent) ProcessRequestWithContent(
 	}
 
 	messages := AssembleContext(a.contextMode, systemPrompt, hist, userMsg, a.model)
+	for _, message := range messages {
+		if untrusted.Present(message.Content) || strings.Contains(message.Content, ActiveMemoryOpenTag) {
+			untrusted.Mark(ctx)
+		}
+		for _, block := range message.ContentBlocks {
+			if block.Type == "image" || untrusted.Present(block.Text) {
+				untrusted.Mark(ctx)
+			}
+		}
+	}
 
 	// Get tool definitions
 	toolDefinitions := tools.ToOpenAITools(a.tools.List())
@@ -280,7 +292,7 @@ iterationLoop:
 			if len(toolResults) > 0 {
 				summary := strings.Join(toolResults, "\n\n")
 				if finalResponse == "" {
-					finalResponse = "⚠️ Tool executed but model failed to analyze results:\n\n" + summary
+					finalResponse = "⚠️ Tool executed but model failed to analyze results:\n\n" + truncateToolSummary(toolResults, maxInlinedToolSummary)
 				}
 				return &AgentResponse{
 					Message:          finalResponse,
@@ -401,7 +413,7 @@ iterationLoop:
 				// Add tool result
 				messages = append(messages, ai.ChatMessage{
 					Role:       ai.RoleTool,
-					Content:    result,
+					Content:    modelToolResult(ctx, functionName, result, denial != nil),
 					ToolCallID: toolCall.ID,
 					Name:       functionName,
 				})
@@ -559,6 +571,23 @@ iterationLoop:
 		ToolCallsUsed:    toolCallsUsed,
 		MemoryContext:    memoryPack,
 	}, budgetErr
+}
+
+func modelToolResult(ctx context.Context, name, result string, denied bool) string {
+	if denied || strings.TrimSpace(result) == "" {
+		return result
+	}
+	switch name {
+	case "web_fetch", "browser", "browser_task", "search", "memory_search", "session_search", "obsidian", "search_file", "grep":
+	case "host_task", "deep_think":
+		if !untrusted.Seen(ctx) {
+			return result
+		}
+	default:
+		return result
+	}
+	untrusted.Mark(ctx)
+	return untrusted.Wrap(name, result)
 }
 
 // maxEmptyFinalRetries bounds the second chance given to a model that returns an
@@ -784,7 +813,7 @@ func (a *ToolCallingAgent) processLegacyToolCall(ctx context.Context, messages [
 	// Get final response with tool result
 	finalMessages := append(legacyMessages,
 		ai.Message{Role: ai.RoleAssistant, Content: fmt.Sprintf("I'll help you with that. Let me use the %s tool.", toolCall.Name)},
-		ai.Message{Role: ai.RoleSystem, Content: fmt.Sprintf("Tool %s returned: %s", toolCall.Name, toolResult)},
+		ai.Message{Role: ai.RoleSystem, Content: fmt.Sprintf("Tool %s returned: %s", toolCall.Name, modelToolResult(ctx, toolCall.Name, toolResult, false))},
 	)
 
 	finalResponse, err := a.aiClient.Complete(ctx, finalMessages)
@@ -884,10 +913,8 @@ func appendMemoryContextPack(systemPrompt string, pack *memory.ContextPack) stri
 		out.WriteString("\n")
 	}
 	out.WriteString("\n")
-	out.WriteString(pack.Text)
-	if !strings.HasSuffix(pack.Text, "\n") {
-		out.WriteString("\n")
-	}
+	out.WriteString(untrusted.Wrap("retrieved memory", strings.TrimRight(pack.Text, "\n")))
+	out.WriteString("\n")
 	out.WriteString("Use this cited memory only when relevant to the user's request.\n")
 	return out.String()
 }

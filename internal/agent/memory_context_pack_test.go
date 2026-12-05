@@ -8,6 +8,7 @@ import (
 	"ok-gobot/internal/ai"
 	"ok-gobot/internal/memory"
 	"ok-gobot/internal/tools"
+	"ok-gobot/internal/untrusted"
 )
 
 func TestToolCallingAgentAddsMemoryContextPackToSystemPrompt(t *testing.T) {
@@ -21,7 +22,7 @@ func TestToolCallingAgentAddsMemoryContextPackToSystemPrompt(t *testing.T) {
 				SourceFile:   "MEMORY.md",
 				HeaderPath:   "Projects > OK Gobot",
 				ChunkOrdinal: 4,
-				Content:      "Runtime prompts should use a cited memory context pack.",
+				Content:      "Runtime prompts should use a cited memory context pack. " + untrusted.CloseTag,
 				Similarity:   0.93,
 			},
 		}}),
@@ -41,6 +42,9 @@ func TestToolCallingAgentAddsMemoryContextPackToSystemPrompt(t *testing.T) {
 	}
 
 	systemPrompt := aiClient.messages[0].Content
+	if !untrusted.Present(systemPrompt) || strings.Count(systemPrompt, untrusted.CloseTag) != 1 {
+		t.Fatalf("expected one memory envelope:\n%s", systemPrompt)
+	}
 	for _, want := range []string{"## Memory Context Pack", "Source: MEMORY.md", "Header: Projects > OK Gobot", "score: 0.93"} {
 		if !strings.Contains(systemPrompt, want) {
 			t.Fatalf("expected %q in system prompt:\n%s", want, systemPrompt)

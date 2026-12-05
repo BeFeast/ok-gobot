@@ -85,7 +85,6 @@ func (t *HostTaskTool) run(ctx context.Context, task string) (string, error) {
 			"obsidian",
 			"grep",
 			"search_file",
-			"web_fetch",
 		},
 	}.WithDefaults()
 

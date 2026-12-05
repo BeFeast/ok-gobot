@@ -15,6 +15,7 @@ import (
 
 	"ok-gobot/internal/ai"
 	"ok-gobot/internal/logger"
+	"ok-gobot/internal/untrusted"
 )
 
 const (
@@ -180,13 +181,17 @@ func (b *Bot) handleUnsupportedMessage(ctx context.Context, c telebot.Context) e
 		text = strings.TrimSpace(msg.Text)
 	}
 	log.Printf("[recv] unsupported message kind=%s chat=%d forwarded=%t caption_len=%d",
-		kind, msg.Chat.ID, msg.OriginalUnixtime != 0 || msg.OriginalSender != nil || msg.OriginalChat != nil, len(text))
+		kind, msg.Chat.ID, isForwarded(msg), len(text))
 
 	if text != "" {
 		// The interesting part of a forwarded post is usually its caption —
 		// feed it through the regular text pipeline (auth, router, agent) by
 		// rewriting the message text in place; handleMessage reads msg.Text.
-		msg.Text = fmt.Sprintf("[переслано: %s с подписью] %s", kind, text)
+		if isForwarded(msg) {
+			msg.Text = text
+		} else {
+			msg.Text = fmt.Sprintf("[%s с подписью] %s", kind, text)
+		}
 		return b.handleMessage(ctx, c)
 	}
 	return c.Send(fmt.Sprintf("Получил %s — обрабатывать этот тип сообщений пока не умею. Перешли текстом или скриншотом, и я разберу.", kind))
@@ -260,13 +265,13 @@ func (b *Bot) handlePhotoMessage(ctx context.Context, c telebot.Context) error {
 		return c.Send("❌ Failed to read photo.")
 	}
 
-	caption := msg.Caption
+	caption := forwardedText(msg, msg.Caption)
 	if caption == "" {
 		caption = "User sent a photo."
 	}
 
 	// Process as a text message with photo description
-	content := fmt.Sprintf("[Photo attached: %dx%d, %d bytes] %s", photo.Width, photo.Height, len(data), caption)
+	content := untrusted.Wrap("Telegram attachment", fmt.Sprintf("[Photo attached: %dx%d, %d bytes]", photo.Width, photo.Height, len(data))) + "\n" + caption
 
 	logger.Debugf("Bot: processing photo message len=%d caption=%q", len(data), caption)
 
@@ -413,6 +418,7 @@ func (b *Bot) handleVoiceMessage(ctx context.Context, c telebot.Context) error {
 	}
 
 	// Process transcribed text through the normal agent pipeline
+	text = forwardedText(msg, text)
 	if err := b.store.SaveMessage(chatID, int64(msg.ID), userID, msg.Sender.Username, text); err != nil {
 		log.Printf("Failed to save message: %v", err)
 	}
@@ -526,7 +532,7 @@ func (b *Bot) handleDocumentMessage(ctx context.Context, c telebot.Context) erro
 
 	logger.Debugf("Bot: document from user=%d chat=%d name=%s size=%d", userID, chatID, doc.FileName, doc.FileSize)
 
-	caption := msg.Caption
+	caption := forwardedText(msg, msg.Caption)
 	if caption == "" {
 		caption = "User sent a document."
 	}
@@ -535,11 +541,11 @@ func (b *Bot) handleDocumentMessage(ctx context.Context, c telebot.Context) erro
 	// 2026-09-02 the model only ever saw "[Document: name, N bytes]", guessed a
 	// path under the soul directory, failed, and spent a quarter of an hour
 	// hunting for the file across the host with exec.
-	content := fmt.Sprintf("[Document: %s, %d bytes] %s", doc.FileName, doc.FileSize, caption)
+	content := caption + "\n\n" + untrusted.Wrap("Telegram document", fmt.Sprintf("[Document: %s, %d bytes]", doc.FileName, doc.FileSize))
 	saved, err := b.saveIncomingDocument(doc, msg.ID)
 	if err != nil {
 		log.Printf("[document] chat=%d name=%q size=%dB not saved: %v", chatID, doc.FileName, doc.FileSize, err)
-		content += fmt.Sprintf("\n(The file could not be downloaded: %v)", err)
+		content = caption + "\n\n" + untrusted.Wrap("Telegram document", fmt.Sprintf("[Document: %s, %d bytes]\n(The file could not be downloaded: %v)", doc.FileName, doc.FileSize, err))
 	} else {
 		log.Printf("[document] chat=%d name=%q saved=%s size=%dB inline=%t", chatID, doc.FileName, saved.path, saved.size, saved.inline != "")
 		content = describeSavedDocument(doc.FileName, caption, saved)
