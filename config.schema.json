@@ -962,7 +962,7 @@
         },
         "turn_timeout_seconds": {
           "default": 1800,
-          "description": "Overall backstop for chat turns, side queries, and automatically promoted runs. Explicit delegated job budgets remain in force. Zero uses the default. Applied at startup (restart required).",
+          "description": "Overall backstop for chat turns and detached runs such as /btw. Explicit delegated job budgets and background tool deadlines remain in force. Zero uses the default. Applied at startup (restart required).",
           "type": "integer"
         }
       },
