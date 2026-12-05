@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -13,7 +14,7 @@ import (
 // PatchTool applies unified diff patches to files
 type PatchTool struct {
 	BasePath        string
-	VersionSaveFunc func(path string) error // optional hook: called before patching SKILL.md
+	VersionSaveFunc func(root *os.Root, path string) error // optional hook: called before patching SKILL.md
 }
 
 // NewPatchTool creates a new patch tool
@@ -38,7 +39,7 @@ func (p *PatchTool) Execute(ctx context.Context, args ...string) (string, error)
 	patchContent := strings.Join(args[1:], " ")
 
 	// Parse and apply the patch
-	if err := p.applyPatch(filepath, patchContent); err != nil {
+	if err := p.applyPatch(ctx, filepath, patchContent); err != nil {
 		return "", fmt.Errorf("failed to apply patch: %w", err)
 	}
 
@@ -46,19 +47,20 @@ func (p *PatchTool) Execute(ctx context.Context, args ...string) (string, error)
 }
 
 // applyPatch parses a unified diff and applies it to the target file
-func (p *PatchTool) applyPatch(targetPath, patchContent string) error {
-	fullPath, err := resolvePath(p.BasePath, targetPath)
+func (p *PatchTool) applyPatch(ctx context.Context, targetPath, patchContent string) error {
+	root, rel, err := openWorkspacePath(ctx, p.Name(), p.BasePath, targetPath, false)
 	if err != nil {
 		return err
 	}
+	defer root.Close()
 
-	// Auto-version SKILL.md files before patching
-	if filepath.Base(fullPath) == "SKILL.md" && p.VersionSaveFunc != nil {
-		_ = p.VersionSaveFunc(fullPath) // best-effort; don't fail the patch on versioning errors
+	file, err := root.OpenFile(rel, os.O_RDWR, 0)
+	if err != nil {
+		return fmt.Errorf("failed to open file for patch: %w", err)
 	}
+	defer file.Close()
 
-	// Read current file content
-	content, err := os.ReadFile(fullPath)
+	content, err := io.ReadAll(file)
 	if err != nil {
 		return fmt.Errorf("failed to read file: %w", err)
 	}
@@ -79,13 +81,16 @@ func (p *PatchTool) applyPatch(targetPath, patchContent string) error {
 		}
 	}
 
-	// Write the modified content back
-	newContent := strings.Join(lines, "\n")
-	if err := os.WriteFile(fullPath, []byte(newContent), 0644); err != nil {
-		return fmt.Errorf("failed to write file: %w", err)
+	if filepath.Base(targetPath) == "SKILL.md" && p.VersionSaveFunc != nil {
+		_ = p.VersionSaveFunc(root, rel)
 	}
 
-	return nil
+	// Update the same file we read, even if its name was replaced meanwhile.
+	newContent := strings.Join(lines, "\n")
+	if _, err := file.WriteAt([]byte(newContent), 0); err != nil {
+		return fmt.Errorf("failed to write file: %w", err)
+	}
+	return file.Truncate(int64(len(newContent)))
 }
 
 // Hunk represents a single patch hunk
@@ -284,13 +289,18 @@ func (p *PatchTool) GetSchema() map[string]interface{} {
 }
 
 func (p *PatchTool) ExecuteJSON(ctx context.Context, params map[string]string) (string, error) {
+	args, err := patchArgs(params)
+	if err != nil {
+		return "", err
+	}
+	return p.Execute(ctx, args...)
+}
+
+func patchArgs(params map[string]string) ([]string, error) {
 	path := firstNonEmpty(params["path"], params["file"], params["filepath"])
 	content := firstNonEmpty(params["content"], params["patch"], params["diff"])
 	if path == "" || content == "" {
-		return "", fmt.Errorf("patch: 'path' and 'content' are required")
+		return nil, fmt.Errorf("patch: 'path' and 'content' are required")
 	}
-	if err := p.applyPatch(path, content); err != nil {
-		return "", fmt.Errorf("failed to apply patch: %w", err)
-	}
-	return fmt.Sprintf("Successfully applied patch to %s", path), nil
+	return []string{path, content}, nil
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -174,8 +175,8 @@ func New(token string, store *storage.Store, aiClient ai.Client, aiCfg AIConfig,
 		PatternStore:     store,
 		EmergencyStop:    store,
 		AIClient:         aiClient,
-		SkillVersionSaveFunc: func(path string) error {
-			return bootstrap.SaveSkillVersion(path, bootstrap.DefaultMaxVersions)
+		SkillVersionSaveFunc: func(root *os.Root, path string) error {
+			return bootstrap.SaveSkillVersionInRoot(root, path, bootstrap.DefaultMaxVersions)
 		},
 	}
 	// Wire optional session memory tools (off by default; opt-in via

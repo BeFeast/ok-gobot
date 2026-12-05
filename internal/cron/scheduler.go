@@ -13,6 +13,7 @@ import (
 	"github.com/robfig/cron/v3"
 
 	"ok-gobot/internal/delegation"
+	"ok-gobot/internal/redact"
 	"ok-gobot/internal/role"
 	"ok-gobot/internal/rolejob"
 	"ok-gobot/internal/runtime"
@@ -290,7 +291,7 @@ func (s *Scheduler) scheduleJobLocked(job storage.CronJob) error {
 			log.Printf("cron job %d (exec) skipped: exec jobs run only for the operator's chat", jobCopy.ID)
 			return
 		}
-		log.Printf("Executing cron job %d (type=%s): %s", jobCopy.ID, jobCopy.Type, jobCopy.Task)
+		logCronFire(jobCopy)
 
 		if s.jobService != nil {
 			s.fireDurable(jobCopy, timeout)
@@ -358,7 +359,7 @@ func (s *Scheduler) fireDurable(cronJob storage.CronJob, timeout time.Duration) 
 	job, err := s.jobService.StartDetached(context.Background(), runtime.JobSpec{
 		Kind:         kind,
 		Worker:       "cron_scheduler",
-		Description:  fmt.Sprintf("schedule #%d: %s", cronJob.ID, cronJob.Task),
+		Description:  cronJobDescription(cronJob),
 		Timeout:      timeout,
 		MaxToolCalls: maxToolCalls,
 		RoleName:     roleName,
@@ -609,6 +610,24 @@ func (s *Scheduler) deliver(chatID int64, report JobReport) {
 	}
 }
 
+// logCronFire logs that a cron job fired. Only id and type: the task may carry
+// secrets inline.
+func logCronFire(job storage.CronJob) {
+	log.Printf("Executing cron job %d (type=%s)", job.ID, job.Type)
+}
+
+// redactCronText masks secrets in a cron task or its output before it reaches
+// the journal or the durable job description, as the exec tool does.
+func redactCronText(s string) string {
+	return redact.Redact(redact.Assignments(s))
+}
+
+// cronJobDescription is the durable job description for a fired cron job,
+// built from the redacted task.
+func cronJobDescription(cronJob storage.CronJob) string {
+	return fmt.Sprintf("schedule #%d: %s", cronJob.ID, redactCronText(cronJob.Task))
+}
+
 // executeExecJob runs a shell command directly without LLM (legacy path).
 func (s *Scheduler) executeExecJob(ctx context.Context, job storage.CronJob) {
 	cmd := exec.CommandContext(ctx, "bash", "-c", job.Task)
@@ -616,7 +635,7 @@ func (s *Scheduler) executeExecJob(ctx context.Context, job storage.CronJob) {
 
 	result := strings.TrimSpace(string(output))
 	if err != nil {
-		log.Printf("Cron exec job %d failed: %v\nOutput: %s", job.ID, err, result)
+		log.Printf("Cron exec job %d failed: %v\nOutput: %s", job.ID, err, redactCronText(result))
 		if s.notifier != nil && job.ChatID != 0 {
 			msg := fmt.Sprintf("Cron job #%d failed: %v\n\n%s", job.ID, err, result)
 			if len(msg) > 4000 {

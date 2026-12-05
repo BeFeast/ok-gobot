@@ -19,12 +19,15 @@ import (
 )
 
 // ExecTool runs host shell commands in yolo mode: every command runs immediately,
-// no per-command approval. The safety model is not "ask first" but "revertable by
-// design + kill switch":
+// no per-command approval. Safety is best-effort, not a guarantee:
 //
 //   - estop hard-blocks the whole exec family (the operator's panic button).
-//   - Before a state-changing command, existing files it names are backed up to a
-//     timestamped directory, so config edits and overwrites can be rolled back.
+//   - Before the first state-changing command of a run, the Snapshotter (if any)
+//     takes a restore point of its fixed roots. The outcome (id, FAILED or none)
+//     is reported on every later command, so a missing restore point is visible.
+//   - Before a state-changing command, existing regular files it names literally
+//     are copied to a timestamped directory. Directories, globs and variables are
+//     not covered.
 //   - Every command is logged (redacted) and mirrored to job_events for traceability.
 //
 // exec is registered only for sub-agents: the resolver drops it from the
@@ -60,27 +63,62 @@ type ExecTool struct {
 	// command of a run. Lives here (not in host_task) so it fires on every spawn
 	// path — including router-launched sub-agents that bypass host_task.
 	Snapshotter Snapshotter
-	// snapOnce guards the once-per-run snapshot. BindChat gives each run a fresh
-	// one so the restore point is taken exactly once per sub-agent run.
-	snapOnce *sync.Once
+	// snap guards the once-per-run snapshot and keeps its outcome. BindChat
+	// gives each run a fresh one so the restore point is taken exactly once per
+	// sub-agent run and its outcome is reported on every later command.
+	snap *runSnapshot
 	// boundChatID identifies the chat this copy serves; set by BindChat at resolve
 	// time. Used only for audit attribution (job_events).
 	boundChatID int64
 }
 
 // ExecAuditSink records exec invocations for durable audit (e.g. job_events).
+// snapshot is the run's restore-point outcome: an id, "FAILED", "none" (no
+// snapshotter or not yet attempted), or "readonly" when the command was
+// classified read-only and no snapshot was attempted for it.
 type ExecAuditSink interface {
-	RecordExec(chatID int64, command string, exitCode int, dur time.Duration, backup string)
+	RecordExec(chatID int64, command string, exitCode int, dur time.Duration, backup, snapshot string)
+}
+
+// Snapshot outcomes reported in the exec status line and job_events.
+const (
+	snapshotOutcomeFailed = "FAILED"
+	snapshotOutcomeNone   = "none"
+)
+
+// runSnapshot holds the once-per-run restore point and its outcome.
+type runSnapshot struct {
+	once    sync.Once
+	mu      sync.Mutex
+	outcome string
+}
+
+func (r *runSnapshot) get() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.outcome == "" {
+		return snapshotOutcomeNone
+	}
+	return r.outcome
+}
+
+func (r *runSnapshot) set(v string) {
+	r.mu.Lock()
+	r.outcome = v
+	r.mu.Unlock()
 }
 
 // execReadOnlyPrefixes are commands that only inspect state, so no pre-command
-// backup is taken for them. This is a backup optimization, NOT a security gate —
-// everything runs regardless of whether it is on this list.
+// snapshot or backup is taken for them. This is a backup optimization, NOT a
+// security gate — everything runs regardless of whether it is on this list.
+// Misclassifying a read costs one extra backup; misclassifying a write costs
+// the data, so command runners (env, find -exec/-delete) are not listed, and
+// mutatingArgs vetoes the write modes of the listed commands.
 var execReadOnlyPrefixes = []string{
-	"ls", "cat", "head", "tail", "wc", "stat", "file", "find", "tree", "readlink", "realpath",
+	"ls", "cat", "head", "tail", "wc", "stat", "file", "tree", "readlink", "realpath",
 	"grep", "rg", "fd",
 	"pwd", "whoami", "hostname", "hostnamectl", "uname", "id", "uptime", "date",
-	"env", "printenv", "df", "du", "free", "lsblk", "lscpu", "ps", "which", "type", "echo",
+	"printenv", "df", "du", "free", "lsblk", "lscpu", "ps", "which", "type", "echo",
 	"ip a", "ip addr", "ss",
 	"systemctl status", "systemctl is-active", "systemctl is-enabled",
 	"systemctl list-units", "systemctl list-unit-files", "systemctl show", "systemctl --version",
@@ -118,9 +156,12 @@ func (t *ExecTool) Name() string { return "exec" }
 
 func (t *ExecTool) Description() string {
 	return "Execute a shell command on the host. Commands run immediately (yolo) — there is no " +
-		"approval prompt. Before a state-changing command, existing files it names are backed up " +
-		"so the change can be reverted, and every command is logged. Use this to perform host " +
-		"operations yourself instead of writing a runbook. Available only inside a host_task worker."
+		"approval prompt. Before a state-changing command, existing regular files it names " +
+		"literally are copied to a backup directory (directories, globs and variables are not), " +
+		"and a workspace snapshot is attempted once per run; the status line reports " +
+		"snapshot=<outcomes|FAILED|none|readonly>. Nothing outside those copies and snapshot roots (for example " +
+		"/etc, installed packages, systemd units) can be reverted automatically. Every command " +
+		"is logged. Available only inside a host_task worker."
 }
 
 // OwnsTimeout exempts exec from the agent loop's generic per-tool timeout: it
@@ -132,7 +173,7 @@ func (t *ExecTool) OwnsTimeout() bool { return true }
 func (t *ExecTool) BindChat(_ MediaSender, chatID int64) Tool {
 	bound := *t
 	bound.boundChatID = chatID
-	bound.snapOnce = &sync.Once{}
+	bound.snap = &runSnapshot{}
 	return &bound
 }
 
@@ -207,12 +248,122 @@ func (t *ExecTool) isReadOnly(command string) bool {
 			return false
 		}
 	}
+	if mutatingArgs(c) {
+		return false
+	}
 	for _, prefix := range t.ReadOnlyPrefixes {
 		if prefixWithBoundary(c, prefix) {
 			return true
 		}
 	}
 	return false
+}
+
+// gitBranchReadOnlyArgs are options that only display branches. An explicit
+// --list also allows a positional branch pattern.
+var gitBranchReadOnlyArgs = map[string]bool{
+	"-a": true, "--all": true, "-r": true, "--remotes": true,
+	"-v": true, "-vv": true, "--verbose": true, "--show-current": true,
+	"--no-color": true, "--color": true, "--no-column": true, "--list": true,
+}
+
+// mutatingArgs reports whether c uses a write mode of a command whose read
+// mode is on the read-only list. It is deliberately conservative.
+func mutatingArgs(c string) bool {
+	f := strings.Fields(c)
+	if len(f) == 0 {
+		return false
+	}
+	switch f[0] {
+	case "git":
+		if len(f) < 2 {
+			return false
+		}
+		switch f[1] {
+		case "diff", "show":
+			// Shell quoting or expansion can hide an output option from Fields.
+			if strings.ContainsAny(c, "\"'$") {
+				return true
+			}
+			for _, a := range f[2:] {
+				if a == "--" {
+					break
+				}
+				if a == "--output" || strings.HasPrefix(a, "--output=") || strings.HasPrefix(a, "-o") {
+					return true
+				}
+			}
+		case "branch":
+			list := false
+			for _, a := range f[2:] {
+				if a == "--list" {
+					list = true
+				}
+			}
+			for _, a := range f[2:] {
+				if !gitBranchReadOnlyArgs[a] && (!list || strings.HasPrefix(a, "-") || strings.ContainsAny(a, "\"'$")) {
+					return true
+				}
+			}
+		}
+	case "hostnamectl":
+		for _, a := range f[1:] {
+			if !strings.HasPrefix(a, "-") && a != "status" {
+				return true
+			}
+		}
+	case "ip":
+		if len(f) >= 2 && (f[1] == "a" || f[1] == "addr" || f[1] == "address") {
+			for _, a := range f[2:] {
+				switch a {
+				case "add", "del", "delete", "flush", "change", "replace":
+					return true
+				}
+			}
+		}
+	case "journalctl":
+		for _, a := range f[1:] {
+			if strings.HasPrefix(a, "--vacuum-") || a == "--rotate" || a == "--flush" ||
+				a == "--sync" || a == "--relinquish-var" || a == "--smart-relinquish-var" ||
+				strings.HasPrefix(a, "--setup-keys") {
+				return true
+			}
+		}
+	case "date":
+		for _, a := range f[1:] {
+			if a == "-s" || strings.HasPrefix(a, "--set") || (strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.Contains(a, "s")) {
+				return true
+			}
+		}
+	case "curl":
+		for _, a := range f[1:] {
+			if curlWriteFlag(a) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// curlWriteFlag reports whether a curl argument sends data, picks a request
+// method, or writes a local file.
+func curlWriteFlag(a string) bool {
+	if strings.HasPrefix(a, "--") {
+		name := strings.SplitN(a, "=", 2)[0]
+		switch {
+		case name == "--request", name == "--form", strings.HasPrefix(name, "--form-"),
+			strings.HasPrefix(name, "--data"), name == "--json", name == "--upload-file",
+			name == "--output", name == "--remote-name", name == "--remote-name-all",
+			name == "--output-dir", name == "--cookie-jar", name == "--dump-header":
+			return true
+		}
+		return false
+	}
+	if !strings.HasPrefix(a, "-") || len(a) < 2 {
+		return false
+	}
+	// Short-option group such as -sX or -XDELETE: any write flag letter counts.
+	return strings.ContainsAny(a[1:], "XdFToOcD")
 }
 
 // prefixWithBoundary reports whether c begins with prefix followed by a token
@@ -250,11 +401,12 @@ func (t *ExecTool) run(parent context.Context, command, cwd string, timeout time
 		}
 	}
 
-	// Revertability: take a per-run restore point before the first mutating
-	// command, then back up the specific files this command overwrites.
+	// Best-effort revertability: take a per-run restore point before the first
+	// mutating command, then back up the specific files this command names.
 	backupNote := "readonly"
+	snapshotNote := "readonly"
 	if !t.isReadOnly(command) {
-		t.takeRunSnapshotOnce(parent)
+		snapshotNote = t.takeRunSnapshotOnce(parent)
 		backupNote = t.backup(command, workDir)
 	}
 
@@ -280,7 +432,7 @@ func (t *ExecTool) run(parent context.Context, command, cwd string, timeout time
 		}
 	}
 
-	t.audit(command, rc, dur, backupNote)
+	t.audit(command, rc, dur, backupNote, snapshotNote)
 
 	output := t.truncate(string(outBytes))
 
@@ -292,25 +444,33 @@ func (t *ExecTool) run(parent context.Context, command, cwd string, timeout time
 	if output != "" && !strings.HasSuffix(output, "\n") {
 		b.WriteByte('\n')
 	}
-	fmt.Fprintf(&b, "[exec] exit=%d duration=%s backup=%s", rc, formatDuration(dur), backupNote)
+	fmt.Fprintf(&b, "[exec] exit=%d duration=%s backup=%s snapshot=%s", rc, formatDuration(dur), backupNote, snapshotNote)
 	return b.String(), nil
 }
 
 // takeRunSnapshotOnce captures a restore point exactly once per run, before the
-// first state-changing command. Best-effort: a snapshot failure is logged and
-// never blocks the command (yolo).
-func (t *ExecTool) takeRunSnapshotOnce(ctx context.Context) {
-	if t.Snapshotter == nil || t.snapOnce == nil {
-		return
+// first state-changing command, and returns the run's snapshot outcome: the id,
+// "FAILED", or "none" when no snapshotter is configured or the tool is not bound
+// to a run. Every later call returns the stored outcome without retrying.
+// Best-effort: a snapshot failure is logged and never blocks the command (yolo).
+func (t *ExecTool) takeRunSnapshotOnce(ctx context.Context) string {
+	if t.Snapshotter == nil || t.snap == nil {
+		return snapshotOutcomeNone
 	}
-	t.snapOnce.Do(func() {
+	t.snap.once.Do(func() {
 		id, err := t.Snapshotter.Snapshot(ctx, fmt.Sprintf("exec-run:%d", t.boundChatID))
 		if err != nil {
-			log.Printf("[exec] pre-run snapshot failed: %v", err)
+			log.Printf("[exec] pre-run snapshot FAILED, no restore point for this run: %v", err)
+			t.snap.set(snapshotOutcomeFailed)
 			return
 		}
+		if strings.TrimSpace(id) == "" {
+			id = "unknown-id"
+		}
 		log.Printf("[exec] pre-run snapshot %s", id)
+		t.snap.set(id)
 	})
+	return t.snap.get()
 }
 
 // backup copies existing files named in the command to a timestamped directory
@@ -414,7 +574,9 @@ func candidateBackupPaths(command, workDir, homeBase string) []string {
 }
 
 func copyFilePreserving(src, dst string) error {
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+	// Owner-only: the mirror tree holds copies of files from private
+	// directories, so it must not widen their exposure.
+	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
 		return err
 	}
 	in, err := os.Open(src)
@@ -440,11 +602,11 @@ func copyFilePreserving(src, dst string) error {
 
 // audit emits the durable structured log line and forwards to the sink. The
 // command is redacted so secrets passed inline never reach the journal or DB.
-func (t *ExecTool) audit(command string, rc int, dur time.Duration, backup string) {
+func (t *ExecTool) audit(command string, rc int, dur time.Duration, backup, snapshot string) {
 	safe := redact.Redact(redact.Assignments(command))
-	log.Printf("[exec] cmd=%q rc=%d dur=%dms backup=%s", safe, rc, dur.Milliseconds(), backup)
+	log.Printf("[exec] cmd=%q rc=%d dur=%dms backup=%s snapshot=%s", safe, rc, dur.Milliseconds(), backup, snapshot)
 	if t.AuditSink != nil {
-		t.AuditSink.RecordExec(t.boundChatID, safe, rc, dur, backup)
+		t.AuditSink.RecordExec(t.boundChatID, safe, rc, dur, backup, snapshot)
 	}
 }
 

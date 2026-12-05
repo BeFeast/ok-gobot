@@ -342,7 +342,7 @@ func (s *Server) captureMemory(content, file string) (string, error) {
 		return "", err
 	}
 	defer root.Close()
-	if err := root.MkdirAll(filepath.Dir(relativePath), 0o755); err != nil {
+	if err := root.MkdirAll(filepath.Dir(relativePath), 0o700); err != nil {
 		return "", err
 	}
 
@@ -355,7 +355,7 @@ func (s *Server) captureMemory(content, file string) (string, error) {
 		prefix = "\n" + prefix
 	}
 
-	f, err := root.OpenFile(relativePath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	f, err := root.OpenFile(relativePath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
 		return "", err
 	}

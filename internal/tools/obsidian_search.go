@@ -171,7 +171,16 @@ func (o *ObsidianTool) searchViaIndex(ctx context.Context, terms []string, limit
 func (o *ObsidianTool) searchViaFilesystem(terms []string, limit int) (VaultSearchResult, error) {
 	notes := make(map[string]*VaultSearchHit)
 
-	walkErr := filepath.WalkDir(o.VaultPath, func(path string, entry fs.DirEntry, err error) error {
+	root, _, err := o.openVaultPath(".", false)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return VaultSearchResult{Backend: "filesystem scan (no retrieval index configured)", Terms: terms}, nil
+		}
+		return VaultSearchResult{}, fmt.Errorf("obsidian search: opening %s failed: %w", o.VaultPath, err)
+	}
+	defer root.Close()
+
+	walkErr := fs.WalkDir(root.FS(), ".", func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			// A single unreadable subtree must not abort the whole search.
 			if entry != nil && entry.IsDir() {
@@ -181,7 +190,7 @@ func (o *ObsidianTool) searchViaFilesystem(terms []string, limit int) (VaultSear
 		}
 		name := entry.Name()
 		if entry.IsDir() {
-			if path != o.VaultPath && strings.HasPrefix(name, ".") {
+			if path != "." && strings.HasPrefix(name, ".") {
 				return fs.SkipDir
 			}
 			return nil
@@ -189,18 +198,16 @@ func (o *ObsidianTool) searchViaFilesystem(terms []string, limit int) (VaultSear
 		if !strings.EqualFold(filepath.Ext(name), ".md") {
 			return nil
 		}
-		if info, err := entry.Info(); err == nil && info.Size() > vaultScanMaxFileSize {
+		rel := filepath.FromSlash(path)
+		info, err := root.Stat(rel)
+		if err != nil || !info.Mode().IsRegular() || info.Size() > vaultScanMaxFileSize {
 			return nil
 		}
-		content, err := os.ReadFile(path)
+		content, err := root.ReadFile(rel)
 		if err != nil {
 			return nil
 		}
-		rel, err := filepath.Rel(o.VaultPath, path)
-		if err != nil {
-			return nil
-		}
-		note := strings.TrimSuffix(filepath.ToSlash(rel), ".md")
+		note := strings.TrimSuffix(path, ".md")
 
 		// The note path is part of the haystack: vault filenames carry the
 		// subject ("Areas/backup/restore-runbook.md") more reliably than any

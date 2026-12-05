@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -232,7 +231,7 @@ func (g *filePolicyGuard) Execute(ctx context.Context, args ...string) (string, 
 	if denial := g.check(args); denial != nil {
 		return "", denial
 	}
-	return g.tool.Execute(ctx, args...)
+	return g.tool.Execute(g.context(ctx), args...)
 }
 
 func (g *filePolicyGuard) check(args []string) *ToolDenial {
@@ -280,24 +279,83 @@ func (g *filePolicyGuard) check(args []string) *ToolDenial {
 		}
 
 		if path != "" && filepath.IsAbs(path) && !isPathInRoots(path, g.filesystemRoots) {
-			return &ToolDenial{
-				ToolName:    name,
-				Family:      "filesystem",
-				Reason:      fmt.Sprintf("path %q is outside allowed filesystem roots", path),
-				Remediation: "Ask the operator to update filesystem_roots in the capability policy.",
-			}
+			return filesystemDenial(name, path)
 		}
 	}
 
 	return nil
 }
 
-// isPathInRoots reports whether the given absolute path falls under any of the roots.
-func isPathInRoots(path string, roots []string) bool {
-	cleanPath := filepath.Clean(path)
+type filesystemRootsKey struct{}
+
+func (g *filePolicyGuard) context(ctx context.Context) context.Context {
+	if len(g.filesystemRoots) == 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, filesystemRootsKey{}, g.filesystemRoots)
+}
+
+func filesystemDenial(tool, path string) *ToolDenial {
+	return &ToolDenial{
+		ToolName:    tool,
+		Family:      "filesystem",
+		Reason:      fmt.Sprintf("path %q is outside allowed filesystem roots", path),
+		Remediation: "Ask the operator to update filesystem_roots in the capability policy.",
+	}
+}
+
+// filesystemBoundary returns the narrower allowed directory. A policy root
+// named inside the workspace is anchored at that location: a symlink replacing
+// it must not broaden the policy to a sibling directory.
+func filesystemBoundary(ctx context.Context, tool, base, resolvedBase, path string) (string, error) {
+	roots, _ := ctx.Value(filesystemRootsKey{}).([]string)
+	if len(roots) == 0 {
+		return resolvedBase, nil
+	}
 	for _, root := range roots {
-		cleanRoot := filepath.Clean(root)
-		if cleanPath == cleanRoot || strings.HasPrefix(cleanPath, cleanRoot+string(os.PathSeparator)) {
+		root = filepath.Clean(root)
+		if !filepath.IsAbs(root) {
+			continue
+		}
+		switch {
+		case pathWithin(root, base):
+			rel, err := filepath.Rel(base, root)
+			if err != nil {
+				continue
+			}
+			root = filepath.Join(resolvedBase, rel)
+		case !pathWithin(root, resolvedBase):
+			var err error
+			root, err = resolveExistingPrefix(root)
+			if err != nil {
+				continue
+			}
+		}
+		if pathWithin(path, root) {
+			if pathWithin(resolvedBase, root) {
+				return resolvedBase, nil
+			}
+			return root, nil
+		}
+	}
+	return "", filesystemDenial(tool, path)
+}
+
+// isPathInRoots reports whether the given absolute path falls under any of the
+// roots after symlinks are resolved (longest existing ancestor plus the missing
+// components), so a symlink inside a root cannot point the path elsewhere. A
+// path that cannot be resolved safely is outside every root.
+func isPathInRoots(path string, roots []string) bool {
+	resolvedPath, err := resolveExistingPrefix(path)
+	if err != nil {
+		return false
+	}
+	for _, root := range roots {
+		resolvedRoot, err := resolveExistingPrefix(root)
+		if err != nil {
+			continue
+		}
+		if pathWithin(resolvedPath, resolvedRoot) {
 			return true
 		}
 	}
@@ -315,6 +373,29 @@ func (g *filePolicyGuardWithSchema) GetSchema() map[string]interface{} {
 	return g.schema.GetSchema()
 }
 
+type filePolicyGuardWithJSON struct {
+	*filePolicyGuardWithSchema
+}
+
+func (g *filePolicyGuardWithJSON) ExecuteJSON(ctx context.Context, params map[string]string) (string, error) {
+	switch g.Name() {
+	case "patch":
+		args, err := patchArgs(params)
+		if err != nil {
+			return "", err
+		}
+		return g.Execute(ctx, args...)
+	case "grep":
+		args, err := grepArgs(params)
+		if err != nil {
+			return "", err
+		}
+		return g.Execute(ctx, args...)
+	default:
+		return "", fmt.Errorf("unsupported file policy tool %q", g.Name())
+	}
+}
+
 func wrapToolWithFilePolicy(tool Tool, policy *CapabilityPolicy) Tool {
 	base := &filePolicyGuard{
 		tool:            tool,
@@ -323,10 +404,11 @@ func wrapToolWithFilePolicy(tool Tool, policy *CapabilityPolicy) Tool {
 	}
 
 	if schema, ok := tool.(ToolSchema); ok {
-		return &filePolicyGuardWithSchema{
-			filePolicyGuard: base,
-			schema:          schema,
+		guard := &filePolicyGuardWithSchema{filePolicyGuard: base, schema: schema}
+		if _, ok := tool.(jsonExecutor); ok && (tool.Name() == "patch" || tool.Name() == "grep") {
+			return &filePolicyGuardWithJSON{guard}
 		}
+		return guard
 	}
 	return base
 }
