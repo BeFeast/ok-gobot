@@ -3,12 +3,12 @@ package cron
 import (
 	"testing"
 	"time"
-
-	robfig "github.com/robfig/cron/v3"
 )
 
 func TestReplaceNativeJobs(t *testing.T) {
-	s := &Scheduler{cron: robfig.New(robfig.WithSeconds()), jobs: map[int64]robfig.EntryID{}, native: map[string][]robfig.EntryID{}}
+	store := newTestStore(t)
+	defer store.Close() //nolint:errcheck
+	s := NewScheduler(store, nil)
 	fn := func() {}
 	if err := s.ReplaceNativeJobs("triage:a", []string{"CRON_TZ=Asia/Jerusalem 0 30 8 * * *", "CRON_TZ=Asia/Jerusalem 0 0 19 * * 0,1,2,3,4"}, fn); err != nil {
 		t.Fatal(err)

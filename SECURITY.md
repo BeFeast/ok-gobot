@@ -27,7 +27,7 @@ ok-gobot is a Telegram-first AI agent that runs tools on the operator's machine.
 
 ### Host-command access
 - `local`, `exec`, `ssh`, `host_task`, and `frontend_verify` are available only in the configured `auth.admin_id` user's private Telegram chat, subject to further tool and capability restrictions. Workers inherit the parent run's permission. Group chats and other authorized users do not get host-command access.
-- Emergency stop (`/estop on` or `ok-gobot estop on`) blocks new calls to `local`, `exec`, `ssh`, `host_task`, `frontend_verify`, and other restricted tools. It does not stop scheduled `type: exec` jobs; disable those jobs separately.
+- Emergency stop (`/estop on` or `ok-gobot estop on`) blocks new calls to `local`, `exec`, `ssh`, `host_task`, `frontend_verify`, and other restricted tools, and scheduled jobs skip their fires while it is on (see Emergency stop below).
 
 ### Shell execution (`local` tool)
 - Commands run as the OS user that started ok-gobot.
@@ -36,6 +36,11 @@ ok-gobot is a Telegram-first AI agent that runs tools on the operator's machine.
 ### Host workers and scheduled commands (`exec`, `host_task`, cron `type: exec`)
 - `host_task` delegates to a worker that can use `exec`. Neither tool asks for per-command approval. Cron `type: exec` jobs are checked against the configured admin's private chat at registration and execution and run without confirmation.
 - `exec` can make per-file backups and attempt a run snapshot before the first change when the host has the expected btrfs or restic layout. It reports the actual outcome, including missing or failed snapshots and partial coverage. Neither backups nor snapshots guarantee a revert, and they do not protect cron `type: exec` jobs.
+
+### Emergency stop
+- `/estop on` blocks the `local`, `exec`, `ssh`, `browser`, `cron`, and `message` tool families. The cron tool still allows listing, removing, and explicitly pausing jobs (`toggle` with `state: off`).
+- Scheduled exec, LLM, role, and native jobs skip new fires while estop is on or its state cannot be read. Skipped fires are not replayed; enabled schedules resume on the next matching tick after `/estop off`.
+- `/estop on` cancels pending approvals, but does not cancel runs, durable jobs, or commands already in progress.
 
 ### SSH (`ssh` tool)
 - Connects to hosts defined in the operator's soul/TOOLS.md.
@@ -109,7 +114,7 @@ Run `ok-gobot doctor` to check for risky configurations. The doctor command warn
 2. If enabling `api`, set a strong `api.api_key` and keep `api.bind_addr` as `127.0.0.1`.
 3. If enabling `control`, protect the generated `control-token` file or set a strong `control.token`.
 4. Review tool access per agent via `agents[].capabilities` policies.
-5. Use `/estop on` to block dangerous tool calls when not needed. Disable scheduled `type: exec` jobs separately.
+5. Use `/estop on` to block dangerous tool calls and scheduled job fires when not needed. It does not cancel work already running.
 6. For scheduled roles, copy only the roles you need into `roles_path`, set explicit `tools`, and add `max_tool_calls` plus `max_duration`.
 
 ## Automated Security Checks

@@ -169,7 +169,7 @@ See [INSTALL.md](docs/INSTALL.md) for detailed provider setup.
 
 ### Security & Control
 - **Per-agent capability policy** -- declarative restrictions (shell, network, filesystem, cron, spawn) without source changes
-- **Emergency stop** -- `/estop on` blocks new calls to dangerous tools; it does not stop scheduled `type: exec` jobs
+- **Emergency stop** -- `/estop on` blocks new calls to dangerous tools and skips scheduled job fires; work already running is not cancelled
 - **Host commands** -- `local`, `exec`, `ssh`, `host_task`, `frontend_verify`, and cron `type: exec` are restricted to `auth.admin_id` in its private chat; workers inherit the parent run's permission
 - **Local command approval** -- only the requester or configured admin can respond to the Telegram buttons; other host-command tools do not use this approval flow
 - **DM authorization** -- generated configs use allowlist; open mode requires `auth.allow_open: true` and does not grant host commands to other users
