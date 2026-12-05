@@ -386,7 +386,7 @@ Examples:
 // ExecuteJSON maps the schema's named params onto the positional subcommand
 // grammar (tool-schema disease, fixed fleet-wide 2026-08-21).
 func (c *CronTool) ExecuteJSON(ctx context.Context, params map[string]string) (string, error) {
-	command := firstNonEmpty(params["command"], params["operation"], params["action"])
+	command, state := cronJSONCommandAndState(params)
 	if command == "" {
 		return "", fmt.Errorf("cron: 'command' is required (add|list|remove|toggle)")
 	}
@@ -411,11 +411,14 @@ func (c *CronTool) ExecuteJSON(ctx context.Context, params map[string]string) (s
 			return "", fmt.Errorf("cron %s: 'id' is required", command)
 		}
 		args = append(args, id)
-		if command == "toggle" {
-			if state := firstNonEmpty(params["state"], params["enabled"]); state != "" {
-				args = append(args, state)
-			}
+		if command == "toggle" && state != "" {
+			args = append(args, state)
 		}
 	}
 	return c.Execute(ctx, args...)
+}
+
+func cronJSONCommandAndState(params map[string]string) (command, state string) {
+	return firstNonEmpty(params["command"], params["operation"], params["action"]),
+		firstNonEmpty(params["state"], params["enabled"])
 }

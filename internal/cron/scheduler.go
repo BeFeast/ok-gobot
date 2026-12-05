@@ -98,8 +98,15 @@ func (s *Scheduler) ReplaceNativeJobs(group string, specs []string, fn func()) e
 		s.cron.Remove(id)
 	}
 	ids := make([]cron.EntryID, 0, len(schedules))
+	job := cron.FuncJob(func() {
+		if s.estopBlocksFire() {
+			log.Print("native cron job skipped: estop active or unreadable")
+			return
+		}
+		fn()
+	})
 	for _, schedule := range schedules {
-		ids = append(ids, s.cron.Schedule(schedule, cron.FuncJob(fn)))
+		ids = append(ids, s.cron.Schedule(schedule, job))
 	}
 	if len(ids) == 0 {
 		delete(s.native, group)
@@ -286,6 +293,10 @@ func (s *Scheduler) scheduleJobLocked(job storage.CronJob) error {
 	}
 
 	entryID, err := s.cron.AddFunc(job.Expression, func() {
+		if s.estopBlocksFire() {
+			log.Printf("cron job %d skipped: estop active or unreadable", jobCopy.ID)
+			return
+		}
 		// Rows of type exec run a shell command. They may have been stored
 		// before the operator-only rule existed, so check at every fire,
 		// on both the durable and the legacy path.
@@ -308,6 +319,11 @@ func (s *Scheduler) scheduleJobLocked(job storage.CronJob) error {
 
 	s.jobs[job.ID] = entryID
 	return nil
+}
+
+func (s *Scheduler) estopBlocksFire() bool {
+	enabled, err := s.store.IsEmergencyStopEnabled()
+	return enabled || err != nil
 }
 
 // fireDurable creates a durable runtime.Job for the cron fire and delivers a

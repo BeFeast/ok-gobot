@@ -117,7 +117,7 @@ Scheduled roles execute with whatever tools and capabilities their manifest decl
 2. Use per-agent `capabilities` to restrict shell, network, and filesystem access.
 3. Set `max_tool_calls` and `max_duration` on scheduled roles.
 4. Review role output regularly until token/cost budget enforcement and the central policy gateway are complete.
-5. Use `/estop on` to immediately halt all dangerous tool execution if something goes wrong.
+5. Use `/estop on` to block new calls to the `local`, `exec`, `ssh`, `browser`, `cron`, and `message` tool families and cancel pending approvals. Scheduled exec, LLM, role, and native jobs skip new fires until `/estop off`; missed fires are not replayed. You can still list, remove, or explicitly pause cron jobs. Work already in progress is not cancelled.
 
 Token/cost budget enforcement and the central policy gateway are tracked in Phase 5 of the [Roadmap](ROADMAP.md).
 

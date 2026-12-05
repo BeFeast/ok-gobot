@@ -28,7 +28,11 @@ ok-gobot is a Telegram-first AI agent that runs tools on the operator's machine.
 ### Shell execution (`local` tool)
 - Commands run as the OS user that started ok-gobot.
 - Dangerous commands require explicit inline-keyboard approval (see `internal/bot/approval.go`).
-- Emergency stop (`/estop on`) disables shell, SSH, browser, and cron tools at runtime.
+
+### Emergency stop
+- `/estop on` blocks the `local`, `exec`, `ssh`, `browser`, `cron`, and `message` tool families. The cron tool still allows listing, removing, and explicitly pausing jobs (`toggle` with `state: off`).
+- Scheduled exec, LLM, role, and native jobs skip new fires while estop is on or its state cannot be read. Skipped fires are not replayed; enabled schedules resume on the next matching tick after `/estop off`.
+- `/estop on` cancels pending approvals, but does not cancel runs, durable jobs, or commands already in progress.
 
 ### SSH (`ssh` tool)
 - Connects to hosts defined in the operator's soul/TOOLS.md.
