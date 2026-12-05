@@ -63,10 +63,11 @@ func testToolHandoff(t *testing.T, stop bool) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	events := hub.Submit(RunRequest{
-		SessionKey: key,
-		ChatID:     999,
-		Content:    "run long command",
-		Context:    ctx,
+		SessionKey:  key,
+		ChatID:      999,
+		Content:     "run long command",
+		Context:     ctx,
+		ExecAllowed: true,
 		OnBackgroundToolResult: func(_ string, output string, err error) {
 			results <- toolResult{output, err}
 		},
@@ -221,7 +222,7 @@ func TestRuntimeHub_CancelsRunWithoutWaitingForUncooperativeTool(t *testing.T) {
 		defer close(tool.release)
 		hub := NewRuntimeHub(resolver)
 		const key SessionKey = "dm:1"
-		events := hub.Submit(RunRequest{SessionKey: key, Content: "run long command", Context: t.Context()})
+		events := hub.Submit(RunRequest{SessionKey: key, Content: "run long command", Context: t.Context(), ExecAllowed: true})
 		toolCtx := <-tool.started
 		hub.Cancel(key)
 		synctest.Wait()
