@@ -20,9 +20,15 @@ func seedJob(t *testing.T, store *storage.Store, job storage.Job) {
 	}
 }
 
+// cliTestDSNOptions makes every connection in a test wait for a write lock
+// instead of failing with "database is locked". The test store and the
+// command under test open separate connections to the same file, and a
+// loaded CI runner can hold a lock longer than the driver default.
+const cliTestDSNOptions = "?_busy_timeout=30000"
+
 func newTestStore(t *testing.T) (*storage.Store, *config.Config) {
 	t.Helper()
-	dbPath := filepath.Join(t.TempDir(), "cli.db")
+	dbPath := filepath.Join(t.TempDir(), "cli.db") + cliTestDSNOptions
 	store, err := storage.New(dbPath)
 	if err != nil {
 		t.Fatalf("storage.New() error = %v", err)

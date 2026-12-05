@@ -91,7 +91,7 @@ func newChatPolicyTestBot(t *testing.T, tg *fakeTelegramAPI, groupMode string) (
 	t.Helper()
 
 	root := t.TempDir()
-	store, err := storage.New(filepath.Join(root, "bot.db"))
+	store, err := storage.New(filepath.Join(root, "bot.db") + botTestDSNOptions)
 	if err != nil {
 		t.Fatalf("storage.New() error = %v", err)
 	}
@@ -210,12 +210,12 @@ func TestDirectMessagePolicy_EveryMessageIsAnAgentTurn(t *testing.T) {
 				Sender: &telebot.User{ID: 7, Username: "oleg"},
 			}}
 
-			if err := b.handleMessage(context.Background(), ctx); err != nil {
+			if err := b.handleMessage(t.Context(), ctx); err != nil {
 				t.Fatalf("handleMessage() error = %v", err)
 			}
 
-			tg.waitForText(t, policyAnswer, 5*time.Second)
-			waitForChatIdle(t, b, 5150, 5*time.Second)
+			tg.waitForText(t, policyAnswer, botIntegrationWait)
+			waitForChatIdle(t, b, 5150, botIntegrationWait)
 
 			if !aiClient.sawUserText(tc.text) {
 				t.Fatalf("agent never received the user text (old policy: %s)", tc.oldPolicy)
