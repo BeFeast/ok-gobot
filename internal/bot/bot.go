@@ -35,6 +35,7 @@ type Bot struct {
 	ctx                   context.Context // bot lifetime context, set during Start
 	api                   *telebot.Bot
 	store                 *storage.Store
+	jobService            *runtime.JobService
 	outboxDirectMu        sync.Mutex
 	outboxDirect          map[int64]struct{}
 	ai                    ai.Client
@@ -127,7 +128,7 @@ type AIConfig struct {
 }
 
 // New creates a new bot instance
-func New(token string, store *storage.Store, aiClient ai.Client, aiCfg AIConfig, personality *agent.Personality, agentRegistry *agent.AgentRegistry, authCfg config.AuthConfig, groupsCfg config.GroupsConfig, ttsCfg config.TTSConfig, browserCfg config.BrowserConfig, obsidianCfg config.ObsidianConfig, sttCfg config.STTConfig, videoSummaryCfg config.VideoSummaryConfig, youtubeKaraokeCfg config.YouTubeKaraokeConfig, scheduler tools.CronScheduler, memoryManager *memory.MemoryManager, memoryExtraPaths []memory.ExtraPath, sessionMemoryEnabled bool, memoryStatus MemoryStatusProvider, contacts map[string]int64) (*Bot, error) {
+func New(token string, store *storage.Store, jobService *runtime.JobService, aiClient ai.Client, aiCfg AIConfig, personality *agent.Personality, agentRegistry *agent.AgentRegistry, authCfg config.AuthConfig, groupsCfg config.GroupsConfig, ttsCfg config.TTSConfig, browserCfg config.BrowserConfig, obsidianCfg config.ObsidianConfig, sttCfg config.STTConfig, videoSummaryCfg config.VideoSummaryConfig, youtubeKaraokeCfg config.YouTubeKaraokeConfig, scheduler tools.CronScheduler, memoryManager *memory.MemoryManager, memoryExtraPaths []memory.ExtraPath, sessionMemoryEnabled bool, memoryStatus MemoryStatusProvider, contacts map[string]int64) (*Bot, error) {
 	pref := telebot.Settings{
 		Token:  token,
 		Poller: &telebot.LongPoller{Timeout: 10 * time.Second},
@@ -220,6 +221,7 @@ func New(token string, store *storage.Store, aiClient ai.Client, aiCfg AIConfig,
 	b := &Bot{
 		api:                   api,
 		store:                 store,
+		jobService:            jobService,
 		ai:                    aiClient,
 		streamingAI:           streamingClient,
 		aiConfig:              aiCfg,

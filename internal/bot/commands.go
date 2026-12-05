@@ -785,6 +785,21 @@ func (b *Bot) handleEstopCommand(c telebot.Context) error {
 			if n := b.approvalManager.CancelAllPending("estop engaged"); n > 0 {
 				log.Printf("[estop] cancelled %d pending approval(s)", n)
 			}
+			var runs, backgroundTools, jobs int
+			if b.hub != nil {
+				runs, backgroundTools = b.hub.CancelAll()
+			}
+			var cancelErr error
+			if b.jobService != nil {
+				jobs, cancelErr = b.jobService.CancelAll()
+			}
+			response := fmt.Sprintf("%s\nCancellation requested for %d hub run(s), %d background tool call(s), and %d durable job(s).",
+				formatEstopStatus(true), runs, backgroundTools, jobs)
+			if cancelErr != nil {
+				log.Printf("[estop] failed to record job cancellations: %v", cancelErr)
+				response += "\nSome job cancellation requests could not be recorded."
+			}
+			return c.Send(response)
 		}
 		return c.Send(formatEstopStatus(enabled))
 	default:

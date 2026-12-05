@@ -135,6 +135,7 @@ type TaskObserver interface {
 type RuntimeHub struct {
 	mu          sync.Mutex
 	active      map[SessionKey]*runSlot
+	resolving   map[*runSlot]struct{}
 	background  map[SessionKey]map[*runSlot]struct{}
 	resolver    *RunResolver
 	observer    TaskObserver // optional: called after each run completes
@@ -155,6 +156,7 @@ func NewRuntimeHubWithTimeout(resolver *RunResolver, turnTimeout time.Duration) 
 	}
 	return &RuntimeHub{
 		active:      make(map[SessionKey]*runSlot),
+		resolving:   make(map[*runSlot]struct{}),
 		background:  make(map[SessionKey]map[*runSlot]struct{}),
 		resolver:    resolver,
 		turnTimeout: turnTimeout,
@@ -196,7 +198,11 @@ func (h *RuntimeHub) Submit(req RunRequest) <-chan RunEvent {
 	ctx = WithExecAllowed(ctx, req.ExecAllowed)
 	slot := &runSlot{cancel: cancel, chatID: req.ChatID, detached: req.Detached}
 	if req.Detached {
-		h.register(req.SessionKey, slot)
+		h.register(ctx, req.SessionKey, slot)
+	} else {
+		h.mu.Lock()
+		h.resolving[slot] = struct{}{}
+		h.mu.Unlock()
 	}
 
 	overrides := req.Overrides
@@ -278,7 +284,12 @@ func (h *RuntimeHub) Submit(req RunRequest) <-chan RunEvent {
 	}
 
 	if !req.Detached {
-		h.register(req.SessionKey, slot)
+		if err := h.register(ctx, req.SessionKey, slot); err != nil {
+			h.finish(req.SessionKey, slot)
+			events <- RunEvent{Type: RunEventError, Err: err}
+			close(events)
+			return events
+		}
 	}
 
 	if !req.IsSubagent && job == nil && req.OnBackgroundToolResult != nil {
@@ -358,19 +369,25 @@ func (h *RuntimeHub) Submit(req RunRequest) <-chan RunEvent {
 	return events
 }
 
-func (h *RuntimeHub) register(key SessionKey, slot *runSlot) {
+func (h *RuntimeHub) register(ctx context.Context, key SessionKey, slot *runSlot) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	delete(h.resolving, slot)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if existing := h.active[key]; existing != nil {
 		log.Printf("[hub] cancelling existing run for session %s", key)
 		existing.cancel()
 	}
 	h.active[key] = slot
+	return nil
 }
 
 func (h *RuntimeHub) finish(key SessionKey, slot *runSlot) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	delete(h.resolving, slot)
 	if h.active[key] == slot {
 		delete(h.active, key)
 	}
@@ -488,6 +505,27 @@ func (h *RuntimeHub) Cancel(key SessionKey) {
 	for slot := range h.background[key] {
 		slot.cancel()
 	}
+}
+
+// CancelAll stops runs and handed-off tools across all sessions.
+func (h *RuntimeHub) CancelAll() (runs, backgroundTools int) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for key := range h.active {
+		h.cancelActiveRunLocked(key)
+		runs++
+	}
+	for slot := range h.resolving {
+		slot.cancel()
+		runs++
+	}
+	for _, slots := range h.background {
+		for slot := range slots {
+			slot.cancel()
+			backgroundTools++
+		}
+	}
+	return runs, backgroundTools
 }
 
 // CancelChat stops the main run, detached runs, and background tools on an explicit stop.

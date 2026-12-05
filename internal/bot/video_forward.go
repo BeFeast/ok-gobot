@@ -163,15 +163,13 @@ func (b *Bot) handleForwardedVideo(ctx context.Context, c telebot.Context) error
 	}
 
 	timeout := cfg.Timeout + time.Minute
-	js := runtime.NewJobService(b.store)
-	js.SetArtifactRoots(append([]string(nil), b.artifactRoots...))
 	parentCtx := b.ctx
 	if parentCtx == nil {
 		parentCtx = context.Background()
 	}
 
 	sourceLabel := fmt.Sprintf("telegram-forward %s from chat %d msg %d", label, chat.ID, msg.ID)
-	job, err := js.StartDetached(parentCtx, runtime.JobSpec{
+	job, err := b.jobService.StartDetached(parentCtx, runtime.JobSpec{
 		Kind:               videoSummaryKind,
 		Worker:             "native",
 		SessionKey:         string(sessionKey),

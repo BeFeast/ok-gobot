@@ -82,3 +82,50 @@ func TestRuntimeHubDetachedRunsHaveDeadlineAndExplicitStop(t *testing.T) {
 		}
 	})
 }
+
+func TestRuntimeHubCancelAllStopsPreflightAndHandedOffTools(t *testing.T) {
+	resolver := newTestResolver("")
+	started := make(chan struct{})
+	resolver.AIConfig.BackendPreflight = func(ctx context.Context, _, _, _ string) (ai.BackendHealth, error) {
+		close(started)
+		<-ctx.Done()
+		return ai.BackendHealth{}, ctx.Err()
+	}
+	hub := NewRuntimeHub(resolver)
+	toolCtx, cancelTool := context.WithCancel(t.Context())
+	defer cancelTool()
+	background := make(chan error, 1)
+	if !hub.trackBackgroundTool(t.Context(), RunRequest{
+		SessionKey: NewDMSessionKey(7), Context: t.Context(),
+		OnBackgroundToolResult: func(_, _ string, err error) { background <- err },
+	}, toolCtx, cancelTool, "probe", make(chan toolResult)) {
+		t.Fatal("tool was not handed off")
+	}
+
+	runResult := make(chan (<-chan RunEvent), 1)
+	go func() {
+		runResult <- hub.Submit(RunRequest{Context: t.Context(), SessionKey: NewDMSessionKey(42), ChatID: 42, Content: "wait"})
+	}()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("preflight did not start")
+	}
+	if runs, tools := hub.CancelAll(); runs != 1 || tools != 1 {
+		t.Fatalf("CancelAll = %d runs, %d background tools, want one of each", runs, tools)
+	}
+	select {
+	case events := <-runResult:
+		requireRunError(t, events, context.Canceled)
+	case <-time.After(5 * time.Second):
+		t.Fatal("preflight did not stop")
+	}
+	select {
+	case err := <-background:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("background tool error = %v, want cancellation", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("background tool did not stop")
+	}
+}

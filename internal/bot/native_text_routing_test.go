@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"ok-gobot/internal/config"
+	"ok-gobot/internal/runtime"
 	"ok-gobot/internal/storage"
 	"path/filepath"
 	"strings"
@@ -256,7 +257,7 @@ func TestVideoURLNativeSubmissionAndDelivery(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			vault := t.TempDir()
-			b := &Bot{api: api, store: store, ctx: ctx, artifactRoots: []string{vault}, videoSummaryConfig: config.VideoSummaryConfig{ScribeURL: server.URL, VaultDir: vault, PollInterval: "1ms", Timeout: "2s"}}
+			b := &Bot{api: api, store: store, jobService: runtime.NewJobService(store), ctx: ctx, artifactRoots: []string{vault}, videoSummaryConfig: config.VideoSummaryConfig{ScribeURL: server.URL, VaultDir: vault, PollInterval: "1ms", Timeout: "2s"}}
 			c := &fakeContext{msg: &telebot.Message{ID: 42, Text: tc.source, Payload: tc.source, Chat: &telebot.Chat{ID: 10, Type: telebot.ChatPrivate}, Sender: &telebot.User{ID: 20}}}
 			if tc.explicit {
 				err = b.handleVideoSummaryCommand(c)
