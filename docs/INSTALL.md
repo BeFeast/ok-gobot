@@ -334,7 +334,7 @@ auth:
 |------|-------------|
 | `pairing` | Users pair via a 6-digit code from the admin. Five failed guesses lock that user out of pairing for 15 minutes. |
 | `allowlist` | The admin, configured `allowed_users`, and users authorized in the database can interact. |
-| `open` | Any Telegram user can interact. Requires `auth.allow_open: true`; startup warns. |
+| `open` | Any Telegram user can interact. Requires `auth.allow_open: true`; startup warns. It does not grant other users host-command access. |
 
 `onboard` and `config init` generate `allowlist` configs. Pass `--admin-id` to set
 your Telegram user ID, or start the bot and DM it to get your ID from the denial
@@ -345,6 +345,10 @@ When upgrading an existing config with no `auth.mode`, set `auth.mode` to
 `allowlist` or `pairing` before restarting. Without an explicit opt-in to open
 access, startup refuses both a missing mode and `mode: open`, including in a
 last-good snapshot. Auth changes require a restart.
+
+Only the configured admin's private chat can use `local`, `exec`, `ssh`,
+`host_task`, `frontend_verify`, or cron `type: exec` jobs. See the
+[security policy](../SECURITY.md#host-command-access) for the approval rules.
 
 ### Control Server (TUI/Web UI)
 

@@ -17,6 +17,7 @@ import (
 
 	"ok-gobot/internal/bootstrap"
 	"ok-gobot/internal/config"
+	"ok-gobot/internal/runtime"
 	"ok-gobot/internal/videosummary"
 )
 
@@ -168,6 +169,7 @@ func newScribeAudioTestBot(t *testing.T, scribeURL string) (*Bot, *fakeTelegramA
 	t.Helper()
 	tg := newFakeTelegramAPI(t)
 	b, aiClient := newChatPolicyTestBot(t, tg, "standby")
+	b.jobService = runtime.NewJobService(b.store)
 	skillPath := writeTestSkill(t, b.personality.BasePath, "scribe-summary", "description: Summarize a Scribe transcript\n")
 	if err := b.personality.Reload(); err != nil {
 		t.Fatal(err)

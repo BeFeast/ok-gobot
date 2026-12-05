@@ -36,6 +36,7 @@ type Bot struct {
 	ctx                   context.Context // bot lifetime context, set during Start
 	api                   *telebot.Bot
 	store                 *storage.Store
+	jobService            *runtime.JobService
 	outboxDirectMu        sync.Mutex
 	outboxDirect          map[int64]struct{}
 	ai                    ai.Client
@@ -128,7 +129,7 @@ type AIConfig struct {
 }
 
 // New creates a new bot instance
-func New(token string, store *storage.Store, aiClient ai.Client, aiCfg AIConfig, personality *agent.Personality, agentRegistry *agent.AgentRegistry, authCfg config.AuthConfig, groupsCfg config.GroupsConfig, ttsCfg config.TTSConfig, browserCfg config.BrowserConfig, obsidianCfg config.ObsidianConfig, sttCfg config.STTConfig, videoSummaryCfg config.VideoSummaryConfig, youtubeKaraokeCfg config.YouTubeKaraokeConfig, scheduler tools.CronScheduler, memoryManager *memory.MemoryManager, memoryExtraPaths []memory.ExtraPath, sessionMemoryEnabled bool, memoryStatus MemoryStatusProvider, contacts map[string]int64) (*Bot, error) {
+func New(token string, store *storage.Store, jobService *runtime.JobService, aiClient ai.Client, aiCfg AIConfig, personality *agent.Personality, agentRegistry *agent.AgentRegistry, authCfg config.AuthConfig, groupsCfg config.GroupsConfig, ttsCfg config.TTSConfig, browserCfg config.BrowserConfig, obsidianCfg config.ObsidianConfig, sttCfg config.STTConfig, videoSummaryCfg config.VideoSummaryConfig, youtubeKaraokeCfg config.YouTubeKaraokeConfig, scheduler tools.CronScheduler, memoryManager *memory.MemoryManager, memoryExtraPaths []memory.ExtraPath, sessionMemoryEnabled bool, memoryStatus MemoryStatusProvider, contacts map[string]int64) (*Bot, error) {
 	pref := telebot.Settings{
 		Token:  token,
 		Poller: &telebot.LongPoller{Timeout: 10 * time.Second},
@@ -221,6 +222,7 @@ func New(token string, store *storage.Store, aiClient ai.Client, aiCfg AIConfig,
 	b := &Bot{
 		api:                   api,
 		store:                 store,
+		jobService:            jobService,
 		ai:                    aiClient,
 		streamingAI:           streamingClient,
 		aiConfig:              aiCfg,
@@ -1386,6 +1388,30 @@ func (b *Bot) updateAckStatus(handle *AckHandle, status telegramJobStatus, detai
 		return false
 	}
 	return true
+}
+
+// removeAckAfterReply clears the preview after Telegram accepts the entire answer.
+func (b *Bot) removeAckAfterReply(handle *AckHandle) {
+	if handle == nil || handle.Message == nil {
+		return
+	}
+	if editor := handle.DetachEditor(); editor != nil {
+		editor.StopAndDrain(2 * time.Second)
+	}
+	if err := b.api.Delete(handle.Message); err != nil {
+		log.Printf("[ack] failed to remove placeholder for chat=%d job=%s: %v", handle.ChatID, handle.JobID, err)
+		if _, editErr := b.api.Edit(handle.Message, replyDeliveredDetail); editErr != nil {
+			log.Printf("[ack] failed to finalize placeholder for chat=%d job=%s: %v", handle.ChatID, handle.JobID, editErr)
+		}
+	}
+}
+
+func (b *Bot) reportReplyDeliveryFailure(chat *telebot.Chat, handle *AckHandle) {
+	if !b.updateAckStatus(handle, jobStatusFailed, replyDeliveryFailureDetail) {
+		if _, err := b.api.Send(chat, formatTelegramJobStatus(jobStatusFailed, replyDeliveryFailureDetail)); err != nil {
+			log.Printf("[ack] failed to report reply delivery failure for chat=%d: %v", chat.ID, err)
+		}
+	}
 }
 
 // sendImmediateAck sends a lifecycle placeholder immediately upon receiving an inbound

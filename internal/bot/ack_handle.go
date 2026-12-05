@@ -13,8 +13,9 @@ type AckHandle struct {
 	ChatID  int64
 	JobID   string
 
-	mu     sync.Mutex
-	editor *LiveStreamEditor
+	mu       sync.Mutex
+	editor   *LiveStreamEditor
+	detached bool
 }
 
 // AttachEditor links the live editor that updates this placeholder, so any
@@ -22,6 +23,11 @@ type AckHandle struct {
 // goroutine) can stop it before performing the final edit.
 func (h *AckHandle) AttachEditor(editor *LiveStreamEditor) {
 	h.mu.Lock()
+	if h.detached {
+		h.mu.Unlock()
+		editor.Stop()
+		return
+	}
 	h.editor = editor
 	h.mu.Unlock()
 }
@@ -32,6 +38,7 @@ func (h *AckHandle) DetachEditor() *LiveStreamEditor {
 	defer h.mu.Unlock()
 	editor := h.editor
 	h.editor = nil
+	h.detached = true
 	return editor
 }
 
@@ -71,6 +78,20 @@ func (m *AckHandleManager) Take(chatID int64) *AckHandle {
 	h := m.handles[chatID]
 	delete(m.handles, chatID)
 	return h
+}
+
+// TakeIfCurrent consumes only the handle owned by the finishing turn.
+func (m *AckHandleManager) TakeIfCurrent(handle *AckHandle) *AckHandle {
+	if handle == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.handles[handle.ChatID] != handle {
+		return nil
+	}
+	delete(m.handles, handle.ChatID)
+	return handle
 }
 
 // Peek returns the ack handle for a chat without removing it.

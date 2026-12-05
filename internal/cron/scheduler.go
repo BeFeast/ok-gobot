@@ -381,7 +381,7 @@ func (s *Scheduler) fireDurable(cronJob storage.CronJob, timeout time.Duration) 
 		Timeout:      timeout,
 		MaxToolCalls: maxToolCalls,
 		RoleName:     roleName,
-	}, runner)
+	}, s.guardDurableFire(runner))
 
 	if err != nil {
 		log.Printf("Cron job %d: failed to create durable job: %v", cronJob.ID, err)
@@ -433,7 +433,7 @@ func (s *Scheduler) fireRoleDurable(cronJob storage.CronJob, timeout time.Durati
 	runner := rolejob.AgentJobRunner(submitter, manifest, "", opts)
 
 	start := time.Now()
-	job, err := s.jobService.StartDetached(context.Background(), spec, runner)
+	job, err := s.jobService.StartDetached(context.Background(), spec, s.guardDurableFire(runner))
 	if err != nil {
 		log.Printf("Cron job %d: failed to create durable role job: %v", cronJob.ID, err)
 		s.fireLegacy(cronJob, timeout)
@@ -441,6 +441,20 @@ func (s *Scheduler) fireRoleDurable(cronJob storage.CronJob, timeout time.Durati
 	}
 
 	go s.waitAndDeliver(cronJob, job.JobID, start, manifest)
+}
+
+// Recheck estop after the job has registered with JobService. A fire that
+// passed the schedule guard just before estop may have missed the sweep.
+func (s *Scheduler) guardDurableFire(runner runtime.JobRunner) runtime.JobRunner {
+	return func(ctx context.Context, job *storage.Job, svc *runtime.JobService) (runtime.JobRunResult, error) {
+		if err := ctx.Err(); err != nil {
+			return runtime.JobRunResult{}, err
+		}
+		if s.estopBlocksFire() {
+			return runtime.JobRunResult{}, fmt.Errorf("estop active or unreadable: %w", context.Canceled)
+		}
+		return runner(ctx, job, svc)
+	}
 }
 
 // waitAndDeliver polls for the durable job to complete and delivers a report.
@@ -533,6 +547,10 @@ func renderRoleReport(manifest *role.Manifest, finished *storage.Job, start time
 // executor so role constraints are still enforced if the durable-runner path
 // fails (e.g. StartDetached errors) and we fall through to here.
 func (s *Scheduler) fireLegacy(cronJob storage.CronJob, timeout time.Duration) {
+	if s.estopBlocksFire() {
+		log.Printf("cron job %d skipped: estop active or unreadable", cronJob.ID)
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 

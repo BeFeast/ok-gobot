@@ -263,13 +263,14 @@ func analyzeSilentVideoStateless(ctx context.Context, client ai.Client, userCont
 // runSilentVideoVisionAsync preserves the Telegram lifecycle contract while
 // keeping model execution outside the generic agent context pipeline.
 func (b *Bot) runSilentVideoVisionAsync(ctx context.Context, delivery telegramDelivery, userContent []ai.ContentBlock) {
+	turnAck := b.ackManager.Peek(delivery.Chat.ID)
 	go func() {
 		stopTyping := NewTypingIndicator(b.api, delivery.Chat)
 		defer stopTyping()
 
 		result, err := analyzeSilentVideoStateless(ctx, b.ai, userContent)
 		stopTyping()
-		ackHandle := b.takeAckHandle(delivery.Chat.ID)
+		ackHandle := b.ackManager.TakeIfCurrent(turnAck)
 		if err != nil {
 			log.Printf("[video_forward] stateless silent-video analysis failed: %v", err)
 			if ackHandle != nil {
@@ -280,13 +281,17 @@ func (b *Bot) runSilentVideoVisionAsync(ctx context.Context, delivery telegramDe
 			return
 		}
 
-		if ackHandle != nil {
-			b.updateAckStatus(ackHandle, jobStatusCompleted, "")
-		}
+		delivered := true
 		for i, chunk := range splitMessage(result, maxTelegramRichMessageLen) {
 			if _, sendErr := b.sendTelegramRichMarkdown(delivery.Chat, chunk); sendErr != nil {
+				delivered = false
 				log.Printf("[video_forward] failed to deliver silent-video result chunk %d: %v", i, sendErr)
 			}
+		}
+		if delivered {
+			b.removeAckAfterReply(ackHandle)
+		} else {
+			b.reportReplyDeliveryFailure(delivery.Chat, ackHandle)
 		}
 	}()
 }

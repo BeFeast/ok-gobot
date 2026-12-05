@@ -62,6 +62,7 @@ func TestHandleMessage_InterruptDefaultRespondsDuringLongToolCall(t *testing.T) 
 	case <-time.After(3 * time.Second):
 		t.Fatal("slow tool did not start")
 	}
+	firstAck := tg.waitForText(t, telegramStatusPhrase(jobStatusAccepted), 2*time.Second)
 
 	start := time.Now()
 	if err := testBot.handleMessage(context.Background(), second); err != nil {
@@ -85,6 +86,17 @@ func TestHandleMessage_InterruptDefaultRespondsDuringLongToolCall(t *testing.T) 
 		t.Fatal("slow tool was not cancelled after interrupt")
 	}
 	waitForInterruptBotIdle(t, testBot, chatID, 3*time.Second)
+	tg.waitForRequest(t, "first turn stopped", 2*time.Second, func(req telegramRequest) bool {
+		return req.Method == "editMessageText" && req.MessageID == firstAck.MessageID &&
+			strings.HasPrefix(req.Text, telegramStatusPhrase(jobStatusCancelled))
+	})
+	secondAck := tg.waitForRequest(t, "second turn placeholder", 2*time.Second, func(req telegramRequest) bool {
+		return req.Method == "sendMessage" && req.MessageID != firstAck.MessageID &&
+			req.Text == telegramStatusPhrase(jobStatusAccepted)
+	})
+	tg.waitForRequest(t, "second turn placeholder deleted", 2*time.Second, func(req telegramRequest) bool {
+		return req.Method == "deleteMessage" && req.MessageID == secondAck.MessageID
+	})
 }
 
 func waitForInterruptBotIdle(t *testing.T, b *Bot, chatID int64, timeout time.Duration) {
@@ -106,6 +118,7 @@ type fakeTelegramAPI struct {
 	nextMessageID        int
 	markdownSendFailures int
 	approvalSendFailure  bool
+	rejectRequest        func(telegramRequest) (int, string)
 	updates              chan struct{}
 }
 
@@ -194,11 +207,20 @@ func (f *fakeTelegramAPI) handle(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	f.requests = append(f.requests, req)
+	var rejectCode int
+	var rejectDescription string
+	if f.rejectRequest != nil {
+		rejectCode, rejectDescription = f.rejectRequest(req)
+	}
 	f.mu.Unlock()
 
 	select {
 	case f.updates <- struct{}{}:
 	default:
+	}
+	if rejectCode != 0 {
+		writeTelegramError(w, rejectCode, rejectDescription)
+		return
 	}
 	if shouldFail {
 		writeTelegramError(w, http.StatusBadRequest, "Bad Request: can't parse entities")
@@ -259,11 +281,20 @@ func writeTelegramError(w http.ResponseWriter, code int, description string) {
 
 func (f *fakeTelegramAPI) waitForText(t *testing.T, needle string, timeout time.Duration) telegramRequest {
 	t.Helper()
+	return f.waitForRequest(t, needle, timeout, func(req telegramRequest) bool {
+		return strings.Contains(req.Text, needle)
+	})
+}
+
+func (f *fakeTelegramAPI) waitForRequest(t *testing.T, description string, timeout time.Duration, match func(telegramRequest) bool) telegramRequest {
+	t.Helper()
 
 	deadline := time.After(timeout)
 	for {
-		if req, ok := f.findText(needle); ok {
-			return req
+		for _, req := range f.snapshotRequests() {
+			if match(req) {
+				return req
+			}
 		}
 
 		select {
@@ -271,7 +302,7 @@ func (f *fakeTelegramAPI) waitForText(t *testing.T, needle string, timeout time.
 		case <-deadline:
 			f.mu.Lock()
 			defer f.mu.Unlock()
-			t.Fatalf("timed out waiting for %q; requests=%+v", needle, f.requests)
+			t.Fatalf("timed out waiting for %q; requests=%+v", description, f.requests)
 		}
 	}
 }

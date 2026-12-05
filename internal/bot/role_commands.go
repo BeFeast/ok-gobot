@@ -228,8 +228,6 @@ func (b *Bot) handleRoleRunCommand(c telebot.Context) error {
 		return c.Send(fmt.Sprintf("Failed to build role job: %v", err))
 	}
 
-	js := runtime.NewJobService(b.store)
-	js.SetArtifactRoots(b.artifactRoots)
 	flusher := b.lifecycleFlush
 	roleName := m.Name
 	runner := rolejob.AgentJobRunner(b.hub, m, input, opts)
@@ -237,7 +235,7 @@ func (b *Bot) handleRoleRunCommand(c telebot.Context) error {
 	if parentCtx == nil {
 		parentCtx = context.Background()
 	}
-	job, err := js.StartDetached(parentCtx, spec, func(ctx context.Context, job *storage.Job, svc *runtime.JobService) (result runtime.JobRunResult, runErr error) {
+	job, err := b.jobService.StartDetached(parentCtx, spec, func(ctx context.Context, job *storage.Job, svc *runtime.JobService) (result runtime.JobRunResult, runErr error) {
 		defer func() {
 			runLifecycleJobFlush(ctx, flusher, job, roleName, result, runErr)
 		}()
@@ -381,8 +379,7 @@ func (b *Bot) handleTGJobCancelCommand(c telebot.Context) error {
 			&telebot.SendOptions{ParseMode: telebot.ModeMarkdown})
 	}
 
-	js := runtime.NewJobService(b.store)
-	if err := js.Cancel(jobID); err != nil {
+	if err := b.jobService.Cancel(jobID); err != nil {
 		return c.Send(fmt.Sprintf("Failed to cancel job: %v", err))
 	}
 

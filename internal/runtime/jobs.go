@@ -121,14 +121,19 @@ type JobService struct {
 	artifactRoots []string
 
 	mu     sync.Mutex
-	active map[string]context.CancelFunc
+	active map[string]*activeJob
+}
+
+type activeJob struct {
+	cancel          context.CancelFunc
+	cancelRequested bool
 }
 
 // NewJobService creates a durable job service backed by SQLite storage.
 func NewJobService(store *storage.Store) *JobService {
 	return &JobService{
 		store:  store,
-		active: make(map[string]context.CancelFunc),
+		active: make(map[string]*activeJob),
 	}
 }
 
@@ -156,12 +161,24 @@ func (s *JobService) StartDetached(parentCtx context.Context, spec JobSpec, runn
 		}
 	}
 
+	// Make the pending row and its cancellation handle visible together to Cancel.
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	job, err := s.createJob(spec)
 	if err != nil {
 		return nil, err
 	}
 
-	go s.run(parentCtx, job, spec, runner)
+	var ctx context.Context
+	var cancel context.CancelFunc
+	if spec.Timeout > 0 {
+		ctx, cancel = context.WithTimeout(parentCtx, spec.Timeout)
+	} else {
+		ctx, cancel = context.WithCancel(parentCtx)
+	}
+	active := &activeJob{cancel: cancel}
+	s.active[job.JobID] = active
+	go s.run(ctx, job, spec, runner, active)
 	return job, nil
 }
 
@@ -223,17 +240,13 @@ func (s *JobService) Cancel(jobID string) error {
 	if jobID == "" {
 		return fmt.Errorf("job ID is required")
 	}
-	if err := s.store.UpdateJobCancelRequested(jobID, true); err != nil {
-		return err
-	}
-	if err := s.AppendEvent(jobID, JobEventCancelRequested, "cancel requested", nil); err != nil {
-		return err
-	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
-	cancel := s.lookupCancel(jobID)
-	if cancel != nil {
-		cancel()
-		return nil
+	if active := s.active[jobID]; active != nil {
+		active.cancelRequested = true
+		active.cancel()
+		return s.recordCancelRequest(jobID)
 	}
 
 	job, err := s.store.GetJob(jobID)
@@ -243,13 +256,47 @@ func (s *JobService) Cancel(jobID string) error {
 	if job == nil {
 		return fmt.Errorf("job %q not found", jobID)
 	}
+	if job.Status != string(JobStatusPending) && job.Status != string(JobStatusRunning) {
+		return nil
+	}
+	if err := s.recordCancelRequest(jobID); err != nil {
+		return err
+	}
 	if job.Status == string(JobStatusPending) {
-		if err := s.store.MarkJobCancelled(jobID, "cancelled before start"); err != nil {
-			return err
-		}
-		return s.AppendEvent(jobID, JobEventCancelled, "cancelled before start", nil)
+		return s.recordTerminal(jobID, JobEventCancelled, "cancelled before start", nil, func() error {
+			return s.store.MarkJobCancelled(jobID, "cancelled before start")
+		})
 	}
 	return nil
+}
+
+// CancelAll returns the number of jobs newly signalled and any persistence error.
+func (s *JobService) CancelAll() (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var ids []string
+	for id, active := range s.active {
+		if !active.cancelRequested {
+			active.cancelRequested = true
+			active.cancel()
+			ids = append(ids, id)
+		}
+	}
+	var err error
+	for _, id := range ids {
+		if recordErr := s.recordCancelRequest(id); recordErr != nil {
+			err = errors.Join(err, fmt.Errorf("record cancellation for %s: %w", id, recordErr))
+		}
+	}
+	return len(ids), err
+}
+
+func (s *JobService) recordCancelRequest(jobID string) error {
+	if err := s.store.UpdateJobCancelRequested(jobID, true); err != nil {
+		return err
+	}
+	return s.AppendEvent(jobID, JobEventCancelRequested, "cancel requested", nil)
 }
 
 // AppendEvent persists a job lifecycle event with an optional JSON payload.
@@ -422,36 +469,22 @@ func (s *JobService) createJob(spec JobSpec) (*storage.Job, error) {
 	return s.store.GetJob(jobID)
 }
 
-func (s *JobService) run(parentCtx context.Context, job *storage.Job, spec JobSpec, runner JobRunner) {
-	if parentCtx == nil {
-		parentCtx = context.Background()
-	}
-
-	var (
-		ctx    context.Context
-		cancel context.CancelFunc
-	)
-	if spec.Timeout > 0 {
-		ctx, cancel = context.WithTimeout(parentCtx, spec.Timeout)
-	} else {
-		ctx, cancel = context.WithCancel(parentCtx)
-	}
-	defer cancel()
-
-	s.registerCancel(job.JobID, cancel)
-	defer s.unregisterCancel(job.JobID)
+func (s *JobService) run(ctx context.Context, job *storage.Job, spec JobSpec, runner JobRunner, active *activeJob) {
+	defer active.cancel()
 
 	if err := s.store.MarkJobRunning(job.JobID); err != nil {
 		log.Printf("[jobs] failed to mark %s running: %v", job.JobID, err)
+		s.unregisterCancel(job.JobID)
 		return
 	}
 	if err := s.AppendEvent(job.JobID, JobEventStarted, job.Description, nil); err != nil {
 		log.Printf("[jobs] failed to persist start event for %s: %v", job.JobID, err)
+		s.unregisterCancel(job.JobID)
 		return
 	}
 
 	result, runErr := runner(ctx, job, s)
-	if runErr == nil {
+	if runErr == nil && ctx.Err() == nil {
 		artifactRoots := s.configuredArtifactRoots()
 		if len(spec.ArtifactRoots) > 0 {
 			artifactRoots = spec.ArtifactRoots
@@ -470,6 +503,15 @@ func (s *JobService) run(parentCtx context.Context, job *storage.Job, spec JobSp
 		}
 	}
 
+	// Serialize the terminal transition with cancellation so a successful
+	// runner cannot overwrite a cancellation that already took effect.
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	defer delete(s.active, job.JobID)
+	ctxErr := ctx.Err()
+	if runErr == nil {
+		runErr = ctxErr
+	}
 	if runErr == nil {
 		if err := s.recordTerminal(job.JobID, JobEventSucceeded, result.Summary, nil, func() error {
 			return s.store.MarkJobSucceeded(job.JobID, result.Summary)
@@ -479,15 +521,27 @@ func (s *JobService) run(parentCtx context.Context, job *storage.Job, spec JobSp
 		return
 	}
 
-	cancelRequested := false
-	if storedJob, err := s.store.GetJob(job.JobID); err == nil && storedJob != nil {
-		cancelRequested = storedJob.CancelRequested
+	cancelRequested := active.cancelRequested || errors.Is(ctxErr, context.Canceled)
+	if !cancelRequested {
+		if storedJob, err := s.store.GetJob(job.JobID); err == nil && storedJob != nil {
+			cancelRequested = storedJob.CancelRequested
+		}
 	}
+	timedOut := errors.Is(ctxErr, context.DeadlineExceeded) || errors.Is(runErr, context.DeadlineExceeded)
 
 	var budgetErr *delegation.BudgetExceededError
 	var preflightErr *PreflightFailure
 
 	switch {
+	case cancelRequested || (errors.Is(runErr, context.Canceled) && !timedOut):
+		if timedOut {
+			runErr = context.Canceled
+		}
+		if err := s.recordTerminal(job.JobID, JobEventCancelled, runErr.Error(), nil, func() error {
+			return s.store.MarkJobCancelled(job.JobID, runErr.Error())
+		}); err != nil {
+			log.Printf("[jobs] failed to record terminal state for %s: %v", job.JobID, err)
+		}
 	case errors.As(runErr, &preflightErr):
 		if err := s.recordTerminal(job.JobID, JobEventPreflightFailed, preflightErr.Error(), preflightErr.eventPayload(), func() error {
 			return s.store.MarkJobPreflightFailed(job.JobID, preflightErr.Error())
@@ -508,15 +562,9 @@ func (s *JobService) run(parentCtx context.Context, job *storage.Job, spec JobSp
 		}); err != nil {
 			log.Printf("[jobs] failed to record terminal state for %s: %v", job.JobID, err)
 		}
-	case errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(runErr, context.DeadlineExceeded):
+	case timedOut:
 		if err := s.recordTerminal(job.JobID, JobEventTimedOut, runErr.Error(), nil, func() error {
 			return s.store.MarkJobTimedOut(job.JobID, runErr.Error())
-		}); err != nil {
-			log.Printf("[jobs] failed to record terminal state for %s: %v", job.JobID, err)
-		}
-	case cancelRequested || errors.Is(ctx.Err(), context.Canceled) || errors.Is(runErr, context.Canceled):
-		if err := s.recordTerminal(job.JobID, JobEventCancelled, runErr.Error(), nil, func() error {
-			return s.store.MarkJobCancelled(job.JobID, runErr.Error())
 		}); err != nil {
 			log.Printf("[jobs] failed to record terminal state for %s: %v", job.JobID, err)
 		}
@@ -555,22 +603,10 @@ func (s *JobService) recordTerminal(jobID string, eventType JobEventType, messag
 	return mark()
 }
 
-func (s *JobService) registerCancel(jobID string, cancel context.CancelFunc) {
-	s.mu.Lock()
-	s.active[jobID] = cancel
-	s.mu.Unlock()
-}
-
 func (s *JobService) unregisterCancel(jobID string) {
 	s.mu.Lock()
 	delete(s.active, jobID)
 	s.mu.Unlock()
-}
-
-func (s *JobService) lookupCancel(jobID string) context.CancelFunc {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.active[jobID]
 }
 
 func (s *JobService) configuredArtifactRoots() []string {

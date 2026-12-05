@@ -64,8 +64,6 @@ func (b *Bot) handleVideoSummaryCommand(c telebot.Context) error {
 		}
 	}
 	timeout := cfg.Timeout + time.Minute
-	js := runtime.NewJobService(b.store)
-	js.SetArtifactRoots(append([]string(nil), b.artifactRoots...))
 
 	parentCtx := b.ctx
 	if parentCtx == nil {
@@ -85,7 +83,7 @@ func (b *Bot) handleVideoSummaryCommand(c telebot.Context) error {
 		log.Printf("[video_summary] failed to send start notice: %v", startErr)
 	}
 
-	job, err := js.StartDetached(parentCtx, runtime.JobSpec{
+	job, err := b.jobService.StartDetached(parentCtx, runtime.JobSpec{
 		Kind:               videoSummaryKind,
 		Worker:             "native",
 		SessionKey:         sessionKey,
