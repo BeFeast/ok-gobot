@@ -68,7 +68,7 @@ Each chat can use a different model. The `/model` command sets, clears, or lists
 **Files:** `internal/bot/bot.go`, `internal/storage/sqlite.go`
 
 ### Multi-Agent System
-Multiple agent profiles with separate personality files, models, and tool restrictions. Switchable per chat via `/agent` command. If no agents configured, single default agent is used.
+Multiple agent profiles can have separate personality files, models, and tool restrictions. A single default agent is used if no profiles are configured. Telegram profile switching is not shipped: `/agent` appears in the menu and help, but no handler is registered.
 
 **Config:**
 ```yaml
@@ -88,6 +88,11 @@ agents:
 
 ### Streaming Responses
 SSE streaming with rate-limited Telegram message editing (1 edit/second). Automatic fallback to non-streaming on failure.
+
+`runtime.turn_timeout_seconds` defaults to 1800 seconds for interactive turns.
+`ai.stream_idle_timeout_seconds` defaults to 300 seconds without a parsed model
+event, including the wait for the first event after headers. SSE keepalives do
+not reset the idle timer.
 
 **Files:** `internal/ai/client.go`, `internal/bot/stream_editor.go`
 
@@ -179,13 +184,7 @@ skill, or does not fit under Telegram's 100-command limit is skipped with a
 `/<command> <request>` is an ordinary agent turn with that skill pre-selected:
 the model is told to read the skill's `SKILL.md` and follow it for `<request>`.
 Sending the command without a request opens a guided `ForceReply` asking what
-the skill should do. Approval gating for `host_task`/`exec` is unchanged.
-
-The `exec` status line reports `snapshot=readonly` for read-only commands.
-For changes, it reports `snapshot=none` when no snapshotter ran,
-`snapshot=FAILED` when no backend captured a restore point, or the observed
-backend outcomes. A partial btrfs result lists each captured root with its
-restore path and marks each failed root separately.
+the skill should do.
 
 The menu is re-registered at startup, on `/reload`, and whenever the bootstrap
 watcher sees a skill installed or removed.
@@ -218,20 +217,13 @@ There is no keyword classifier in front of the model. An answered message become
 
 **Files:** `internal/bot/chat_routing.go`, `internal/bot/groups.go`
 
-### Automatic Reflection
-Tracks tool execution failures asynchronously. After repeated failures (default threshold: 3), triggers analysis and suggests fixes based on error patterns (not found, timeout, permission, parse error, connection failure).
+### Automatic Reflection (Not Shipped)
+Experimental failure analysis exists, but the live runtime does not attach the reflector. It does not change prompts or behavior.
 
 **Files:** `internal/agent/reflection.go`
 
-### Self-Evolution (A-Evolve Inspired)
-Autonomous prompt improvement cycle: Observe -> Analyze -> Evolve -> Gate -> Promote.
-
-**Safety constraints:**
-- Max 1 evolution per 24 hours
-- Human approval required for >20% prompt diff
-- Benchmark gating before promotion
-- Auto-rollback after 3 production failures on a new version
-- Versioned snapshots with manifests
+### Self-Evolution (Not Shipped)
+The optional experimental engine records task metrics and can write analysis notes, but it does not change live prompts or behavior.
 
 **CLI:** `ok-gobot evolution` -- check status and history.
 
@@ -245,8 +237,10 @@ Four hook points for custom behavior: `SessionStart`, `PreToolUse`, `PostToolUse
 ## Tools
 
 ### Shell & Files
-- **local** -- Execute shell commands. Dangerous commands (rm -rf, kill, shutdown, etc.) require inline keyboard approval.
-- **ssh** -- Remote execution for hosts configured in `TOOLS.md`.
+- **local** -- Execute shell commands. Only commands matching the built-in danger list require Telegram button approval.
+- **exec** -- Run shell commands in a worker without per-command approval.
+- **host_task** -- Delegate host work to a worker with `exec`. Snapshots are best-effort, not a guarantee that changes can be reverted.
+- **ssh** -- Remote execution for hosts configured in `TOOLS.md`, without per-command approval.
 - **file** -- Read/write within the configured workspace with path traversal protection.
 - **patch** -- Apply unified diffs within the configured workspace.
 - **grep** -- Recursive regex search, skips binary files and `.git`/`node_modules`. Max 50 results.
@@ -302,19 +296,21 @@ Default: fully permissive (backward compatible). Denied actions return structure
 **Files:** `internal/config/config.go`, `internal/agent/registry.go`
 
 ### Emergency Stop
-`/estop on` instantly disables dangerous tool families (local, ssh, browser, cron, message). `/estop off` re-enables. State visible in `/status` and TUI. CLI: `ok-gobot estop on|off|status`.
+`/estop on` blocks new calls in the `local`, `exec` (including `host_task`), `ssh`, `browser` (including `browser_task` and `frontend_verify`), `cron`, and `message` tool families. It does not stop scheduled `type: exec` jobs. `/estop off` re-enables tool calls. State is visible in `/status` and the TUI. CLI: `ok-gobot estop on|off|status`.
 
 **Files:** `internal/cli/estop.go`, `internal/tools/tools.go`
 
-### Exec Approval
-Dangerous commands (`rm -rf`, `kill`, `shutdown`, `DROP TABLE`, etc.) trigger a Telegram inline keyboard with Approve/Deny buttons. Auto-deny after 60 seconds.
+### Host-Command Access and Local Approval
+Only the configured `auth.admin_id` user's private chat can use `local`, `exec`, `ssh`, `host_task`, `frontend_verify`, or cron `type: exec` jobs, subject to tool and capability policy. Workers inherit the parent run's permission.
+
+Only `local` prompts with Telegram Approve/Deny buttons when the command matches the built-in danger list. Only the requester or admin can respond; the prompt expires after 60 seconds. `exec`, `host_task`, and `ssh` have no such step.
 
 **Files:** `internal/bot/approval.go`, `internal/bot/bot_approval.go`
 
 ### DM Authorization
 Three modes:
-- **open** -- anyone can use the bot (default)
-- **allowlist** -- only configured user IDs + DB-authorized users
+- **open** -- anyone can interact, but only the admin's private chat has host-command access; startup requires `auth.allow_open: true`
+- **allowlist** -- the admin, configured user IDs, and DB-authorized users (mode used in generated configs)
 - **pairing** -- requires pairing code from admin (`/auth pair` generates 6-digit code, `/pair <code>` to activate)
 
 Unknown/misconfigured modes are denied (fail-closed).
@@ -512,7 +508,7 @@ Ask questions during active task execution without interrupting the running task
 ## Telegram Commands
 
 ### Extended Commands
-Beyond the core commands (`/start`, `/help`, `/status`, `/clear`, `/model`, `/agent`), the bot registers:
+Beyond the core commands (`/start`, `/help`, `/status`, `/clear`, `/model`), the bot registers:
 
 | Command | Description |
 |---------|-------------|

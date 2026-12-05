@@ -630,7 +630,8 @@ func LoadFromConfigWithOptions(basePath string, cfg *ToolsConfig) (*Registry, er
 	// Always register local command
 	registry.Register(&LocalCommand{})
 
-	// Register the exec tool. The runtime wires its audit sink and snapshotter.
+	// Register exec in the base registry. The runtime restricts it to
+	// authorized workers and wires its audit sink and snapshotter, not approval.
 	execHome, _ := os.UserHomeDir()
 	registry.Register(NewExecTool(execHome))
 

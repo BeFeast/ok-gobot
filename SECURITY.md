@@ -25,15 +25,22 @@ If you discover a security vulnerability, please report it responsibly:
 
 ok-gobot is a Telegram-first AI agent that runs tools on the operator's machine. The following surfaces are in scope:
 
+### Host-command access
+- `local`, `exec`, `ssh`, `host_task`, and `frontend_verify` are available only in the configured `auth.admin_id` user's private Telegram chat, subject to further tool and capability restrictions. Workers inherit the parent run's permission. Group chats and other authorized users do not get host-command access.
+- Emergency stop (`/estop on` or `ok-gobot estop on`) blocks new calls to `local`, `exec`, `ssh`, `host_task`, `frontend_verify`, and other restricted tools. It does not stop scheduled `type: exec` jobs; disable those jobs separately.
+
 ### Shell execution (`local` tool)
 - Commands run as the OS user that started ok-gobot.
-- Dangerous commands require explicit inline-keyboard approval (see `internal/bot/approval.go`).
-- Emergency stop (`/estop on`) disables shell, SSH, browser, and cron tools at runtime.
+- Only commands matching a built-in danger substring require Telegram button approval from the requester or configured admin. Other commands run without prompting. This heuristic is not a security boundary.
+
+### Host workers and scheduled commands (`exec`, `host_task`, cron `type: exec`)
+- `host_task` delegates to a worker that can use `exec`. Neither tool asks for per-command approval. Cron `type: exec` jobs are checked against the configured admin's private chat at registration and execution and run without confirmation.
+- `exec` can make per-file backups and attempt a run snapshot before the first change when the host has the expected btrfs or restic layout. It reports the actual outcome, including missing or failed snapshots and partial coverage. Neither backups nor snapshots guarantee a revert, and they do not protect cron `type: exec` jobs.
 
 ### SSH (`ssh` tool)
 - Connects to hosts defined in the operator's soul/TOOLS.md.
 - Uses `StrictHostKeyChecking=accept-new` (trust-on-first-use).
-- Subject to the same approval flow as local shell.
+- Runs remote commands without per-command approval.
 
 ### Browser automation (`browser` tool)
 - Page URLs must use HTTP(S), use an unambiguous hostname or IP, and resolve to public addresses unless a capability policy allows internal networks. The tools recheck the page URL after navigation and browser interactions.
@@ -61,8 +68,8 @@ ok-gobot is a Telegram-first AI agent that runs tools on the operator's machine.
 - WebSocket browser origins must be loopback HTTP origins with an explicit port. Non-browser clients may omit Origin. Non-raster mission artifacts are sandboxed attachments.
 
 ### DM authorization (`auth.*` config)
-- Default mode is `open` -- any Telegram user can interact.
-- Switch to `allowlist` or `pairing` mode for restricted access.
+- Generated configs use `allowlist`. Startup refuses missing or `open` mode unless `auth.allow_open: true` is set.
+- Open mode lets any Telegram user interact; it does not bypass the admin-only host-command rule. Use `allowlist` or `pairing` for restricted access.
 - Auth check is fail-closed: unknown modes deny access.
 - Pairing codes have brute-force protection (5 attempts / 15-minute lockout).
 
@@ -73,9 +80,9 @@ ok-gobot is a Telegram-first AI agent that runs tools on the operator's machine.
 
 ### Known Limitations
 
-- **No WASM sandbox.** Tool execution (local, ssh) runs in the host process. Use capability policy and estop to limit blast radius.
+- **No WASM sandbox.** `local`, `exec`, `host_task`, `ssh`, `frontend_verify`, and cron `type: exec` can invoke host processes; SSH commands execute with the configured remote account's privileges. Use capability policy to limit tool access and restrict the bot's OS privileges.
 - **Budget enforcement is incomplete.** Tool-call and duration limits are implemented, but token/cost budget enforcement and the central policy gateway are not complete. Set conservative `allowed_tools`, role `tools`, `max_tool_calls`, and `max_duration` for scheduled roles.
-- **No audit log.** Autonomous actions (tool calls, cron runs, evolution promotions) are logged but not stored in a tamper-evident format. This is planned for Phase 5.
+- **No tamper-evident audit log.** Job evidence is recorded, but the ledger is not tamper-evident. This is planned for Phase 5.
 
 ## Safe Defaults
 
@@ -86,7 +93,7 @@ ok-gobot ships with conservative defaults:
 | `api.enabled` | `false` | HTTP API is off |
 | `control.enabled` | `false` | WebSocket control server is off |
 | `api.bind_addr` | `127.0.0.1` | Loopback only when enabled |
-| `auth.mode` | `open` | Convenient but not hardened; see `doctor` warnings |
+| `auth.mode` | `allowlist` in generated configs | Missing or `open` mode requires explicit opt-in; open grants bot access, not host-command access, to other Telegram users |
 | `memory.mcp.enabled` | `false` | MCP server is off |
 | `memory.mcp.host` | `127.0.0.1` | Loopback only when enabled |
 
@@ -98,18 +105,20 @@ Run `ok-gobot doctor` to check for risky configurations. The doctor command warn
 
 ## Hardening Checklist
 
-1. Set `auth.mode` to `allowlist` or `pairing` and configure `auth.admin_id`.
+1. Use `allowlist` or `pairing` and set `auth.admin_id` to a trusted Telegram account. Protect that account: its private chat can run host commands without per-command confirmation through `exec`, `host_task`, and `ssh`. Do not enable open access unless you intend to let anyone interact with the bot.
 2. If enabling `api`, set a strong `api.api_key` and keep `api.bind_addr` as `127.0.0.1`.
 3. If enabling `control`, protect the generated `control-token` file or set a strong `control.token`.
 4. Review tool access per agent via `agents[].capabilities` policies.
-5. Use `/estop on` to disable dangerous tool families when not needed.
+5. Use `/estop on` to block dangerous tool calls when not needed. Disable scheduled `type: exec` jobs separately.
 6. For scheduled roles, copy only the roles you need into `roles_path`, set explicit `tools`, and add `max_tool_calls` plus `max_duration`.
 
 ## Automated Security Checks
 
-- **gitleaks**: blocks Forgejo pull requests and `main` pushes when secrets are detected (`.forgejo/workflows/ci.yml`).
-- **govulncheck**: blocks Forgejo pull requests and `main` pushes when Go dependencies or the standard library contain a reachable known vulnerability.
-- **Go verification**: formatting, module integrity, build, `go vet`, generated schema freshness, focused auth concurrency stress, race checks, and the full test suite are required by the same workflow.
+The CI workflow runs on Forgejo pull requests and pushes to `main`. Maintain a green build and both green security checks before merging. There is no branch protection enforcing this on `main` (tracked in #45).
+
+- **gitleaks**: fails the secret scan if it detects secrets (`.forgejo/workflows/ci.yml`).
+- **govulncheck**: checks Go dependencies and the standard library for reachable known vulnerabilities.
+- **Go verification**: formatting, module integrity, build, `go vet`, generated schema freshness, focused auth concurrency stress, race checks, and the full test suite run in the same workflow.
 
 ## Prior Security Work
 

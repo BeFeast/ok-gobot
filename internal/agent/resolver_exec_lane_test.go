@@ -23,8 +23,8 @@ func execLaneHasTool(reg *tools.Registry, name string) bool {
 	return false
 }
 
-// SOUL.md forbids the main agent from executing: it may only spawn host_task,
-// while exec is reserved for sub-agents (bound to the chat for approval).
+// The chat agent delegates host work through host_task; exec is reserved for
+// workers that inherit host-command permission and does not prompt for approval.
 func TestBuildToolRegistry_ExecIsSubagentOnly(t *testing.T) {
 	t.Parallel()
 

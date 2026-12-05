@@ -39,7 +39,7 @@ The standing caveat still applies, and applies harder to the paragraphs above: c
 
 ## 2026-04-29 Current-State Note
 
-The April 29 comparison found that ok-gobot had moved beyond the March 12 roadmap snapshot. The docs now treat these as shipped or substantially shipped: OpenRouter default provider support, Anthropic OAuth, ChatGPT Codex manual-token support, Droid CLI transport, markdown-first roles, durable jobs, tool-call/duration budgets, skills audit/versioning, self-evolution, and the Mission Control API.
+The April 29 comparison found that ok-gobot had moved beyond the March 12 roadmap snapshot. Shipped or substantially shipped features include OpenRouter default provider support, Anthropic OAuth, ChatGPT Codex manual-token support, Droid CLI transport, markdown-first roles, durable jobs, tool-call/duration budgets, skills audit/versioning, and the Mission Control API.
 
 The same comparison also keeps these limits explicit: ok-gobot does not have a WASM sandbox, token/cost budget enforcement is not complete, and scheduled autonomy should not be described as production-safe until the remaining budget and policy gateway work lands.
 
@@ -50,13 +50,13 @@ The same comparison also keeps these limits explicit: ok-gobot does not have a W
 | **Primary product idea** | Agent OS with built-in autonomous workloads | Runtime OS for agent workflows | Personal assistant control plane | Telegram-first personal/operator bot |
 | **Runtime / packaging** | Rust workspace, one binary, desktop app, Docker | Rust single binary, size-first build profile, optional feature flags | Node 22+, pnpm workspace, UI + apps + extensions | Go single binary, simple build/install, launchd/systemd |
 | **Default interaction model** | Activate prebuilt "Hands" that run for you | Run agent/gateway/daemon/channels as composable infra | Talk to one assistant over many channels/devices | Talk to one or more agents through Telegram, TUI, or API |
-| **Autonomy** | Strongest. Built around scheduled, continuous, proactive agents | Moderate. Has daemon, cron, channels, estop, but less productized autonomy | Moderate. Strong automation/webhooks/cron, but framed as assistant surfaces | Growing. Prebuilt scheduled roles, durable jobs, self-evolution loop, model-decided chat turns. Not an autonomous OS, but practical operator automation. |
+| **Autonomy** | Strongest. Built around scheduled, continuous, proactive agents | Moderate. Has daemon, cron, channels, estop, but less productized autonomy | Moderate. Strong automation/webhooks/cron, but framed as assistant surfaces | Growing. Prebuilt scheduled roles, durable jobs, and model-decided chat turns. Not an autonomous OS, but practical operator automation. |
 | **Channels** | Claims ~40 adapters across chat/social/enterprise platforms | Broad multi-channel matrix with compile-time toggles | Very broad messaging + device node footprint | Telegram only |
 | **Apps / UI surfaces** | Dashboard, TUI, desktop app | Gateway/daemon/web assets, more infra-oriented | Control UI, WebChat, macOS app, iOS node, Android node, Canvas, voice | Telegram UI, TUI, WebSocket control protocol, REST API, simple web UI |
 | **Multi-agent model** | First-class manifests, capabilities, agent spawn | Agent runtime plus provider/model switching and integrations | Multi-agent routing per channel/account/peer | Multi-agent profiles plus isolated sub-agent runs |
 | **Memory model** | SQLite + vector memory with confidence decay | Configurable storage/memory posture, SQLite/Postgres options, multiple memory modes | Session-centric assistant runtime with skills/extensions ecosystem | Markdown-first memory plus SQLite semantic index and optional memory MCP |
 | **Tool / extension story** | 53 tools, MCP, A2A, WASM modules, FangHub | Skills, integrations, provider/channel/tool swapping, security audit on install | Skills platform, plugin SDKs, browser/canvas/node tooling | Built-in tools (local/ssh/file/patch/web_fetch/browser/frontend verify/media/memory/cron when configured); CLI-agent transports; markdown-first skills with safety audit, versioning, and utility scoring |
-| **Security posture** | Most explicit and systematized: capabilities, WASM sandbox, audit chain, taint tracking, manifest signing | Strong infra controls: allowlists, pairing, workspace scoping, estop, sandbox feature flags, skill audit | Sensible assistant safety defaults, DM pairing, remote access controls, but heavier and less isolation-centric | Per-agent capability policy, estop, exec approval, DM auth modes, SSRF protection, rate limiting, log redaction, tool-call/duration limits, skill safety audit; no WASM sandbox and token/cost budget enforcement still incomplete |
+| **Security posture** | Most explicit and systematized: capabilities, WASM sandbox, audit chain, taint tracking, manifest signing | Strong infra controls: allowlists, pairing, workspace scoping, estop, sandbox feature flags, skill audit | Sensible assistant safety defaults, DM pairing, remote access controls, but heavier and less isolation-centric | Per-agent capability policy, estop, admin-only host commands, danger-list approval for `local` only, DM auth modes, URL checks, rate limiting, log redaction, tool-call/duration limits, skill safety audit; no WASM sandbox and token/cost budget enforcement still incomplete |
 | **Operational posture** | Broadest promise, highest complexity | Leanest runtime and strongest low-resource story | Broadest ecosystem and surface area, highest Node complexity | Simplest scope and lowest cognitive overhead for one operator |
 | **Migration stance** | Explicitly migrates from OpenClaw | Explicitly migrates from OpenClaw | Ecosystem source project others migrate away from | Explicitly migrates from OpenClaw DB/workspace |
 
@@ -102,7 +102,7 @@ Where the challengers differentiate:
 - **Faster path from OpenClaw to a personal bot**: the project has a focused migration command and a simpler target runtime.
 - **Productized scheduled roles**: four prebuilt roles (researcher, monitor, release-watch, homelab-runbook) with markdown manifests and cron delivery. Declarative custom roles without Go code.
 - **Durable jobs and Mission Control API**: job lifecycle, events, artifacts, schedules, run stats, estop state, and provider/model state are visible through CLI/Telegram/API surfaces.
-- **Self-evolution**: A-Evolve inspired prompt improvement cycle with safety constraints (gating, rollback, human approval thresholds).
+- **Not shipped**: Experimental self-evolution and automatic reflection do not change live prompts or behavior.
 - **Per-agent capability policy**: declarative restrictions (shell, network, filesystem, cron, spawn) without source changes.
 
 ### Where ok-gobot is weaker
@@ -119,7 +119,7 @@ If you want ok-gobot to stay differentiated, the best angle is not "we do everyt
 Position it as:
 
 - **the small, hackable, Telegram-first Mission Control bot**
-- **the pragmatic single-binary operator bot with scheduled roles and self-evolution**
+- **the single-binary operator bot with scheduled roles and durable jobs**
 - **the easiest bridge between chat ops and modern coding-agent CLIs**
 
 That framing avoids direct head-on competition where the others are stronger:

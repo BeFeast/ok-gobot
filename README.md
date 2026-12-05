@@ -118,7 +118,7 @@ See [INSTALL.md](docs/INSTALL.md) for detailed provider setup.
 - **Model failover** -- automatic fallback chain with cooldown (`ai.fallback_models`)
 - **Multi-model routing** -- task-type tags route to different models (`internal/ai/router.go`)
 - **Per-session model override** -- `/model claude-sonnet-4-5` per chat
-- **Multi-agent system** -- multiple personalities, models, tool sets per agent (`/agent`)
+- **Agent profiles** -- configure personalities, models, and tool restrictions per profile
 - **Context compaction** -- AI-powered summarization when approaching token limits
 - **Streaming responses** -- live message editing with rate limiting
 - **CLI agent transport** -- use Factory Droid, Claude Code, Codex, Gemini CLI, or OpenCode as backends
@@ -128,7 +128,7 @@ See [INSTALL.md](docs/INSTALL.md) for detailed provider setup.
 - **Custom roles** -- define new roles declaratively (markdown + YAML frontmatter, no Go code)
 - **Scheduled execution** -- roles copied into `roles_path` can run via cron and deliver bounded reports to the admin chat
 - **Durable jobs** -- role, cron, background, and retry history tracked in SQLite with standardized reports and artifacts
-- **Rules-first chat routing** -- incoming turns classified as reply, clarify, or background job
+- **Model-driven chat turns** -- the model decides whether to use tools; use `/task` to request a background job explicitly
 
 > **Note:** Scheduled autonomy is experimental. Tool-call and duration limits exist, but centralized token/cost budget enforcement and the full policy gateway are still roadmap work. Set conservative tool allowlists for scheduled roles.
 
@@ -139,14 +139,15 @@ See [INSTALL.md](docs/INSTALL.md) for detailed provider setup.
 - **Gmail triage** -- scheduled Telegram digest of a Gmail mailbox through the `gog` CLI; read-only profiles never touch the mailbox, assistant profiles label and archive Bulk and trash or send only on a button press; corrections become sender/domain rules (see [docs/FEATURES.md](docs/FEATURES.md#gmail-triage-digest))
 - **Skill commands** -- every installed skill gets a Telegram menu command (`media-request` -> `/media_request`); `/<command> <request>` runs an agent turn with that skill pre-selected
 - **Deep think** -- "подумай хорошо: …" / "… think hard" runs that one turn on a stronger cost tier with a `🧠 <model> · <thinking>` indicator; the `deep_think` tool lets the model escalate a hard request itself (opt-in via `ai.deep_think`)
-- **Self-evolution** -- A-Evolve inspired prompt improvement (observe/analyze/evolve/gate/promote)
-- **Automatic reflection** -- tool failure analysis and fix suggestions after repeated errors
+- **Experimental feedback code** -- automatic reflection and self-evolution are not shipped as runtime features; they do not change live prompts or behavior
 
 ### Tools
 | Tool | Description |
 |------|-------------|
-| `local` | Execute shell commands (with approval for dangerous ops) |
-| `ssh` | Remote command execution |
+| `local` | Run shell commands; only built-in danger-list matches prompt for approval |
+| `exec` | Run host commands in a worker, without per-command approval |
+| `host_task` | Delegate host work to a worker with `exec`, without per-command approval |
+| `ssh` | Run remote commands without per-command approval |
 | `file` | Read/write files in allowed directory |
 | `patch` | Apply unified diffs |
 | `grep` | Recursive regex file search |
@@ -168,9 +169,10 @@ See [INSTALL.md](docs/INSTALL.md) for detailed provider setup.
 
 ### Security & Control
 - **Per-agent capability policy** -- declarative restrictions (shell, network, filesystem, cron, spawn) without source changes
-- **Emergency stop** -- `/estop on` instantly disables dangerous tool families
-- **Exec approval** -- dangerous commands require inline keyboard confirmation
-- **DM authorization** -- open, allowlist, or pairing code modes (`/auth`, `/pair`)
+- **Emergency stop** -- `/estop on` blocks new calls to dangerous tools; it does not stop scheduled `type: exec` jobs
+- **Host commands** -- `local`, `exec`, `ssh`, `host_task`, `frontend_verify`, and cron `type: exec` are restricted to `auth.admin_id` in its private chat; workers inherit the parent run's permission
+- **Local command approval** -- only the requester or configured admin can respond to the Telegram buttons; other host-command tools do not use this approval flow
+- **DM authorization** -- generated configs use allowlist; open mode requires `auth.allow_open: true` and does not grant host commands to other users
 - **Group activation** -- active or standby with mention detection (`/activate`, `/standby`)
 - **Rate limiting** -- per-chat debouncing and request throttling
 - **SSRF protection** -- `web_fetch` validates and pins its destination IPs; browser tools validate page URLs before and after navigation
@@ -215,7 +217,6 @@ Core commands are registered with BotFather for slash autocomplete. `/commands` 
 | `/memory` | Show today's memory |
 | `/tools` | List available tools |
 | `/model [name|list|clear]` | View/change AI model |
-| `/agent [name|list]` | View/switch agent |
 | `/whoami` | Show user ID, username, chat ID |
 | `/commands` | List all registered commands |
 | `/usage [off|tokens|full]` | Token usage footer mode |
@@ -375,7 +376,7 @@ ok-gobot/
 │   ├── control/          # WebSocket control server, hub, TUI protocol, mission API
 │   ├── cron/             # Job scheduler, role execution, report delivery
 │   ├── errorx/           # Error handling
-│   ├── evolution/        # Self-evolution engine (A-Evolve)
+│   ├── evolution/        # Experimental prompt-evolution code
 │   ├── logger/           # Level-aware debug logging
 │   ├── memory/           # Markdown-backed memory index (embeddings, store)
 │   ├── memorymcp/        # Memory MCP server

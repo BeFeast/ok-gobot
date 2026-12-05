@@ -38,14 +38,14 @@ type StateProvider interface {
 
 // Config holds configuration for the control server.
 type Config struct {
-	// Enabled activates the server.  Enabled by default.
+	// Enabled activates the server. Disabled by default.
 	Enabled bool `mapstructure:"enabled"`
 
 	// Port is the TCP port to listen on (default 8787).
 	Port int `mapstructure:"port"`
 
-	// Token, when non-empty, requires clients to supply it via the
-	// Authorization: Bearer <token> header or ?token=<value> query parameter.
+	// Token is required to start the server. Clients must supply it via the
+	// Authorization: Bearer header or a supported WebSocket token transport.
 	Token string `mapstructure:"token"`
 }
 

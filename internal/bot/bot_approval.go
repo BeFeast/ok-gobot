@@ -50,10 +50,9 @@ func (b *Bot) wireExecTool() {
 		log.Println("Warning: exec tool is not an *ExecTool")
 		return
 	}
-	// Yolo: no approval gate. Safety = estop kill switch + best-effort per-run
-	// workspace snapshot (btrfs + restic, when the host has that layout) +
-	// per-command file backup + audit. The snapshot outcome is reported on every
-	// mutating command and recorded in job_events.
+	// The resolver restricts exec to authorized workers. Snapshots and file
+	// backups are best-effort, not a guarantee of rollback. Snapshot outcomes
+	// are reported in output and recorded in job_events when a job is attached.
 	execTool.AuditSink = execAuditSink{bot: b}
 	execTool.Snapshotter = tools.NewRunSnapshotter()
 }
