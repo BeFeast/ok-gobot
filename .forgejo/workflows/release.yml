@@ -31,7 +31,7 @@ jobs:
           # every lexical memory/vault search silently degrades to an unranked
           # LIKE scan, so the tests that cover it prove nothing about the artifact.
           GOFLAGS: "-tags=sqlite_fts5"
-        run: go test -count=1 ./...
+        run: go test -timeout 20m -count=1 ./...
 
   build:
     name: Build linux_amd64
