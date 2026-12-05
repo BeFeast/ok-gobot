@@ -34,7 +34,7 @@ func sessionKeyForChat(chat *telebot.Chat) agent.SessionKey {
 // path and renders the resulting events back to Telegram. New feature work should
 // land on the chat/jobs runtime contract instead of expanding this flow.
 func (b *Bot) processViaHub(ctx context.Context, delivery telegramDelivery, sessionKey agent.SessionKey, content, session string) error {
-	return b.processViaHubWithContent(ctx, delivery, sessionKey, content, nil, session, nil)
+	return b.processViaHubWithContent(ctx, delivery, sessionKey, content, nil, session, nil, b.ackManager.Peek(delivery.Chat.ID))
 }
 
 func (b *Bot) runViaHubAsync(
@@ -49,6 +49,7 @@ func (b *Bot) runViaHubAsync(
 	runToken string,
 ) {
 	chatID := delivery.Chat.ID
+	turnAck := b.ackManager.Peek(chatID)
 
 	go func() {
 		defer func() {
@@ -78,7 +79,7 @@ func (b *Bot) runViaHubAsync(
 			}
 		}()
 
-		if err := b.processViaHubWithContent(ctx, delivery, sessionKey, content, userContent, session, overrides); err != nil {
+		if err := b.processViaHubWithContent(ctx, delivery, sessionKey, content, userContent, session, overrides, turnAck); err != nil {
 			log.Printf("[bot] async hub run failed for session %s: %v", sessionKey, err)
 			if errorText != "" {
 				b.api.Send(delivery.Chat, errorText) //nolint:errcheck
@@ -95,6 +96,7 @@ func (b *Bot) processViaHubWithContent(
 	userContent []ai.ContentBlock,
 	session string,
 	overrides *agent.RunOverrides,
+	turnAck *AckHandle,
 ) error {
 	// Clear inherited authority on queued, combined, media or synthetic turns.
 	ctx = tesseraRunContext(ctx, delivery, content, len(userContent) > 0)
@@ -115,13 +117,13 @@ func (b *Bot) processViaHubWithContent(
 
 	// Wire LiveStreamEditor for real-time token streaming and tool-event status lines.
 	// The ⏳ ack message (sent upfront in the message handler) is continuously updated
-	// while the run is active; processViaHub performs the authoritative final edit once
-	// the run completes. Control hub events are also emitted for each tool lifecycle event.
+	// while the run is active. Control hub events are also emitted for each tool
+	// lifecycle event.
 	var liveEditor *LiveStreamEditor
 	var onToolEvent func(agent.ToolEvent)
 	var onDelta func(string)
 	var onDeltaReset func()
-	if ackHandle := b.ackManager.Peek(chatID); ackHandle != nil {
+	if ackHandle := turnAck; ackHandle != nil {
 		jobID = ackHandle.JobID
 		liveEditor = NewLiveStreamEditor(b.api, ackHandle.Message)
 		// Attach so terminal status writers (updateAckStatus, including the
@@ -323,7 +325,7 @@ func (b *Bot) processViaHubWithContent(
 			if liveEditor != nil {
 				liveEditor.Stop()
 			}
-			ackHandle := b.takeAckHandle(chatID)
+			ackHandle := b.ackManager.TakeIfCurrent(turnAck)
 			timedOut := errors.Is(ev.Err, context.DeadlineExceeded)
 			if !timedOut && (ctx.Err() != nil || errors.Is(ev.Err, context.Canceled)) {
 				if ackHandle != nil {
@@ -344,16 +346,13 @@ func (b *Bot) processViaHubWithContent(
 					Error:  ev.Err.Error(),
 				})
 			}
-			errText := "❌ Sorry, I encountered an error processing your request."
 			if timedOut {
 				const detail = "This turn timed out before it could finish."
 				if !b.updateAckStatus(ackHandle, jobStatusFailed, detail) {
 					b.api.Send(delivery.Chat, "⌛ "+detail) //nolint:errcheck
 				}
-			} else if ackHandle != nil {
-				b.updateAckStatus(ackHandle, jobStatusFailed, genericFailureDetail)
-			} else {
-				b.api.Send(delivery.Chat, errText) //nolint:errcheck
+			} else if !b.updateAckStatus(ackHandle, jobStatusFailed, genericFailureDetail) {
+				b.api.Send(delivery.Chat, runFailureText) //nolint:errcheck
 			}
 			return nil
 		}
@@ -364,7 +363,7 @@ func (b *Bot) processViaHubWithContent(
 		if liveEditor != nil {
 			liveEditor.Stop()
 		}
-		if ackHandle := b.takeAckHandle(chatID); ackHandle != nil {
+		if ackHandle := b.ackManager.TakeIfCurrent(turnAck); ackHandle != nil {
 			b.updateAckStatus(ackHandle, jobStatusCancelled, stoppedBeforeDoneDetail)
 		}
 		if b.controlHub != nil {
@@ -400,7 +399,7 @@ func (b *Bot) processViaHubWithContent(
 	trimmed := strings.TrimSpace(result.Message)
 	if trimmed == "SILENT_REPLY" || trimmed == "HEARTBEAT_OK" {
 		log.Printf("[bot] agent '%s' returned silent token: %s — suppressing reply", profileName, trimmed)
-		if ackHandle := b.takeAckHandle(chatID); ackHandle != nil {
+		if ackHandle := b.ackManager.TakeIfCurrent(turnAck); ackHandle != nil {
 			b.updateAckStatus(ackHandle, jobStatusCompleted, silentReplyDetail)
 		}
 		return nil
@@ -444,19 +443,13 @@ func (b *Bot) processViaHubWithContent(
 		// A picture that already reached the chat is the answer. Warning about
 		// an empty response underneath it calls a delivered image a failure.
 		if imagesDelivered > 0 {
-			if liveEditor != nil {
-				liveEditor.Stop()
-			}
-			if ackHandle := b.takeAckHandle(chatID); ackHandle != nil {
-				b.updateAckStatus(ackHandle, jobStatusCompleted, "")
-			}
+			b.removeAckAfterReply(b.ackManager.TakeIfCurrent(turnAck))
 			return nil
 		}
 		msg = "⚠️ Got an empty response from the model."
 	}
 
-	// Stop live streaming edits before the final authoritative edit so a
-	// pending streaming goroutine does not overwrite the finalized content.
+	// Stop updating the preview once final delivery begins.
 	if liveEditor != nil {
 		liveEditor.Stop()
 	}
@@ -465,16 +458,11 @@ func (b *Bot) processViaHubWithContent(
 	// GitHub-flavored Markdown produced by the model.
 	chunks := splitMessage(msg, maxTelegramRichMessageLen)
 
-	// Mark the lifecycle placeholder as completed, then deliver the result asynchronously.
-	if ackHandle := b.takeAckHandle(chatID); ackHandle != nil {
-		// A synthetic fallback is not a completed run. Marking it "✅ Done" put a
-		// success header on a message whose body says nothing was produced.
-		if result.IsFallback {
-			b.updateAckStatus(ackHandle, jobStatusFailed, fallbackStatusDetail)
-		} else {
-			b.updateAckStatus(ackHandle, jobStatusCompleted, "")
-		}
+	ackHandle := b.ackManager.TakeIfCurrent(turnAck)
+	if result.IsFallback {
+		b.updateAckStatus(ackHandle, jobStatusFailed, fallbackStatusDetail)
 	}
+	delivered := true
 	for i, chunk := range chunks {
 		sendOpts := &telebot.SendOptions{}
 		if i == 0 {
@@ -486,8 +474,14 @@ func (b *Bot) processViaHubWithContent(
 			}
 		}
 		if _, err := b.sendTelegramRichMarkdown(delivery.Chat, chunk, sendOpts); err != nil {
+			delivered = false
 			log.Printf("[bot] failed to send chunk %d for chat %d: %v", i, chatID, err)
 		}
+	}
+	if !delivered {
+		b.reportReplyDeliveryFailure(delivery.Chat, ackHandle)
+	} else if !result.IsFallback {
+		b.removeAckAfterReply(ackHandle)
 	}
 
 	// Persist to scoped daily memory.

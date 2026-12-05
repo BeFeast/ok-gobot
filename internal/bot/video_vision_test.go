@@ -185,21 +185,24 @@ func TestRunSilentVideoVisionAsyncDeliversTerminalSuccess(t *testing.T) {
 	bot := newSilentVideoDeliveryTestBot(t, tg, client)
 	chat := &telebot.Chat{ID: 77, Type: telebot.ChatPrivate}
 
-	if ack := bot.sendImmediateAck(chat, 12); ack == nil {
+	ack := bot.sendImmediateAck(chat, 12)
+	if ack == nil {
 		t.Fatal("sendImmediateAck returned nil")
 	}
 	bot.runSilentVideoVisionAsync(context.Background(), telegramDelivery{Chat: chat}, []ai.ContentBlock{{Type: "text", Text: "current video"}})
 
-	completed := tg.waitForText(t, "✅ Done", 2*time.Second)
 	result := tg.waitForText(t, "Только наблюдаемый результат", 2*time.Second)
-	if completed.Method != "editMessageText" {
-		t.Fatalf("completion method = %q, want editMessageText", completed.Method)
-	}
+	tg.waitForRequest(t, "video progress deletion", 2*time.Second, func(req telegramRequest) bool {
+		return req.Method == "deleteMessage" && req.MessageID == ack.Message.ID
+	})
 	if result.Method != "sendRichMessage" {
 		t.Fatalf("result method = %q, want sendRichMessage", result.Method)
 	}
 	if bot.ackManager.Peek(chat.ID) != nil {
 		t.Fatal("ack handle was not consumed after terminal success")
+	}
+	if tg.hasText(telegramStatusPhrase(jobStatusCompleted)) {
+		t.Fatal("video result was preceded by a completion acknowledgement")
 	}
 }
 
