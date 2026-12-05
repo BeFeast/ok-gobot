@@ -38,6 +38,9 @@ func (b *Bot) SubmitTUIRun(ctx context.Context, req control.TUIRunRequest) <-cha
 		OnDeltaReset: req.OnDeltaReset,
 		Overrides:    overrides,
 		Job:          req.Job,
+		// The TUI is the operator's console behind the control server's
+		// own auth; it keeps the host-command tools.
+		ExecAllowed: true,
 	})
 }
 
@@ -76,6 +79,10 @@ func (b *Bot) RunCronTask(ctx context.Context, chatID int64, task string, budget
 		Context:     ctx,
 		Job:         budget,
 		MemoryScope: b.memoryRecallContext(chatID, 0, "", subKey),
+		// A scheduled job has no sender: only jobs of the operator's chat
+		// get host-command tools, so a job created elsewhere cannot gain
+		// them when it fires.
+		ExecAllowed: b.ScheduledOperatorChat(chatID),
 	})
 
 	for ev := range events {

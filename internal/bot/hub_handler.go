@@ -103,9 +103,11 @@ func (b *Bot) processViaHubWithContent(
 	chatID := delivery.Chat.ID
 	var jobID string
 
-	// Set chat context so the LocalCommand ApprovalFunc can send prompts to the right chat.
-	b.setCurrentChatID(chatID)
-	defer b.setCurrentChatID(0)
+	var requesterID int64
+	if delivery.Message != nil && delivery.Message.Sender != nil {
+		requesterID = delivery.Message.Sender.ID
+	}
+	ctx = context.WithValue(ctx, approvalRequesterKey{}, requesterID)
 
 	// Track which skills are read during this run so scores can be updated on completion.
 	tracker := newSkillTracker()
@@ -253,7 +255,7 @@ func (b *Bot) processViaHubWithContent(
 	// Run the bounded pre-reply Active Memory recall step. The result is
 	// always non-nil; on disabled/skipped/timeout/no-results we fall through
 	// to the main run with no injected context. Errors never block the reply.
-	userID := senderIDFromMessage(delivery.Message)
+	userID := turnSenderID(delivery.Message, delivery.Chat)
 	preNotes, activeMemDiag := b.runActiveMemoryRecall(ctx, sessionKey, chatID, userID, content, history)
 	if activeMemDiag != "" {
 		b.maybeSendVerboseDiagnostic(chatID, delivery.Chat, activeMemDiag)
@@ -291,6 +293,9 @@ func (b *Bot) processViaHubWithContent(
 		},
 		PreUserSystemNotes: preNotes,
 		MemoryScope:        b.memoryRecallContext(chatID, userID, string(delivery.Chat.Type), sessionKey),
+		// Group turns stay non-operator: the debouncer and the steer/collect
+		// queues merge texts per chat, so a group turn has no single sender.
+		ExecAllowed: b.operatorPrivateChat(userID, string(delivery.Chat.Type)),
 	}
 	events := b.hub.Submit(req)
 

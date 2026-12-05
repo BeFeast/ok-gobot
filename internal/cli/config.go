@@ -29,10 +29,14 @@ func newConfigCommand(cfg *config.Config) *cobra.Command {
 }
 
 func newConfigInitCommand() *cobra.Command {
-	return &cobra.Command{
+	var adminID int64
+	cmd := &cobra.Command{
 		Use:   "init",
 		Short: "Initialize configuration file",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if adminID < 0 {
+				return fmt.Errorf("--admin-id must be a positive Telegram user ID or zero to leave it unset")
+			}
 			configPath, err := defaultConfigPath()
 			if err != nil {
 				return fmt.Errorf("failed to get home directory: %w", err)
@@ -44,7 +48,7 @@ func newConfigInitCommand() *cobra.Command {
 				return nil
 			}
 
-			if err := writeDefaultConfig(configPath, bootstrap.DefaultPath); err != nil {
+			if err := writeDefaultConfig(configPath, bootstrap.DefaultPath, adminID); err != nil {
 				return fmt.Errorf("failed to write config: %w", err)
 			}
 
@@ -60,6 +64,8 @@ func newConfigInitCommand() *cobra.Command {
 			return nil
 		},
 	}
+	cmd.Flags().Int64Var(&adminID, "admin-id", 0, "Telegram user ID of the bot administrator")
+	return cmd
 }
 
 func newConfigShowCommand(cfg *config.Config) *cobra.Command {
@@ -94,46 +100,29 @@ func newConfigSetCommand(cfg *config.Config) *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			key := args[0]
 			value := args[1]
+			edits := []config.Edit{{Key: key, Value: value}}
 
-			// Simple key-value setting
 			switch key {
-			case "telegram.token":
-				cfg.Telegram.Token = value
-			case "ai.provider":
-				cfg.AI.Provider = value
-			case "ai.api_key":
-				cfg.AI.APIKey = value
-			case "ai.model":
-				cfg.AI.Model = value
-			case "ai.base_url":
-				cfg.AI.BaseURL = value
-			case "ai.chatgpt.auth_file":
-				cfg.AI.ChatGPT.AuthFile = value
-			case "ai.chatgpt.codex_home":
-				cfg.AI.ChatGPT.CodexHome = value
-			case "ai.chatgpt.binary_path":
-				cfg.AI.ChatGPT.BinaryPath = value
-			case "soul_path":
-				cfg.SoulPath = value
+			case "telegram.token", "ai.provider", "ai.api_key", "ai.model", "ai.base_url",
+				"ai.chatgpt.auth_file", "ai.chatgpt.codex_home", "ai.chatgpt.binary_path",
+				"soul_path", "log_level":
 			case "skills.trust_workspace_scripts":
 				enabled, err := strconv.ParseBool(value)
 				if err != nil {
 					return fmt.Errorf("invalid boolean value for %s: %w", key, err)
 				}
-				cfg.Skills.TrustWorkspaceScripts = enabled
-			case "log_level":
-				cfg.LogLevel = value
+				edits[0].Value = enabled
 			// Legacy support
 			case "openai.api_key":
-				cfg.AI.APIKey = value
-				cfg.AI.Provider = "openai"
+				edits[0].Key = "ai.api_key"
+				edits = append(edits, config.Edit{Key: "ai.provider", Value: "openai"})
 			case "openai.model":
-				cfg.AI.Model = value
+				edits[0].Key = "ai.model"
 			default:
 				return fmt.Errorf("unknown config key: %s", key)
 			}
 
-			if err := cfg.Save(); err != nil {
+			if err := cfg.Save(edits...); err != nil {
 				return fmt.Errorf("failed to save config: %w", err)
 			}
 
@@ -198,17 +187,17 @@ func defaultConfigPath() (string, error) {
 	return filepath.Join(homeDir, ".ok-gobot", "config.yaml"), nil
 }
 
-func ensureDefaultConfig(configPath, soulPath string) (bool, error) {
+func ensureDefaultConfig(configPath, soulPath string, adminID int64) (bool, error) {
 	if _, err := os.Stat(configPath); err == nil {
 		return false, nil
 	} else if !os.IsNotExist(err) {
 		return false, err
 	}
 
-	return true, writeDefaultConfig(configPath, soulPath)
+	return true, writeDefaultConfig(configPath, soulPath, adminID)
 }
 
-func writeDefaultConfig(configPath, soulPath string) error {
+func writeDefaultConfig(configPath, soulPath string, adminID int64) error {
 	if err := os.MkdirAll(filepath.Dir(configPath), 0o755); err != nil {
 		return err
 	}
@@ -218,6 +207,10 @@ func writeDefaultConfig(configPath, soulPath string) error {
 
 telegram:
   token: ""  # Your Telegram bot token
+
+auth:
+  mode: allowlist
+  admin_id: %d  # If unset, DM the running bot and copy your ID from the denial reply here.
 
 # AI Provider Configuration
 # Supports: openrouter, openai, anthropic, or any OpenAI-compatible API
@@ -242,7 +235,7 @@ storage_path: "~/.ok-gobot/ok-gobot.db"
 
 # Logging
 log_level: "info"  # debug, info, warn, error
-`, soulPath)
+`, adminID, soulPath)
 
 	return os.WriteFile(configPath, []byte(defaultConfig), 0o600)
 }

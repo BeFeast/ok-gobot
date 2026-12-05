@@ -25,6 +25,7 @@ ai:
   provider: "openrouter"
 auth:
   mode: "open"
+  allow_open: true
   admin_id: 12345
 storage_path: "/tmp/test.db"
 log_level: "info"
@@ -34,13 +35,12 @@ log_level: "info"
 		t.Fatalf("Failed to write config file: %v", err)
 	}
 
-	// Track onChange calls
-	callCount := 0
-	var lastConfig *Config
-
+	reloaded := make(chan *Config, 1)
 	onChange := func(cfg *Config) {
-		callCount++
-		lastConfig = cfg
+		select {
+		case reloaded <- cfg:
+		default:
+		}
 	}
 
 	// Create watcher
@@ -49,9 +49,6 @@ log_level: "info"
 		t.Fatalf("Failed to create watcher: %v", err)
 	}
 	defer watcher.Stop()
-
-	// Give watcher time to start
-	time.Sleep(100 * time.Millisecond)
 
 	// Modify config file
 	updatedContent := `telegram:
@@ -72,31 +69,23 @@ log_level: "debug"
 		t.Fatalf("Failed to update config file: %v", err)
 	}
 
-	// Wait for debounce and reload
-	time.Sleep(1 * time.Second)
-
-	// Check that onChange was called
-	if callCount == 0 {
-		t.Error("onChange was not called after config file update")
+	var cfg *Config
+	select {
+	case cfg = <-reloaded:
+	case <-time.After(5 * time.Second):
+		t.Fatal("onChange was not called after config file update")
 	}
-
-	// Verify the updated config
-	if lastConfig != nil {
-		if lastConfig.Telegram.Token != "test-token-456" {
-			t.Errorf("Expected token 'test-token-456', got '%s'", lastConfig.Telegram.Token)
-		}
-
-		if lastConfig.AI.Model != "updated-model" {
-			t.Errorf("Expected model 'updated-model', got '%s'", lastConfig.AI.Model)
-		}
-
-		if lastConfig.Auth.Mode != "allowlist" {
-			t.Errorf("Expected auth mode 'allowlist', got '%s'", lastConfig.Auth.Mode)
-		}
-
-		if lastConfig.LogLevel != "debug" {
-			t.Errorf("Expected log level 'debug', got '%s'", lastConfig.LogLevel)
-		}
+	if cfg.Telegram.Token != "test-token-456" {
+		t.Errorf("Expected token 'test-token-456', got '%s'", cfg.Telegram.Token)
+	}
+	if cfg.AI.Model != "updated-model" {
+		t.Errorf("Expected model 'updated-model', got '%s'", cfg.AI.Model)
+	}
+	if cfg.Auth.Mode != "allowlist" {
+		t.Errorf("Expected auth mode 'allowlist', got '%s'", cfg.Auth.Mode)
+	}
+	if cfg.LogLevel != "debug" {
+		t.Errorf("Expected log level 'debug', got '%s'", cfg.LogLevel)
 	}
 }
 
@@ -118,6 +107,7 @@ ai:
   provider: "openrouter"
 auth:
   mode: "open"
+  allow_open: true
 storage_path: "/tmp/manual.db"
 `
 
@@ -168,6 +158,7 @@ ai:
   provider: "openrouter"
 auth:
   mode: "open"
+  allow_open: true
 storage_path: "/tmp/valid.db"
 `
 
@@ -175,11 +166,12 @@ storage_path: "/tmp/valid.db"
 		t.Fatalf("Failed to write config file: %v", err)
 	}
 
-	// Track onChange calls
-	callCount := 0
-
+	reloaded := make(chan struct{}, 1)
 	onChange := func(cfg *Config) {
-		callCount++
+		select {
+		case reloaded <- struct{}{}:
+		default:
+		}
 	}
 
 	// Create watcher
@@ -188,9 +180,6 @@ storage_path: "/tmp/valid.db"
 		t.Fatalf("Failed to create watcher: %v", err)
 	}
 	defer watcher.Stop()
-
-	// Give watcher time to start
-	time.Sleep(100 * time.Millisecond)
 
 	// Write invalid config (missing required fields)
 	invalidContent := `telegram:
@@ -204,11 +193,9 @@ ai:
 		t.Fatalf("Failed to update config file: %v", err)
 	}
 
-	// Wait for debounce
-	time.Sleep(1 * time.Second)
-
-	// onChange should NOT be called for invalid config
-	if callCount > 0 {
+	select {
+	case <-reloaded:
 		t.Error("onChange should not be called for invalid config")
+	case <-time.After(time.Second):
 	}
 }

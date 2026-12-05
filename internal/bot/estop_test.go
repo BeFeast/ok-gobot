@@ -35,7 +35,7 @@ func TestHandleEstopCommand_AdminCanToggleAndReadStatus(t *testing.T) {
 			Sender:  &telebot.User{ID: 42},
 		},
 	}
-	if err := bot.handleEstopCommand(ctx); err != nil {
+	if err := bot.guardUnauthorizedDM(false, bot.handleEstopCommand)(ctx); err != nil {
 		t.Fatalf("handleEstopCommand(on) error = %v", err)
 	}
 
@@ -87,8 +87,9 @@ func TestHandleEstopCommand_RejectsUnauthorizedToggle(t *testing.T) {
 	bot := &Bot{
 		store: store,
 		authManager: NewAuthManager(store, config.AuthConfig{
-			Mode:    "allowlist",
-			AdminID: 42,
+			Mode:         "allowlist",
+			AdminID:      42,
+			AllowedUsers: []int64{7},
 		}),
 	}
 
@@ -99,7 +100,7 @@ func TestHandleEstopCommand_RejectsUnauthorizedToggle(t *testing.T) {
 			Sender:  &telebot.User{ID: 7},
 		},
 	}
-	if err := bot.handleEstopCommand(ctx); err != nil {
+	if err := bot.guardUnauthorizedDM(false, bot.handleEstopCommand)(ctx); err != nil {
 		t.Fatalf("handleEstopCommand(on) error = %v", err)
 	}
 

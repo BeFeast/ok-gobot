@@ -3,6 +3,7 @@ package control
 import (
 	"context"
 	"encoding/json"
+	"mime"
 	"net/http"
 	"os"
 	"strconv"
@@ -46,31 +47,24 @@ func (s *Server) registerMissionRoutes(mux *http.ServeMux) {
 	if !ok {
 		return
 	}
-	mux.HandleFunc("/api/mission/roles", s.corsWrap(missionRoles(mp)))
-	mux.HandleFunc("/api/mission/schedules", s.corsWrap(missionSchedules(mp)))
-	mux.HandleFunc("/api/mission/runs", s.corsWrap(missionRuns(mp)))
-	mux.HandleFunc("/api/mission/stats", s.corsWrap(missionStats(mp)))
-	mux.HandleFunc("/api/mission/estop", s.corsWrap(missionEstop(mp)))
-	mux.HandleFunc("/api/mission/providers", s.corsWrap(missionProviders(s)))
-	mux.HandleFunc("/api/mission/memory", s.corsWrap(missionMemory(mp)))
-	mux.HandleFunc("/api/mission/evidence", s.corsWrap(missionEvidence(mp)))
-	mux.HandleFunc("/api/mission/supervisor", s.corsWrap(missionSupervisor(mp)))
-	mux.HandleFunc("/api/mission/hygiene", s.corsWrap(missionHygiene(mp)))
-	mux.HandleFunc("/api/mission/artifacts/", s.corsWrap(missionArtifactContent(mp, s.artifactRoots)))
-}
-
-// corsWrap adds permissive CORS headers for loopback origins.
-func (s *Server) corsWrap(h http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
-		if r.Method == http.MethodOptions {
-			w.WriteHeader(http.StatusOK)
-			return
+	mission := http.NewServeMux()
+	mission.HandleFunc("/api/mission/roles", missionRoles(mp))
+	mission.HandleFunc("/api/mission/schedules", missionSchedules(mp))
+	mission.HandleFunc("/api/mission/runs", missionRuns(mp))
+	mission.HandleFunc("/api/mission/stats", missionStats(mp))
+	mission.HandleFunc("/api/mission/estop", missionEstop(mp))
+	mission.HandleFunc("/api/mission/providers", missionProviders(s))
+	mission.HandleFunc("/api/mission/memory", missionMemory(mp))
+	mission.HandleFunc("/api/mission/evidence", missionEvidence(mp))
+	mission.HandleFunc("/api/mission/supervisor", missionSupervisor(mp))
+	mission.HandleFunc("/api/mission/hygiene", missionHygiene(mp))
+	mission.HandleFunc("/api/mission/artifacts/", missionArtifactContent(mp, s.artifactRoots))
+	mux.HandleFunc("/api/mission/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		if s.authorize(w, r) {
+			mission.ServeHTTP(w, r)
 		}
-		h(w, r)
-	}
+	})
 }
 
 func writeJSON(w http.ResponseWriter, v interface{}) {
@@ -302,6 +296,15 @@ func missionArtifactContent(mp MissionProvider, rootsFn func() []string) http.Ha
 			w.Header().Set("Content-Type", artifact.MimeType)
 		}
 		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Content-Security-Policy", "sandbox")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		mediaType, _, _ := mime.ParseMediaType(artifact.MimeType)
+		switch mediaType {
+		case "image/png", "image/jpeg", "image/gif", "image/webp":
+			w.Header().Set("Content-Disposition", "inline")
+		default:
+			w.Header().Set("Content-Disposition", "attachment")
+		}
 		http.ServeFile(w, r, path)
 	}
 }

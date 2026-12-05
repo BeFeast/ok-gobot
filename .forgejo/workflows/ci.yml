@@ -60,8 +60,8 @@ jobs:
       - name: Stress ChatGPT auth refresh coordination
         run: go test ./internal/ai -run '^TestChatGPTConcurrentRefreshIsSharedAcrossManagers$' -count=100
 
-      - name: Race-check AI authentication
-        run: go test -race ./internal/ai -count=1
+      - name: Race-check AI, bot, agent, runtime, and cron
+        run: go test -race ./internal/ai ./internal/bot ./internal/agent ./internal/runtime ./internal/cron -count=1
 
       - name: Test
         run: go test ./... -count=1

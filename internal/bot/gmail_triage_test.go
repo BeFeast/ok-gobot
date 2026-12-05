@@ -187,7 +187,7 @@ func newTriageTestBot(t *testing.T, mode string) (*Bot, *triageTelegram, *triage
 	b := &Bot{
 		api:          api,
 		store:        store,
-		authManager:  NewAuthManager(store, config.AuthConfig{Mode: "open"}),
+		authManager:  NewAuthManager(store, config.AuthConfig{Mode: "open", AllowOpen: true}),
 		toolRegistry: tools.NewRegistry(),
 	}
 	b.SetGmailTriage(svc)

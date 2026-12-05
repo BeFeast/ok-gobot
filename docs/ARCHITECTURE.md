@@ -363,7 +363,7 @@ single source of truth for configuration keys, types, defaults, and descriptions
     "auth": {
       "type": "object",
       "default": {},
-      "description": "Authorization and operator controls.",
+      "description": "Telegram access policy. Startup refuses missing or open mode unless allow_open is explicitly enabled.",
       "properties": {
         "mode": {
           "type": "string",
@@ -373,12 +373,17 @@ single source of truth for configuration keys, types, defaults, and descriptions
             "allowlist",
             "pairing"
           ],
-          "description": "Access mode for incoming users."
+          "description": "Access mode. Generated configs use allowlist; open mode requires allow_open."
+        },
+        "allow_open": {
+          "type": "boolean",
+          "default": false,
+          "description": "Explicitly permit open mode, which allows any Telegram user to interact."
         },
         "allowed_users": {
           "type": "array",
           "default": [],
-          "description": "Telegram user IDs allowed in allowlist mode.",
+          "description": "Additional Telegram user IDs allowed in allowlist mode.",
           "items": {
             "type": "integer",
             "default": 0,
@@ -388,7 +393,7 @@ single source of truth for configuration keys, types, defaults, and descriptions
         "admin_id": {
           "type": "integer",
           "default": 0,
-          "description": "Telegram user ID allowed to manage auth."
+          "description": "Telegram user ID granted access and admin privileges. Zero leaves the admin unset."
         }
       }
     },
@@ -437,12 +442,12 @@ single source of truth for configuration keys, types, defaults, and descriptions
         "token": {
           "type": "string",
           "default": "",
-          "description": "Bearer token for control endpoints."
+          "description": "Bearer token for control endpoints. Empty provisions a local token file."
         },
         "allow_loopback_without_token": {
           "type": "boolean",
           "default": true,
-          "description": "Allow unauthenticated loopback access when token is empty."
+          "description": "Deprecated and ignored; loopback clients always authenticate."
         }
       }
     },
@@ -742,6 +747,19 @@ single source of truth for configuration keys, types, defaults, and descriptions
           "type": "boolean",
           "default": false,
           "description": "Enable semantic memory index and tools."
+        },
+        "mcp": {
+          "type": "object",
+          "default": {},
+          "description": "Optional MCP server for memory operations.",
+          "properties": {
+            "enabled": {"type": "boolean", "default": false, "description": "Enable the MCP listener."},
+            "token": {"type": "string", "default": "", "description": "Bearer token, required when MCP is enabled."},
+            "host": {"type": "string", "default": "127.0.0.1", "description": "MCP listener bind host."},
+            "port": {"type": "integer", "default": 9233, "description": "MCP listener port."},
+            "endpoint": {"type": "string", "default": "/mcp", "description": "MCP HTTP endpoint path."},
+            "allow_writes": {"type": "boolean", "default": false, "description": "Permit the memory_capture tool to write notes."}
+          }
         },
         "mode": {
           "type": "string",

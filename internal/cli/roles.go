@@ -244,6 +244,8 @@ func newRolesRunCommand(cfg *config.Config, deps roleRunDeps) *cobra.Command {
 				SessionKey:    fmt.Sprintf("cli:role:%s", m.Name),
 				Worker:        worker,
 				ArtifactRoots: cfg.Artifacts.Roots,
+				// The CLI runs as the operator on the host, like the TUI.
+				ExecAllowed: true,
 			}
 			if selector, selErr := rolejob.SelectorFromConfig(cfg.Runtime); selErr != nil {
 				fmt.Fprintf(cmd.ErrOrStderr(), "warning: runtime.cost_tiers config invalid, cost tiers disabled: %v\n", selErr)

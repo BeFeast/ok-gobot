@@ -11,7 +11,7 @@ func deepThinkBaseConfig() *Config {
 	return &Config{
 		Telegram:    TelegramConfig{Token: "test-token"},
 		AI:          AIConfig{APIKey: "test-key", Model: "test-model"},
-		Auth:        AuthConfig{Mode: "open"},
+		Auth:        AuthConfig{Mode: "allowlist"},
 		StoragePath: "/tmp/test.db",
 		Maestro:     MaestroConfig{ReadyLabel: "ready"},
 		Runtime: RuntimeConfig{CostTiers: map[string]CostTierEntry{
@@ -61,7 +61,16 @@ func TestSavePersistsDeepThink(t *testing.T) {
 			},
 		}},
 	}
-	if err := cfg.Save(); err != nil {
+	settings := cfg.AI.DeepThink
+	if err := cfg.Save(
+		Edit{Key: "ai.deep_think.triggers", Value: settings.Triggers},
+		Edit{Key: "ai.deep_think.tier", Value: settings.Tier},
+		Edit{Key: "ai.deep_think.thinking", Value: settings.Thinking},
+		Edit{Key: "ai.deep_think.escalation.enabled", Value: settings.Escalation.Enabled},
+		Edit{Key: "ai.deep_think.escalation.tiers", Value: settings.Escalation.Tiers},
+		Edit{Key: "ai.deep_think.escalation.models", Value: settings.Escalation.Models},
+		Edit{Key: "ai.deep_think.escalation.on_request_models", Value: settings.Escalation.OnRequestModels},
+	); err != nil {
 		t.Fatalf("Save() error = %v", err)
 	}
 	loaded, err := LoadFrom(configPath)

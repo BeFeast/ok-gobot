@@ -160,21 +160,30 @@ func (t *FrontendVerifyTool) ExecuteJSON(ctx context.Context, params map[string]
 	if rawURL == "" {
 		return "", fmt.Errorf("url is required")
 	}
-	if denial := CheckNetworkTarget("frontend_verify", rawURL, NetworkPolicyFromContext(ctx)); denial != nil {
-		return "", denial
+	workDir := params["work_dir"]
+	if params["stop_server"] == "true" {
+		t.stopDevServer(workDir)
+		return `{"stopped":true}`, nil
 	}
-
 	mgr, profile, err := t.managerFor(params["account"])
 	if err != nil {
 		return "", err
 	}
+	allowLoopback := profile.DebugURL == ""
+	policy := NetworkPolicyFromContext(ctx)
+	if denial := checkNetworkTargetWithLoopback(ctx, t.Name(), rawURL, policy, allowLoopback); denial != nil {
+		return "", denial
+	}
+	command := params["command"]
+	autoStart := params["auto_start"] == "true"
+	autoDetectFromWorkDir := command == "" && workDir != ""
+	if policy != nil && !policy.Shell && (command != "" || autoStart || autoDetectFromWorkDir) {
+		return "", &ToolDenial{ToolName: "frontend_verify", Family: "shell", Reason: "starting a dev server requires the shell capability", Remediation: "Omit the dev server options or ask the operator to enable shell access."}
+	}
+
 	logger.Infof("frontend_verify: account %q resolved to profile %s", params["account"], profile)
 
 	description := params["description"]
-	command := params["command"]
-	workDir := params["work_dir"]
-	autoStart := params["auto_start"] == "true"
-	autoDetectFromWorkDir := command == "" && workDir != ""
 
 	waitTimeout := frontendVerifyDefaultWaitTimeout
 	if s := params["wait_timeout"]; s != "" {
@@ -192,12 +201,6 @@ func (t *FrontendVerifyTool) ExecuteJSON(ctx context.Context, params map[string]
 		}
 	}
 
-	// Handle stop_server command.
-	if params["stop_server"] == "true" {
-		t.stopDevServer(workDir)
-		return `{"stopped":true}`, nil
-	}
-
 	// Start dev server if requested. With a work_dir and no explicit command,
 	// first preserve the old "server already running" behavior, then detect the
 	// available package manager from package.json if the URL is not yet reachable.
@@ -210,7 +213,7 @@ func (t *FrontendVerifyTool) ExecuteJSON(ctx context.Context, params map[string]
 		if probeTimeout > time.Second {
 			probeTimeout = time.Second
 		}
-		if err := t.waitForURL(ctx, rawURL, probeTimeout); err != nil {
+		if err := t.waitForURL(ctx, rawURL, probeTimeout, allowLoopback); err != nil {
 			if err := t.ensureDevServer(ctx, "", workDir); err != nil {
 				return "", fmt.Errorf("failed to start dev server: %w", err)
 			}
@@ -220,7 +223,7 @@ func (t *FrontendVerifyTool) ExecuteJSON(ctx context.Context, params map[string]
 	serverRunning := t.isDevServerRunning(workDir)
 
 	// Wait for the URL to become accessible.
-	if err := t.waitForURL(ctx, rawURL, waitTimeout); err != nil {
+	if err := t.waitForURL(ctx, rawURL, waitTimeout, allowLoopback); err != nil {
 		result := FrontendVerifyResult{
 			Match:         false,
 			Feedback:      fmt.Sprintf("URL %s did not become accessible within %s: %v", rawURL, waitTimeout, err),
@@ -576,11 +579,19 @@ func (t *FrontendVerifyTool) isDevServerRunning(workDir string) bool {
 }
 
 // waitForURL polls the URL with HTTP GET until it responds or timeout.
-func (t *FrontendVerifyTool) waitForURL(ctx context.Context, rawURL string, timeout time.Duration) error {
-	client := &http.Client{Timeout: 2 * time.Second}
-	if policy := NetworkPolicyFromContext(ctx); policy != nil {
-		client.Transport = SSRFSafeTransport(policy.AllowInternalNetworks)
-	}
+func (t *FrontendVerifyTool) waitForURL(ctx context.Context, rawURL string, timeout time.Duration, allowLoopback bool) error {
+	policy := NetworkPolicyFromContext(ctx)
+	transport := ssrfSafeTransport(policy != nil && policy.AllowInternalNetworks, allowLoopback)
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Timeout: 2 * time.Second, Transport: transport, CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 5 {
+			return fmt.Errorf("too many redirects")
+		}
+		if denial := checkNetworkTargetWithLoopback(req.Context(), t.Name(), req.URL.String(), policy, allowLoopback); denial != nil {
+			return denial
+		}
+		return nil
+	}}
 	deadline := time.Now().Add(timeout)
 	var lastErr error
 	for time.Now().Before(deadline) {
@@ -604,7 +615,6 @@ func (t *FrontendVerifyTool) waitForURL(ctx context.Context, rawURL string, time
 
 // captureScreenshot navigates to rawURL using the ephemeral browser profile and
 // captures a full-page screenshot, saving it to screenshotDir.
-// Localhost/loopback URLs are explicitly allowed for dev server use.
 func (t *FrontendVerifyTool) captureScreenshot(ctx context.Context, mgr *browser.Manager, rawURL string) ([]byte, string, error) {
 	if err := mgr.StartProfileContext(ctx, browser.ProfileEphemeral); err != nil {
 		return nil, "", fmt.Errorf("failed to start ephemeral browser: %w", err)
@@ -623,8 +633,17 @@ func (t *FrontendVerifyTool) captureScreenshot(ctx context.Context, mgr *browser
 	if err := chromedp.Run(opCtx,
 		chromedp.Navigate(rawURL),
 		chromedp.WaitReady("body"),
-		chromedp.FullScreenshot(&buf, 90),
 	); err != nil {
+		return nil, "", fmt.Errorf("chromedp screenshot failed: %w", err)
+	}
+	href, err := browserTabURL(tabCtx)
+	if err != nil {
+		return nil, "", err
+	}
+	if denial := checkNetworkTargetWithLoopback(ctx, t.Name(), href, NetworkPolicyFromContext(ctx), !mgr.UsesRemoteCDP()); denial != nil {
+		return nil, "", denial
+	}
+	if err := chromedp.Run(opCtx, chromedp.FullScreenshot(&buf, 90)); err != nil {
 		return nil, "", fmt.Errorf("chromedp screenshot failed: %w", err)
 	}
 

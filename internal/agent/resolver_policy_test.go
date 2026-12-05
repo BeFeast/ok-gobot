@@ -27,7 +27,7 @@ func TestBuildToolRegistry_PolicyDeniesShell(t *testing.T) {
 		},
 	}
 
-	reg := resolver.buildToolRegistry(0, profile, false, nil)
+	reg := resolver.buildToolRegistry(0, profile, false, nil, true)
 
 	// local should be denied.
 	_, err := reg.Execute(context.Background(), "local", "ls")
@@ -91,7 +91,7 @@ func TestBuildToolRegistry_PolicyDeniesNetwork(t *testing.T) {
 		},
 	}
 
-	reg := resolver.buildToolRegistry(0, profile, false, nil)
+	reg := resolver.buildToolRegistry(0, profile, false, nil, true)
 
 	// web_fetch should be denied.
 	_, err := reg.Execute(context.Background(), "web_fetch", "https://example.com")
@@ -130,7 +130,7 @@ func TestBuildToolRegistry_PolicyDeniesPerChatCronTool(t *testing.T) {
 	}
 
 	// chatID != 0 triggers per-chat tool injection (cron).
-	reg := resolver.buildToolRegistry(123, profile, false, nil)
+	reg := resolver.buildToolRegistry(123, profile, false, nil, true)
 
 	// cron should be denied even though it was injected per-chat.
 	_, err := reg.Execute(context.Background(), "cron", "list")
@@ -152,7 +152,7 @@ func TestBuildToolRegistry_NilPolicyAllowsAll(t *testing.T) {
 	resolver := &RunResolver{ToolRegistry: base}
 	profile := &AgentProfile{} // nil Policy
 
-	reg := resolver.buildToolRegistry(0, profile, false, nil)
+	reg := resolver.buildToolRegistry(0, profile, false, nil, true)
 
 	for _, name := range []string{"local", "web_fetch"} {
 		if _, err := reg.Execute(context.Background(), name, "test"); err != nil {
@@ -181,7 +181,7 @@ func TestBuildToolRegistry_PolicyWithAllowedTools(t *testing.T) {
 		},
 	}
 
-	reg := resolver.buildToolRegistry(0, profile, false, nil)
+	reg := resolver.buildToolRegistry(0, profile, false, nil, true)
 
 	// local filtered by allowed_tools — not in registry at all.
 	_, ok := reg.Get("local")
@@ -224,7 +224,7 @@ func TestBuildToolRegistry_PolicyAndEstopStack(t *testing.T) {
 		},
 	}
 
-	reg := resolver.buildToolRegistry(0, profile, false, nil)
+	reg := resolver.buildToolRegistry(0, profile, false, nil, true)
 
 	_, err := reg.Execute(context.Background(), "local", "ls")
 	if err == nil {
@@ -261,7 +261,7 @@ func TestBuildToolRegistry_FileReadOnlyViaBuildToolRegistry(t *testing.T) {
 		},
 	}
 
-	reg := resolver.buildToolRegistry(0, profile, false, nil)
+	reg := resolver.buildToolRegistry(0, profile, false, nil, true)
 
 	// Read should work.
 	_, err := reg.Execute(context.Background(), "file", "read", "/tmp/test")

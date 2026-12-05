@@ -4,10 +4,13 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/http"
 	"testing"
 
 	"github.com/gobwas/ws"
 )
+
+const testControlToken = "test-control-token"
 
 // freePort returns a free TCP port on the loopback interface.
 func freePort(t *testing.T) int {
@@ -24,7 +27,8 @@ func freePort(t *testing.T) int {
 // wsConnect dials the control server and upgrades to WebSocket.
 func wsConnect(t *testing.T, addr string) net.Conn {
 	t.Helper()
-	conn, _, _, err := ws.Dial(context.Background(), "ws://"+addr+"/ws")
+	dialer := ws.Dialer{Header: ws.HandshakeHeaderHTTP(http.Header{"Authorization": {"Bearer " + testControlToken}})}
+	conn, _, _, err := dialer.Dial(context.Background(), "ws://"+addr+"/ws")
 	if err != nil {
 		t.Fatalf("ws dial: %v", err)
 	}

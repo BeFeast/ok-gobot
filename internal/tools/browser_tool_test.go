@@ -365,8 +365,9 @@ func TestNavigateOutcomeKeepsPageWhenLoadEventHangs(t *testing.T) {
 		t.Fatalf("empty timeout error = %v", err)
 	}
 
-	_, err = navigateOutcome("https://blocked.example/", errors.New("net::ERR_NAME_NOT_RESOLVED"), "", 0, nil)
-	if err == nil || !strings.Contains(err.Error(), "failed to navigate") {
+	navErr := errors.New("net::ERR_NAME_NOT_RESOLVED")
+	_, err = navigateOutcome("https://blocked.example/", navErr, "chrome-error://chromewebdata/", 100, nil)
+	if !errors.Is(err, navErr) {
 		t.Fatalf("hard navigate error = %v", err)
 	}
 }

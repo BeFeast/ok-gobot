@@ -36,6 +36,7 @@ func TestSchedulerDurableExecJob(t *testing.T) {
 	var delivered []JobReport
 
 	sched := NewScheduler(store, nil)
+	sched.SetExecAllowedForChat(func(int64) bool { return true })
 	sched.SetJobService(jobService)
 	sched.SetReportDeliverer(func(chatID int64, report JobReport) {
 		mu.Lock()
@@ -298,6 +299,7 @@ func TestSchedulerLegacyFallback(t *testing.T) {
 	var mu sync.Mutex
 
 	sched := NewScheduler(store, nil)
+	sched.SetExecAllowedForChat(func(int64) bool { return true })
 	// No JobService set — should use legacy path
 	sched.SetNotifier(func(chatID int64, message string) {
 		mu.Lock()

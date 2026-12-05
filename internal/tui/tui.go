@@ -33,6 +33,7 @@ var defaultModelList = []string{
 type Options struct {
 	// ServerAddr is the address of the control server (e.g. "127.0.0.1:8787").
 	ServerAddr string
+	Token      string
 	// ModelList overrides the built-in model picker list.
 	ModelList []string
 	// STTBaseURL is the base URL of the Whisper-compatible STT API used by /voice.
@@ -53,7 +54,7 @@ func Run(opts Options) error {
 	lipgloss.SetColorProfile(termenv.ANSI256)
 	lipgloss.SetHasDarkBackground(true)
 
-	conn, err := dialWS(opts.ServerAddr)
+	conn, err := dialWS(opts.ServerAddr, opts.Token)
 	if err != nil {
 		return fmt.Errorf("connect to control server at %s: %w", opts.ServerAddr, err)
 	}

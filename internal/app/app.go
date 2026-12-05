@@ -369,6 +369,13 @@ func (a *App) Start(ctx context.Context) error {
 		}
 		return a.bot.RunCronTask(ctx, job.ChatID, job.Task, budget)
 	})
+	// Scheduled exec rows and role runs may run host commands only for the
+	// operator's chat, like interactive turns. Wired before Start so an
+	// operator's job due at startup is not refused.
+	adminID := a.config.Auth.AdminID
+	a.scheduler.SetExecAllowedForChat(func(chatID int64) bool {
+		return bot.ScheduledOperatorChat(adminID, chatID)
+	})
 	a.scheduler.SetNotifier(func(chatID int64, message string) {
 		if a.bot != nil {
 			a.bot.SendMessage(chatID, message) //nolint:errcheck
@@ -490,23 +497,7 @@ func (a *App) Start(ctx context.Context) error {
 		}
 	}
 
-	// Initialize and start memory MCP server if enabled
-	if a.config.Memory.MCP.Enabled {
-		mcpCfg := memorymcp.Config{
-			Enabled:     a.config.Memory.MCP.Enabled,
-			Host:        a.config.Memory.MCP.Host,
-			Port:        a.config.Memory.MCP.Port,
-			Endpoint:    a.config.Memory.MCP.Endpoint,
-			AllowWrites: a.config.Memory.MCP.AllowWrites,
-		}
-		a.memoryMCP = memorymcp.New(mcpCfg, a.memoryManager, a.memory)
-		go func() {
-			if err := a.memoryMCP.Start(ctx); err != nil {
-				log.Printf("[memory-mcp] server error: %v", err)
-			}
-		}()
-		log.Printf("🧠 Memory MCP server enabled on %s (writes=%v)", a.memoryMCP.URL(), mcpCfg.AllowWrites)
-	}
+	a.startMemoryMCP(ctx)
 
 	// Initialize bot
 	aiCfg := bot.AIConfig{
@@ -640,26 +631,7 @@ func (a *App) Start(ctx context.Context) error {
 		}()
 	}
 
-	// Initialize and start control server if enabled
-	if a.config.Control.Enabled {
-		ctrlCfg := control.Config{
-			Enabled:                   a.config.Control.Enabled,
-			Port:                      a.config.Control.Port,
-			Token:                     a.config.Control.Token,
-			AllowLoopbackWithoutToken: a.config.Control.AllowLoopbackWithoutToken,
-		}
-		adapter := &stateAdapter{b: a.bot, cfg: a.config}
-		a.controlServer = control.New(ctrlCfg, adapter)
-		a.controlServer.SetStore(a.store)
-		a.controlServer.SetArtifactRoots(a.config.Artifacts.Roots)
-		a.bot.SetControlHub(a.controlServer.Hub())
-		go func() {
-			if err := a.controlServer.Start(ctx); err != nil {
-				log.Printf("[control] server error: %v", err)
-			}
-		}()
-		log.Printf("🔌 Control server listening on ws://127.0.0.1:%d/ws", a.config.Control.Port)
-	}
+	a.startControlServer(ctx)
 
 	// Wire up roles path so Telegram commands can load role manifests.
 	if a.config.RolesPath != "" {
@@ -676,6 +648,53 @@ func (a *App) Start(ctx context.Context) error {
 	}
 
 	return a.bot.Start(ctx)
+}
+
+func (a *App) startControlServer(ctx context.Context) {
+	cfg := a.config.Control
+	if !cfg.Enabled {
+		return
+	}
+	token, err := control.ResolveToken(cfg.Token, a.config.ConfigPath, true)
+	if err != nil {
+		log.Printf("[control] server skipped: control token: %v", err)
+		return
+	}
+	adapter := &stateAdapter{b: a.bot, cfg: a.config}
+	a.controlServer = control.New(control.Config{Enabled: cfg.Enabled, Port: cfg.Port, Token: token}, adapter)
+	a.controlServer.SetStore(a.store)
+	a.controlServer.SetArtifactRoots(a.config.Artifacts.Roots)
+	a.bot.SetControlHub(a.controlServer.Hub())
+	go func() {
+		if err := a.controlServer.Start(ctx); err != nil {
+			log.Printf("[control] server error: %v", err)
+		}
+	}()
+	log.Printf("🔌 Starting control server on port %d", cfg.Port)
+}
+
+func (a *App) startMemoryMCP(ctx context.Context) {
+	cfg := a.config.Memory.MCP
+	if !cfg.Enabled {
+		return
+	}
+	if cfg.Token == "" {
+		log.Printf("[memory-mcp] server skipped: memory.mcp.token is required")
+		return
+	}
+	a.memoryMCP = memorymcp.New(memorymcp.Config{
+		Enabled:     cfg.Enabled,
+		Token:       cfg.Token,
+		Host:        cfg.Host,
+		Port:        cfg.Port,
+		Endpoint:    cfg.Endpoint,
+		AllowWrites: cfg.AllowWrites,
+	}, a.memoryManager, a.memory)
+	go func() {
+		if err := a.memoryMCP.Start(ctx); err != nil {
+			log.Printf("[memory-mcp] server error: %v", err)
+		}
+	}()
 }
 
 // GetScheduler returns the cron scheduler for tool registration

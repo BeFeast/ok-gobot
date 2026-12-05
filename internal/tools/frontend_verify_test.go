@@ -142,6 +142,7 @@ func TestFrontendVerifyTool_URLTimeout(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
+	ctx = ContextWithNetworkPolicy(ctx, &CapabilityPolicy{Network: true, AllowInternalNetworks: true})
 	result, err := tool.ExecuteJSON(ctx, map[string]string{
 		"url":          "http://127.0.0.1:19876", // unlikely to be in use
 		"wait_timeout": "1",                      // 1 second timeout
@@ -239,7 +240,8 @@ func TestFrontendVerifyTool_ExecuteJSONMissingDevCommandClearFailure(t *testing.
 	tool := NewFrontendVerifyTool("", "", "", nil)
 	tool.lookPath = func(string) (string, error) { return "", os.ErrNotExist }
 
-	_, err := tool.ExecuteJSON(context.Background(), map[string]string{
+	ctx := ContextWithNetworkPolicy(context.Background(), &CapabilityPolicy{Network: true, AllowInternalNetworks: true, Shell: true})
+	_, err := tool.ExecuteJSON(ctx, map[string]string{
 		"url":        "http://127.0.0.1:19876",
 		"work_dir":   dir,
 		"auto_start": "true",
@@ -276,11 +278,16 @@ func TestFrontendVerifyTool_ScreenshotNoAI(t *testing.T) {
 	defer srv.Close()
 
 	dir := t.TempDir()
-	tool := NewFrontendVerifyTool("", "", "", nil)
+	tool := NewFrontendVerifyTool(dir, "", "", nil)
 	tool.screenshotDir = dir
+	mgr, _, err := tool.managerFor("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(mgr.Stop)
 
-	result, err := tool.ExecuteJSON(context.Background(), map[string]string{
-		"url":          srv.URL,
+	result, err := tool.ExecuteJSON(t.Context(), map[string]string{
+		"url":          strings.Replace(srv.URL, "127.0.0.1", "localhost", 1),
 		"wait_timeout": "5",
 		"max_retries":  "1",
 	})
@@ -347,15 +354,54 @@ func TestParseLLMCompareResult(t *testing.T) {
 // TestFrontendVerifyTool_WaitForURL_Success verifies waitForURL succeeds for an accessible URL.
 func TestFrontendVerifyTool_WaitForURL_Success(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/" {
+			http.Redirect(w, r, "/ready", http.StatusFound)
+			return
+		}
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer srv.Close()
 
 	tool := NewFrontendVerifyTool("", "", "", nil)
-	ctx := context.Background()
-	err := tool.waitForURL(ctx, srv.URL, 5*time.Second)
+	rawURL := strings.Replace(srv.URL, "127.0.0.1", "localhost", 1)
+	err := tool.waitForURL(t.Context(), rawURL, 5*time.Second, true)
 	if err != nil {
 		t.Errorf("expected no error, got: %v", err)
+	}
+}
+
+func TestFrontendVerifyDeniesUnsafeTargetAndShellStart(t *testing.T) {
+	tool := NewFrontendVerifyTool("", "", "", nil)
+	remote := NewFrontendVerifyTool("", "", "http://cdp.example:9222", nil)
+	for _, tt := range []struct {
+		tool *FrontendVerifyTool
+		url  string
+	}{
+		{tool, "http://192.168.1.1"},
+		{remote, "http://localhost:3000"},
+		{remote, "http://127.0.0.1:3000"},
+	} {
+		_, err := tt.tool.ExecuteJSON(t.Context(), map[string]string{"url": tt.url})
+		if denial, ok := IsToolDenial(err); !ok || denial.Family != "network" {
+			t.Errorf("%s: expected network denial, got %v", tt.url, err)
+		}
+	}
+	guarded := wrapToolWithNetworkPolicy(tool, &CapabilityPolicy{Network: true}).(jsonExecutor)
+	for key, value := range map[string]string{"command": "exit 0", "auto_start": "true", "work_dir": "."} {
+		_, err := guarded.ExecuteJSON(t.Context(), map[string]string{"url": "http://127.0.0.1", key: value})
+		denial, ok := IsToolDenial(err)
+		if !ok || denial.Family != "shell" {
+			t.Errorf("%s: expected shell denial, got %v", key, err)
+		}
+	}
+}
+
+func TestFrontendVerifyLocalLoopbackRespectsAllowlist(t *testing.T) {
+	tool := NewFrontendVerifyTool("", "", "", nil)
+	ctx := ContextWithNetworkPolicy(t.Context(), &CapabilityPolicy{Network: true, NetworkAllowlist: []string{"example.com"}})
+	_, err := tool.ExecuteJSON(ctx, map[string]string{"url": "http://localhost:3000"})
+	if denial, ok := IsToolDenial(err); !ok || !strings.Contains(denial.Reason, "allowlist") {
+		t.Fatalf("expected allowlist denial, got %v", err)
 	}
 }
 
@@ -363,7 +409,7 @@ func TestFrontendVerifyTool_WaitForURL_Success(t *testing.T) {
 func TestFrontendVerifyTool_WaitForURL_Timeout(t *testing.T) {
 	tool := NewFrontendVerifyTool("", "", "", nil)
 	ctx := context.Background()
-	err := tool.waitForURL(ctx, "http://127.0.0.1:19877", 500*time.Millisecond)
+	err := tool.waitForURL(ctx, "http://127.0.0.1:19877", 500*time.Millisecond, true)
 	if err == nil {
 		t.Error("expected timeout error")
 	}

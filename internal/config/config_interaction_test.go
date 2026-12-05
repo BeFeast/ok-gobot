@@ -19,7 +19,10 @@ func TestSavePersistsInteractionFastLane(t *testing.T) {
 			InteractionThinking: "low",
 		},
 	}
-	if err := cfg.Save(); err != nil {
+	if err := cfg.Save(
+		Edit{Key: "ai.interaction_model", Value: cfg.AI.InteractionModel},
+		Edit{Key: "ai.interaction_thinking", Value: cfg.AI.InteractionThinking},
+	); err != nil {
 		t.Fatalf("Save() error = %v", err)
 	}
 	loaded, err := LoadFrom(configPath)
@@ -35,7 +38,7 @@ func TestValidateRejectsInvalidInteractionThinking(t *testing.T) {
 	cfg := &Config{
 		Telegram:    TelegramConfig{Token: "test-token"},
 		AI:          AIConfig{APIKey: "test-key", Model: "test-model"},
-		Auth:        AuthConfig{Mode: "open"},
+		Auth:        AuthConfig{Mode: "allowlist"},
 		StoragePath: "/tmp/test.db",
 		Maestro:     MaestroConfig{ReadyLabel: "ready"},
 	}

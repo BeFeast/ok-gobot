@@ -47,7 +47,7 @@ func TestLoadAndSaveGmailTriage(t *testing.T) {
 		t.Fatalf("profile = %+v", p)
 	}
 
-	if err := cfg.Save(); err != nil {
+	if err := cfg.Save(Edit{Key: "log_level", Value: "debug"}); err != nil {
 		t.Fatalf("Save: %v", err)
 	}
 	again, err := LoadFrom(configPath)
@@ -63,7 +63,7 @@ func TestValidateRejectsBrokenGmailTriage(t *testing.T) {
 	cfg := &Config{
 		Telegram:    TelegramConfig{Token: "test-token"},
 		AI:          AIConfig{APIKey: "test-key", Model: "test-model"},
-		Auth:        AuthConfig{Mode: "open"},
+		Auth:        AuthConfig{Mode: "allowlist"},
 		StoragePath: "/tmp/test.db",
 		Maestro:     MaestroConfig{ReadyLabel: "ready"},
 		GmailTriage: gmailtriage.Config{Enabled: true, Profiles: []gmailtriage.ProfileConfig{{Name: "x", Account: "a@example.com"}}},

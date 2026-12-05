@@ -141,7 +141,7 @@ func newChatPolicyTestBot(t *testing.T, tg *fakeTelegramAPI, groupMode string) (
 		memory:       agent.NewMemory(root),
 		authManager: &AuthManager{
 			store:        store,
-			config:       config.AuthConfig{Mode: "open"},
+			config:       config.AuthConfig{Mode: "open", AllowOpen: true},
 			pairingCodes: make(map[string]*PairingCode),
 		},
 		groupManager:   NewGroupManager(store, groupMode, "okgobot"),

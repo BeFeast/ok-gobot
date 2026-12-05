@@ -600,9 +600,9 @@ func (b *Bot) handleMessage(ctx context.Context, c telebot.Context) error {
 	// pair from an unauthorized state). DM messages route exclusively to
 	// agent:main:main — the deny must fire here, before SaveMessage or
 	// processViaHub, so no transcript/session state is touched on rejection.
-	if !strings.HasPrefix(content, "/pair") && !b.authManager.CheckAccess(userID, chatID) {
+	if !isPairCommand(content) && !b.authManager.CheckAccess(userID, chatID) {
 		logDeniedAccess(userID, username, chatID, string(msg.Chat.Type))
-		return c.Send("🔒 Not authorized. Please contact the bot administrator.")
+		return c.Send(unauthorizedReply(msg.Chat, userID))
 	}
 
 	if handled, err := b.handleTesseraMessage(ctx, c); handled {
@@ -1122,7 +1122,7 @@ func (b *Bot) RespondToApproval(id string, approved bool) error {
 	if b.approvalManager == nil {
 		return fmt.Errorf("approval manager not initialised")
 	}
-	return b.approvalManager.HandleCallback(id, approved)
+	return b.approvalManager.Resolve(id, approved)
 }
 
 // SetModel overrides the model used for chatID.
@@ -1270,6 +1270,9 @@ func (b *Bot) handleAuthCommand(c telebot.Context) error {
 // handlePairCommand handles the /pair command (any user)
 func (b *Bot) handlePairCommand(c telebot.Context) error {
 	userID := c.Sender().ID
+	if !b.authManager.allowPairRequest(userID) {
+		return c.Send("❌ Too many /pair requests. Please try again later.")
+	}
 	username := c.Sender().Username
 	args := strings.TrimSpace(c.Message().Payload)
 
@@ -1317,67 +1320,6 @@ func (b *Bot) handleStandbyCommand(c telebot.Context) error {
 	}
 
 	return c.Send("✅ Bot in standby mode. Mention me or reply to my messages to talk.")
-}
-
-// SetupApprovalHandlers registers callback handlers for approval buttons
-func (b *Bot) SetupApprovalHandlers() {
-	// Handle approve button
-	b.api.Handle(telebot.OnCallback, func(c telebot.Context) error {
-		callback := c.Callback()
-		if callback == nil {
-			return nil
-		}
-
-		// Parse callback data: "approve|<requestID>" or "deny|<requestID>"
-		parts := strings.Split(callback.Data, "|")
-		if len(parts) != 2 {
-			return c.Respond(&telebot.CallbackResponse{Text: "Invalid callback data"})
-		}
-
-		action := parts[0]
-		requestID := parts[1]
-
-		approved := action == "approve"
-
-		// Handle the callback
-		if err := b.approvalManager.HandleCallback(requestID, approved); err != nil {
-			return c.Respond(&telebot.CallbackResponse{Text: "Request not found or expired"})
-		}
-
-		// Update message to show decision
-		var responseText string
-		if approved {
-			responseText = "✅ Command approved and executing..."
-		} else {
-			responseText = "❌ Command denied"
-		}
-
-		// Edit the message to remove buttons and show result
-		c.Edit(responseText)
-
-		return c.Respond(&telebot.CallbackResponse{})
-	})
-}
-
-// GetApprovalFunc returns a function that can be used by tools to request approval
-func (b *Bot) GetApprovalFunc(chatID int64) func(command string) (bool, error) {
-	return func(command string) (bool, error) {
-		// Check if command is dangerous
-		if !b.approvalManager.IsDangerous(command) {
-			return true, nil // Safe command, auto-approve
-		}
-
-		// Request user approval for dangerous command
-		resultCh, _ := b.approvalManager.RequestApproval(chatID, command)
-
-		// Wait for approval with timeout
-		select {
-		case approved := <-resultCh:
-			return approved, nil
-		case <-time.After(65 * time.Second):
-			return false, fmt.Errorf("approval timeout")
-		}
-	}
 }
 
 // takeAckHandle retrieves and removes the pending lifecycle placeholder for chatID.

@@ -9,7 +9,7 @@ import (
 func TestDialWS_TimeoutOnUnreachable(t *testing.T) {
 	// Dial a port where nothing is listening — should fail within ~5s.
 	start := time.Now()
-	_, err := dialWS("127.0.0.1:19999")
+	_, err := dialWS("127.0.0.1:19999", "")
 	elapsed := time.Since(start)
 
 	if err == nil {

@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"ok-gobot/internal/ai"
@@ -165,7 +166,8 @@ func (s *SSHTool) Execute(ctx context.Context, args ...string) (string, error) {
 // LocalCommand executes local shell commands
 type LocalCommand struct {
 	WorkDir      string
-	ApprovalFunc func(command string) (bool, error)
+	ApprovalFunc func(ctx context.Context, chatID int64, command string) (bool, error)
+	boundChatID  int64
 }
 
 func (l *LocalCommand) Name() string {
@@ -175,6 +177,14 @@ func (l *LocalCommand) Name() string {
 func (l *LocalCommand) Description() string {
 	return "Execute local shell commands"
 }
+
+func (l *LocalCommand) BindChat(_ MediaSender, chatID int64) Tool {
+	bound := *l
+	bound.boundChatID = chatID
+	return &bound
+}
+
+func (l *LocalCommand) OwnsTimeout() bool { return true }
 
 func (l *LocalCommand) Execute(ctx context.Context, args ...string) (string, error) {
 	if len(args) == 0 {
@@ -189,7 +199,7 @@ func (l *LocalCommand) Execute(ctx context.Context, args ...string) (string, err
 		return "", fmt.Errorf("local command approval is not configured")
 	}
 
-	approved, err := l.ApprovalFunc(command)
+	approved, err := l.ApprovalFunc(ctx, l.boundChatID, command)
 	if err != nil {
 		return "", fmt.Errorf("approval check failed: %w", err)
 	}
@@ -197,14 +207,32 @@ func (l *LocalCommand) Execute(ctx context.Context, args ...string) (string, err
 		return "Command denied by user", nil
 	}
 
-	// Use bash -c for complex commands
+	return l.run(ctx, command, 60*time.Second)
+}
+
+func (l *LocalCommand) run(ctx context.Context, command string, timeout time.Duration) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
 	cmd := exec.CommandContext(ctx, "bash", "-c", command)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		if err == syscall.ESRCH {
+			return os.ErrProcessDone
+		}
+		return err
+	}
+	cmd.WaitDelay = time.Second
 
 	if l.WorkDir != "" {
 		cmd.Dir = l.WorkDir
 	}
 
 	output, err := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		return string(output), fmt.Errorf("local command interrupted: %w", ctx.Err())
+	}
 	return string(output), err
 }
 
@@ -612,9 +640,7 @@ func LoadFromConfigWithOptions(basePath string, cfg *ToolsConfig) (*Registry, er
 	// Always register local command
 	registry.Register(&LocalCommand{})
 
-	// Register the exec tool (deny-by-default host shell). Its approval gate
-	// and audit sink are wired by the runtime (see bot.wireExecTool); until
-	// then non-allowlisted commands fail closed.
+	// Register the exec tool. The runtime wires its audit sink and snapshotter.
 	execHome, _ := os.UserHomeDir()
 	registry.Register(NewExecTool(execHome))
 

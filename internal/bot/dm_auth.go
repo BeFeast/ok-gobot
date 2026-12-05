@@ -2,6 +2,8 @@ package bot
 
 import (
 	"encoding/json"
+	"fmt"
+	"strings"
 	"time"
 
 	"gopkg.in/telebot.v4"
@@ -10,6 +12,28 @@ import (
 )
 
 const unauthorizedDMMessage = "🔒 Not authorized. Please contact the bot administrator."
+
+func unauthorizedDMReply(userID int64) string {
+	return fmt.Sprintf("%s Your Telegram user ID: %d", unauthorizedDMMessage, userID)
+}
+
+// unauthorizedReply is the denial text for a chat: the sender's own ID only in
+// a private chat, so a refused command in a group does not post a member's
+// numeric ID to everyone there.
+func unauthorizedReply(chat *telebot.Chat, userID int64) string {
+	if chat != nil && chat.Type == telebot.ChatPrivate {
+		return unauthorizedDMReply(userID)
+	}
+	return unauthorizedDMMessage
+}
+
+// isPairCommand reports whether text is the /pair command itself (optionally
+// addressed as /pair@botname), not any text that merely starts with "/pair".
+func isPairCommand(text string) bool {
+	cmd, _, _ := strings.Cut(strings.TrimSpace(text), " ")
+	cmd, _, _ = strings.Cut(cmd, "@")
+	return cmd == "/pair"
+}
 
 // DenyAuditEntry is a structured record emitted for every unauthorized access
 // attempt. It is serialised to JSON on a single log line for easy ingestion by
@@ -38,14 +62,21 @@ func logDeniedAccess(senderID int64, username string, chatID int64, chatType str
 	logger.Warnf("[AUDIT] deny %s", data)
 }
 
+// denyUnauthorizedDirectMessage reports (and audits) a message whose sender
+// may not use the bot. Private chats check the sender alone; groups use the
+// same CheckAccess as plain text, so a slash command from a sender who is not
+// allowed is refused in a group too.
 func (b *Bot) denyUnauthorizedDirectMessage(msg *telebot.Message) bool {
 	if msg == nil || msg.Chat == nil || msg.Sender == nil {
 		return false
 	}
-	if msg.Chat.Type != telebot.ChatPrivate {
-		return false
+	var allowed bool
+	if msg.Chat.Type == telebot.ChatPrivate {
+		allowed = b.authManager.CheckDirectMessageAccess(msg.Sender.ID)
+	} else {
+		allowed = b.authManager.CheckAccess(msg.Sender.ID, msg.Chat.ID)
 	}
-	if b.authManager.CheckDirectMessageAccess(msg.Sender.ID) {
+	if allowed {
 		return false
 	}
 
@@ -56,7 +87,7 @@ func (b *Bot) denyUnauthorizedDirectMessage(msg *telebot.Message) bool {
 func (b *Bot) guardUnauthorizedDM(allowUnauthorizedDM bool, handler telebot.HandlerFunc) telebot.HandlerFunc {
 	return func(c telebot.Context) error {
 		if !allowUnauthorizedDM && b.denyUnauthorizedDirectMessage(c.Message()) {
-			return c.Send(unauthorizedDMMessage)
+			return c.Send(unauthorizedReply(c.Chat(), c.Sender().ID))
 		}
 		return handler(c)
 	}

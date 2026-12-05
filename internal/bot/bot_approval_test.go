@@ -1,9 +1,19 @@
 package bot
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
+	"time"
 
+	"gopkg.in/telebot.v4"
+
+	"ok-gobot/internal/ai"
 	"ok-gobot/internal/tools"
 )
 
@@ -22,23 +32,202 @@ func TestInitializeApprovalSystemWiresWrappedLocalCommand(t *testing.T) {
 		toolRegistry:    registry,
 		approvalManager: &ApprovalManager{},
 	}
-	b.setCurrentChatID(0)
 	b.InitializeApprovalSystem()
 
 	if local.ApprovalFunc == nil {
 		t.Fatal("InitializeApprovalSystem did not wire LocalCommand approval")
 	}
 
-	approved, err := local.ApprovalFunc("echo safe")
+	approved, err := local.ApprovalFunc(t.Context(), 0, "echo safe")
 	if err != nil || !approved {
 		t.Fatalf("safe command approval = %v, err = %v", approved, err)
 	}
 
-	approved, err = local.ApprovalFunc("rm -rf /tmp/approval-test")
+	approved, err = local.ApprovalFunc(t.Context(), 0, "git add .")
 	if err == nil || !strings.Contains(err.Error(), "no chat context") {
 		t.Fatalf("dangerous command error = %v, want no-chat-context rejection", err)
 	}
 	if approved {
 		t.Fatal("dangerous command was approved without chat context")
 	}
+}
+
+func TestLocalApprovalFromAnotherGoroutine(t *testing.T) {
+	tg := newFakeTelegramAPI(t)
+	local := &tools.LocalCommand{}
+	testBot, _ := newHubTestBot(t, tg, &approvalAIClient{}, local)
+	testBot.approvalManager = NewApprovalManager(testBot.api)
+	testBot.InitializeApprovalSystem()
+	ctx, cancel := context.WithCancel(context.WithValue(t.Context(), approvalRequesterKey{}, int64(71)))
+	defer cancel()
+	bound := local.BindChat(nil, 1019)
+	done := make(chan error, 1)
+	go func() {
+		_, err := bound.Execute(ctx, "git add .")
+		done <- err
+	}()
+	if prompt := tg.waitForText(t, "Command Approval Required", 3*time.Second); prompt.ChatID != 1019 {
+		t.Fatalf("prompt chat = %d, want 1019", prompt.ChatID)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("local error = %v, want context cancellation", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("local did not stop on cancellation")
+	}
+	if pending := testBot.approvalManager.Pending(); len(pending) != 0 {
+		t.Fatal("cancelled request remained pending")
+	}
+}
+
+func TestLocalApprovalSendFailure(t *testing.T) {
+	tg := newFakeTelegramAPI(t)
+	tg.mu.Lock()
+	tg.approvalSendFailure = true
+	tg.mu.Unlock()
+	testBot, _ := newHubTestBot(t, tg, &approvalAIClient{}, &tools.LocalCommand{})
+	manager := NewApprovalManager(testBot.api)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	approved, err := manager.RequestApproval(ctx, 1019, 71, "echo '`'")
+	if approved || err == nil || !strings.Contains(err.Error(), "send approval prompt") {
+		t.Fatalf("approved = %v, error = %v, want prompt delivery failure", approved, err)
+	}
+	if pending := manager.Pending(); len(pending) != 0 {
+		t.Fatal("failed prompt remained pending")
+	}
+}
+
+func TestTelegramLocalApproval(t *testing.T) {
+	// Host-command tools such as local exist only for the operator (admin_id)
+	// in a private chat, so the requester of a local command is the admin.
+	const requesterID, strangerID = 71, 73
+	const adminID = requesterID
+	const requestText = "run the local tool"
+	const command = "printf '%s\\n' 'git add . `_*<>&' >> marker; printf '%s%s' ex ecuted"
+	for _, tc := range []struct {
+		name   string
+		button int
+		sender int64
+		delay  time.Duration
+		cancel bool
+		result string
+	}{
+		{name: "requester approves after generic timeout", sender: requesterID, delay: 25 * time.Second, result: "executed"},
+		{name: "admin denies", button: 1, sender: adminID, result: "Command denied by user"},
+		{name: "new message cancels approval", sender: requesterID, cancel: true, result: "Second message handled immediately."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tg := newFakeTelegramAPI(t)
+			workDir := t.TempDir()
+			aiClient := &approvalAIClient{request: requestText, command: command}
+			testBot, _ := newHubTestBot(t, tg, aiClient, &tools.LocalCommand{WorkDir: workDir})
+			testBot.adminID = adminID
+			testBot.approvalManager = NewApprovalManager(testBot.api)
+			testBot.InitializeApprovalSystem()
+			testBot.RegisterApprovalHandlers()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			testBot.api.Handle(telebot.OnText, func(c telebot.Context) error { return testBot.handleMessage(ctx, c) })
+			chat := &telebot.Chat{ID: 1019, Type: telebot.ChatPrivate}
+			send := func(id int, text string) {
+				testBot.api.ProcessUpdate(telebot.Update{Message: &telebot.Message{
+					ID: id, Sender: &telebot.User{ID: requesterID}, Chat: chat, Text: text,
+				}})
+			}
+			send(1, requestText)
+			prompt := tg.waitForText(t, "Command Approval Required", 3*time.Second)
+			if prompt.ChatID != chat.ID || prompt.ParseMode != "" || !strings.Contains(prompt.Text, command) {
+				t.Fatalf("expected plain prompt in originating chat, got %+v", prompt)
+			}
+			var markup telebot.ReplyMarkup
+			if err := json.Unmarshal([]byte(prompt.Markup), &markup); err != nil || len(markup.InlineKeyboard) != 1 || len(markup.InlineKeyboard[0]) != 2 {
+				t.Fatalf("invalid approval keyboard: %s (%v)", prompt.Markup, err)
+			}
+			buttons := markup.InlineKeyboard[0]
+			id := strings.TrimPrefix(buttons[0].Data, "\fapprove|")
+			if !regexp.MustCompile(`^[A-Z2-7]{26}$`).MatchString(id) || buttons[1].Data != "\fdeny|"+id {
+				t.Fatalf("unexpected callback data: %q, %q", buttons[0].Data, buttons[1].Data)
+			}
+			marker := filepath.Join(workDir, "marker")
+			press := func(queryID, data string, senderID int64, buttonChat *telebot.Chat, wantToast string) {
+				t.Helper()
+				testBot.api.ProcessUpdate(telebot.Update{Callback: &telebot.Callback{
+					ID: queryID, Sender: &telebot.User{ID: senderID}, Data: data,
+					Message: &telebot.Message{ID: prompt.MessageID, Chat: buttonChat},
+				}})
+				for _, req := range tg.snapshotRequests() {
+					if req.Method == "answerCallbackQuery" && req.CallbackID == queryID && req.Text == wantToast {
+						return
+					}
+				}
+				t.Fatalf("callback %q was not answered with %q", queryID, wantToast)
+			}
+			press("stranger", buttons[0].Data, strangerID, chat, errApprovalForbidden.Error())
+			press("other-chat", buttons[0].Data, requesterID, &telebot.Chat{ID: 1020}, errApprovalExpired.Error())
+			if pending := testBot.approvalManager.Pending(); len(pending) != 1 || pending[0].ID != id {
+				t.Fatal("unauthorized callback changed pending approval")
+			}
+			if _, err := os.Stat(marker); !os.IsNotExist(err) {
+				t.Fatalf("marker exists before approval: %v", err)
+			}
+			time.Sleep(tc.delay)
+			if tc.cancel {
+				send(2, "interrupt now")
+			} else {
+				press("decision", buttons[tc.button].Data, tc.sender, chat, "")
+			}
+			tg.waitForText(t, tc.result, 3*time.Second)
+			waitForInterruptBotIdle(t, testBot, chat.ID, 3*time.Second)
+			// An expired, cancelled, or already-resolved button cannot run the command again.
+			press("stale", buttons[0].Data, requesterID, chat, errApprovalExpired.Error())
+			if got, err := os.ReadFile(marker); !tc.cancel && tc.button == 0 {
+				if err != nil || string(got) != "git add . `_*<>&\n" {
+					t.Fatalf("expected command to run once, marker = %q, error = %v", got, err)
+				}
+			} else if !os.IsNotExist(err) {
+				t.Fatalf("unapproved command ran, marker = %q, error = %v", got, err)
+			}
+			promptCount := 0
+			for _, req := range tg.snapshotRequests() {
+				if req.Method == "sendMessage" && strings.Contains(req.Text, "Command Approval Required") {
+					promptCount++
+				}
+			}
+			if promptCount != 1 || len(testBot.approvalManager.Pending()) != 0 {
+				t.Fatalf("expected one delivered and resolved approval, got %d prompts", promptCount)
+			}
+		})
+	}
+}
+
+type approvalAIClient struct {
+	request string
+	command string
+}
+
+func (*approvalAIClient) Complete(context.Context, []ai.Message) (string, error) {
+	return "", errors.New("unexpected completion without tools")
+}
+
+func (c *approvalAIClient) CompleteWithTools(_ context.Context, messages []ai.ChatMessage, _ []ai.ToolDefinition) (*ai.ChatCompletionResponse, error) {
+	last := messages[len(messages)-1]
+	if last.Role == ai.RoleTool {
+		return aiTextResponse(last.Content), nil
+	}
+	if last.Content == c.request {
+		args, err := json.Marshal(map[string]string{"input": c.command})
+		if err != nil {
+			return nil, err
+		}
+		return aiToolCallResponse("local", string(args)), nil
+	}
+	if strings.Contains(last.Content, "Execute tool 'local'") {
+		return nil, errors.New("unexpected timeout subagent")
+	}
+	return aiTextResponse("Second message handled immediately."), nil
 }

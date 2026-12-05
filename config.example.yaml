@@ -53,9 +53,10 @@ ai:
 
 # Authentication configuration
 auth:
-  mode: "open"  # open, allowlist, or pairing
+  mode: "allowlist"  # allowlist, pairing, or open (requires allow_open: true)
+  allow_open: false
   allowed_users: []
-  admin_id: 0
+  admin_id: 0  # Set your Telegram user ID; a denied DM shows it.
 
 # HTTP API configuration
 api:
@@ -237,6 +238,7 @@ memory:
       extra_paths: []
   mcp:
     enabled: false       # Optional MCP server for cross-tool memory access
+    token: ""            # Required if enabled; set a strong bearer token
     host: "127.0.0.1"    # Local-only by default
     port: 9233
     endpoint: "/mcp"

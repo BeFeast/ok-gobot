@@ -4,9 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
-	"net/url"
 	"regexp"
 	"strings"
 	"time"
@@ -44,18 +42,8 @@ func (w *WebFetchTool) buildClient(ctx context.Context) *http.Client {
 			if len(via) >= 5 {
 				return fmt.Errorf("too many redirects")
 			}
-			// When a network policy is present, use CheckNetworkTarget for
-			// comprehensive validation (scheme, allowlist, private-IP) and
-			// consistent *ToolDenial error types. Otherwise, fall back to the
-			// basic SSRF check.
-			if policy != nil {
-				if denial := CheckNetworkTarget("web_fetch", req.URL.String(), policy); denial != nil {
-					return denial
-				}
-			} else {
-				if err := validateURL(req.URL.String()); err != nil {
-					return fmt.Errorf("redirect blocked (SSRF): %w", err)
-				}
+			if denial := checkNetworkTarget(req.Context(), "web_fetch", req.URL.String(), policy); denial != nil {
+				return denial
 			}
 			return nil
 		},
@@ -77,18 +65,8 @@ func (w *WebFetchTool) Execute(ctx context.Context, args ...string) (string, err
 
 	urlStr := args[0]
 
-	// Policy-aware URL check for callers that inject the policy directly into
-	// the context (e.g. redirect-chain tests) instead of going through the
-	// networkPolicyGuard wrapper. When the guard IS active this duplicates its
-	// pre-call check and is a harmless no-op — it is NOT a fallback.
-	if policy := NetworkPolicyFromContext(ctx); policy != nil {
-		if denial := CheckNetworkTarget("web_fetch", urlStr, policy); denial != nil {
-			return "", denial
-		}
-	} else {
-		if err := validateURL(urlStr); err != nil {
-			return "", err
-		}
+	if denial := checkNetworkTarget(ctx, "web_fetch", urlStr, NetworkPolicyFromContext(ctx)); denial != nil {
+		return "", denial
 	}
 
 	// Build per-request client so redirect checks can access the policy from ctx.
@@ -159,97 +137,10 @@ func (w *WebFetchTool) Execute(ctx context.Context, args ...string) (string, err
 	return result, nil
 }
 
-// isPrivateIP checks if an IP address is private/internal
-func isPrivateIP(ip net.IP) bool {
-	// Check for loopback addresses
-	if ip.IsLoopback() {
-		return true
-	}
-
-	// Check for link-local addresses
-	if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
-		return true
-	}
-
-	// Normalize to IPv4 if it's an IPv4-mapped IPv6 address
-	if ip4 := ip.To4(); ip4 != nil {
-		ip = ip4
-	}
-
-	// Check for private IPv4 ranges
-	privateIPv4Ranges := []string{
-		"10.0.0.0/8",
-		"172.16.0.0/12",
-		"192.168.0.0/16",
-		"127.0.0.0/8",
-		"0.0.0.0/8",
-		"169.254.0.0/16", // link-local
-	}
-
-	for _, cidr := range privateIPv4Ranges {
-		_, subnet, _ := net.ParseCIDR(cidr)
-		if subnet != nil && subnet.Contains(ip) {
-			return true
-		}
-	}
-
-	// Check for private IPv6 ranges (only if it's actually IPv6)
-	if len(ip) == net.IPv6len {
-		privateIPv6Ranges := []string{
-			"::1/128",   // loopback
-			"fe80::/10", // link-local
-			"fc00::/7",  // unique local address
-			"ff00::/8",  // multicast
-		}
-
-		for _, cidr := range privateIPv6Ranges {
-			_, subnet, _ := net.ParseCIDR(cidr)
-			if subnet != nil && subnet.Contains(ip) {
-				return true
-			}
-		}
-	}
-
-	return false
-}
-
-// validateURL validates a URL and checks for SSRF vulnerabilities
 func validateURL(rawURL string) error {
-	// Parse URL
-	parsedURL, err := url.Parse(rawURL)
-	if err != nil {
-		return fmt.Errorf("invalid URL: %w", err)
+	if denial := CheckNetworkTarget("web_fetch", rawURL, nil); denial != nil {
+		return denial
 	}
-
-	// Only allow http/https
-	if parsedURL.Scheme != "http" && parsedURL.Scheme != "https" {
-		return fmt.Errorf("only http/https URLs are supported")
-	}
-
-	// Extract hostname
-	hostname := parsedURL.Hostname()
-	if hostname == "" {
-		return fmt.Errorf("invalid URL: missing hostname")
-	}
-
-	// Block localhost variations
-	if hostname == "localhost" || hostname == "0.0.0.0" {
-		return fmt.Errorf("requests to localhost are not allowed")
-	}
-
-	// Resolve hostname to IP addresses
-	ips, err := net.LookupIP(hostname)
-	if err != nil {
-		return fmt.Errorf("failed to resolve hostname: %w", err)
-	}
-
-	// Check each resolved IP
-	for _, ip := range ips {
-		if isPrivateIP(ip) {
-			return fmt.Errorf("requests to private IP addresses are not allowed: %s", ip.String())
-		}
-	}
-
 	return nil
 }
 

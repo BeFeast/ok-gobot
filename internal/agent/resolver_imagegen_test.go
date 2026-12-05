@@ -26,7 +26,7 @@ func TestBuildToolRegistry_ImageGenReboundWithChatDelivery(t *testing.T) {
 		MediaSender:  &resolverMediaSender{},
 	}
 
-	reg := resolver.buildToolRegistry(42, &AgentProfile{}, false, nil)
+	reg := resolver.buildToolRegistry(42, &AgentProfile{}, false, nil, true)
 
 	got, ok := reg.Get("image_gen")
 	if !ok {
@@ -59,7 +59,7 @@ func TestBuildToolRegistry_ImageGenKeptUnboundWithoutSenderOrChat(t *testing.T) 
 			base.Register(baseTool)
 			tc.resolver.ToolRegistry = base
 
-			reg := tc.resolver.buildToolRegistry(tc.chatID, &AgentProfile{}, false, nil)
+			reg := tc.resolver.buildToolRegistry(tc.chatID, &AgentProfile{}, false, nil, true)
 
 			got, ok := reg.Get("image_gen")
 			if !ok {
@@ -84,7 +84,7 @@ func TestBuildToolRegistry_ImageGenRespectsProfileAllowlist(t *testing.T) {
 	}
 	profile := &AgentProfile{AllowedTools: []string{"file"}}
 
-	reg := resolver.buildToolRegistry(42, profile, false, nil)
+	reg := resolver.buildToolRegistry(42, profile, false, nil, true)
 
 	if _, ok := reg.Get("image_gen"); ok {
 		t.Fatal("image_gen must not be re-injected past the profile allowlist")

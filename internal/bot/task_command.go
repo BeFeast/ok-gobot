@@ -164,6 +164,7 @@ func (b *Bot) handleTaskCommand(c telebot.Context) error {
 	chat := c.Chat()
 
 	req.Model = model
+	req.ExecAllowed = b.operatorPrivateChat(senderIDFromMessage(c.Message()), string(chat.Type))
 	b.startTaskRun(chat, chatID, req, taskCommandNotifications, nil)
 
 	return nil

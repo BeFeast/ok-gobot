@@ -105,17 +105,20 @@ type fakeTelegramAPI struct {
 	requests             []telegramRequest
 	nextMessageID        int
 	markdownSendFailures int
+	approvalSendFailure  bool
 	updates              chan struct{}
 }
 
 type telegramRequest struct {
-	Method    string
-	Text      string
-	ParseMode string
-	Action    string
-	ChatID    int64
-	MessageID int
-	Commands  string // raw JSON for setMyCommands
+	Method     string
+	Text       string
+	ParseMode  string
+	Action     string
+	ChatID     int64
+	MessageID  int
+	Commands   string // raw JSON for setMyCommands
+	Markup     string
+	CallbackID string
 }
 
 func newFakeTelegramAPI(t *testing.T) *fakeTelegramAPI {
@@ -161,12 +164,14 @@ func (f *fakeTelegramAPI) handle(w http.ResponseWriter, r *http.Request) {
 		text = rich.Markdown
 	}
 	req := telegramRequest{
-		Method:    method,
-		Text:      text,
-		ParseMode: payload["parse_mode"],
-		Action:    payload["action"],
-		ChatID:    parseInt64(payload["chat_id"]),
-		Commands:  payload["commands"],
+		Method:     method,
+		Text:       text,
+		ParseMode:  payload["parse_mode"],
+		Action:     payload["action"],
+		ChatID:     parseInt64(payload["chat_id"]),
+		Commands:   payload["commands"],
+		Markup:     payload["reply_markup"],
+		CallbackID: payload["callback_query_id"],
 	}
 	if payload["message_id"] != "" {
 		req.MessageID, _ = strconv.Atoi(payload["message_id"])
@@ -177,6 +182,7 @@ func (f *fakeTelegramAPI) handle(w http.ResponseWriter, r *http.Request) {
 	if shouldFail {
 		f.markdownSendFailures--
 	}
+	shouldFailApproval := f.approvalSendFailure && req.Method == "sendMessage" && strings.Contains(req.Text, "Command Approval Required")
 	switch req.Method {
 	case "sendMessage", "sendRichMessage":
 		f.nextMessageID++
@@ -196,6 +202,10 @@ func (f *fakeTelegramAPI) handle(w http.ResponseWriter, r *http.Request) {
 	}
 	if shouldFail {
 		writeTelegramError(w, http.StatusBadRequest, "Bad Request: can't parse entities")
+		return
+	}
+	if shouldFailApproval {
+		writeTelegramError(w, http.StatusBadRequest, "Bad Request: could not send prompt")
 		return
 	}
 
@@ -292,6 +302,16 @@ func parseInt64(raw string) int64 {
 }
 
 func newInterruptTestBot(t *testing.T, tg *fakeTelegramAPI) (*Bot, *storage.Store, *blockingTool) {
+	slow := &blockingTool{
+		name:     "slow_tool",
+		started:  make(chan struct{}),
+		canceled: make(chan struct{}),
+	}
+	testBot, store := newHubTestBot(t, tg, &interruptAIClient{toolName: slow.name}, slow)
+	return testBot, store, slow
+}
+
+func newHubTestBot(t *testing.T, tg *fakeTelegramAPI, aiClient ai.Client, tool tools.Tool) (*Bot, *storage.Store) {
 	t.Helper()
 
 	root := t.TempDir()
@@ -306,10 +326,11 @@ func newInterruptTestBot(t *testing.T, tg *fakeTelegramAPI) (*Bot, *storage.Stor
 	})
 
 	api, err := telebot.NewBot(telebot.Settings{
-		Token:   "TEST",
-		URL:     tg.server.URL,
-		Client:  tg.server.Client(),
-		Offline: true,
+		Token:       "TEST",
+		URL:         tg.server.URL,
+		Client:      tg.server.Client(),
+		Offline:     true,
+		Synchronous: true,
 	})
 	if err != nil {
 		t.Fatalf("telebot.NewBot() error = %v", err)
@@ -325,15 +346,9 @@ func newInterruptTestBot(t *testing.T, tg *fakeTelegramAPI) (*Bot, *storage.Stor
 		},
 	}
 
-	slow := &blockingTool{
-		name:     "slow_tool",
-		started:  make(chan struct{}),
-		canceled: make(chan struct{}),
-	}
 	registry := tools.NewRegistry()
-	registry.Register(slow)
+	registry.Register(tool)
 
-	aiClient := &interruptAIClient{toolName: slow.name}
 	resolver := &agent.RunResolver{
 		Store:              store,
 		DefaultPersonality: personality,
@@ -346,7 +361,7 @@ func newInterruptTestBot(t *testing.T, tg *fakeTelegramAPI) (*Bot, *storage.Stor
 		ToolRegistry: registry,
 	}
 
-	return &Bot{
+	testBot := &Bot{
 		api:          api,
 		store:        store,
 		ai:           aiClient,
@@ -357,7 +372,7 @@ func newInterruptTestBot(t *testing.T, tg *fakeTelegramAPI) (*Bot, *storage.Stor
 		memory:       agent.NewMemory(root),
 		authManager: &AuthManager{
 			store:        store,
-			config:       config.AuthConfig{Mode: "open"},
+			config:       config.AuthConfig{Mode: "open", AllowOpen: true},
 			pairingCodes: make(map[string]*PairingCode),
 		},
 		groupManager:   NewGroupManager(store, "active", "okgobot"),
@@ -368,7 +383,9 @@ func newInterruptTestBot(t *testing.T, tg *fakeTelegramAPI) (*Bot, *storage.Stor
 		mediaGroupBuf:  NewMediaGroupBuffer(),
 		queueManager:   NewQueueManager(),
 		ackManager:     NewAckHandleManager(),
-	}, store, slow
+	}
+	resolver.MediaSender = testBot
+	return testBot, store
 }
 
 type blockingTool struct {

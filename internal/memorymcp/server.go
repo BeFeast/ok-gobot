@@ -2,6 +2,7 @@ package memorymcp
 
 import (
 	"context"
+	"crypto/subtle"
 	"errors"
 	"fmt"
 	"net"
@@ -25,6 +26,7 @@ var markdownHeaderRegexp = regexp.MustCompile(`^(#{1,6})\s+(.+?)\s*$`)
 // Config configures the optional memory MCP server.
 type Config struct {
 	Enabled     bool
+	Token       string
 	Host        string
 	Port        int
 	Endpoint    string
@@ -103,9 +105,24 @@ func New(cfg Config, manager *memory.MemoryManager, dailyMemory *agent.Memory) *
 	), s.handleMemoryCapture)
 
 	s.mcpServer = mcpSrv
-	s.httpServer = mcpserver.NewStreamableHTTPServer(mcpSrv, mcpserver.WithEndpointPath(cfg.Endpoint))
+	mux := http.NewServeMux()
+	httpServer := &http.Server{Addr: s.Addr(), Handler: mux}
+	s.httpServer = mcpserver.NewStreamableHTTPServer(mcpSrv, mcpserver.WithEndpointPath(cfg.Endpoint), mcpserver.WithStreamableHTTPServer(httpServer))
+	mux.Handle(cfg.Endpoint, requireBearer(cfg.Token, s.httpServer))
 
 	return s
+}
+
+func requireBearer(token string, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		supplied, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if token == "" || !ok || subtle.ConstantTimeCompare([]byte(supplied), []byte(token)) != 1 {
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // Addr returns the server listen address.
@@ -122,6 +139,9 @@ func (s *Server) URL() string {
 func (s *Server) Start(ctx context.Context) error {
 	if s.httpServer == nil {
 		return fmt.Errorf("memory mcp server is not initialized")
+	}
+	if s.cfg.Token == "" {
+		return fmt.Errorf("memory.mcp.token is required")
 	}
 
 	go func() {
@@ -270,12 +290,17 @@ func (s *Server) handleMemoryCapture(_ context.Context, request mcp.CallToolRequ
 }
 
 func (s *Server) readMemoryFile(file, headerPath string) (string, string, error) {
-	resolvedPath, err := resolveWithinBase(s.basePath(), file)
+	base := s.basePath()
+	resolvedPath, err := resolveWithinBase(base, file)
 	if err != nil {
 		return "", "", err
 	}
-
-	contentBytes, err := os.ReadFile(resolvedPath)
+	root, relativePath, err := openMemoryRoot(base, resolvedPath)
+	if err != nil {
+		return "", "", err
+	}
+	defer root.Close()
+	contentBytes, err := root.ReadFile(relativePath)
 	if err != nil {
 		return "", "", err
 	}
@@ -307,12 +332,17 @@ func (s *Server) captureMemory(content, file string) (string, error) {
 		file = filepath.ToSlash(filepath.Join("memory", today+".md"))
 	}
 
-	resolvedPath, err := resolveWithinBase(s.basePath(), file)
+	base := s.basePath()
+	resolvedPath, err := resolveWithinBase(base, file)
 	if err != nil {
 		return "", err
 	}
-
-	if err := os.MkdirAll(filepath.Dir(resolvedPath), 0o755); err != nil {
+	root, relativePath, err := openMemoryRoot(base, resolvedPath)
+	if err != nil {
+		return "", err
+	}
+	defer root.Close()
+	if err := root.MkdirAll(filepath.Dir(relativePath), 0o755); err != nil {
 		return "", err
 	}
 
@@ -321,11 +351,11 @@ func (s *Server) captureMemory(content, file string) (string, error) {
 		prefix += "\n"
 	}
 
-	if existing, err := os.ReadFile(resolvedPath); err == nil && len(existing) > 0 && !strings.HasSuffix(string(existing), "\n") {
+	if existing, err := root.ReadFile(relativePath); err == nil && len(existing) > 0 && !strings.HasSuffix(string(existing), "\n") {
 		prefix = "\n" + prefix
 	}
 
-	f, err := os.OpenFile(resolvedPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	f, err := root.OpenFile(relativePath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
 	if err != nil {
 		return "", err
 	}
@@ -335,6 +365,19 @@ func (s *Server) captureMemory(content, file string) (string, error) {
 		return "", err
 	}
 	return resolvedPath, nil
+}
+
+func openMemoryRoot(base, path string) (*os.Root, string, error) {
+	absBase, err := filepath.Abs(base)
+	if err != nil {
+		return nil, "", err
+	}
+	relative, err := filepath.Rel(absBase, path)
+	if err != nil {
+		return nil, "", err
+	}
+	root, err := os.OpenRoot(absBase)
+	return root, relative, err
 }
 
 func (s *Server) basePath() string {
@@ -354,7 +397,10 @@ func resolveWithinBase(basePath, path string) (string, error) {
 		return "", fmt.Errorf("path is required")
 	}
 
-	cleanBase := filepath.Clean(basePath)
+	cleanBase, err := filepath.Abs(basePath)
+	if err != nil {
+		return "", err
+	}
 	var fullPath string
 	if filepath.IsAbs(path) {
 		fullPath = filepath.Clean(path)
@@ -362,8 +408,8 @@ func resolveWithinBase(basePath, path string) (string, error) {
 		fullPath = filepath.Join(cleanBase, filepath.Clean(path))
 	}
 
-	basePrefix := cleanBase + string(os.PathSeparator)
-	if fullPath != cleanBase && !strings.HasPrefix(fullPath, basePrefix) {
+	relative, err := filepath.Rel(cleanBase, fullPath)
+	if err != nil || !filepath.IsLocal(relative) {
 		return "", fmt.Errorf("path %q escapes memory base path %q", path, cleanBase)
 	}
 	return fullPath, nil

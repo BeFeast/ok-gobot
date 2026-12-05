@@ -17,6 +17,8 @@ type CronScheduler interface {
 	RemoveJob(jobID int64) error
 	ToggleJob(jobID int64, enabled bool) error
 	ListJobs() ([]storage.CronJob, error)
+	// ListAllJobs returns every stored job, paused ones included.
+	ListAllJobs() ([]storage.CronJob, error)
 	GetNextRun(jobID int64) (time.Time, error)
 }
 
@@ -24,14 +26,45 @@ type CronScheduler interface {
 type CronTool struct {
 	scheduler CronScheduler
 	chatID    int64 // Current chat context
+	// execJobs allows jobs of type exec, which run a shell command on every
+	// tick. Off by default: the run resolver turns it on only for the
+	// operator's runs whose profile keeps the shell capability.
+	execJobs bool
 }
 
-// NewCronTool creates a new cron tool
+// NewCronTool creates a new cron tool. It refuses jobs of type exec until
+// WithExecJobs(true) is applied.
 func NewCronTool(scheduler CronScheduler, chatID int64) *CronTool {
 	return &CronTool{
 		scheduler: scheduler,
 		chatID:    chatID,
 	}
+}
+
+// WithExecJobs returns a copy of the tool that accepts (true) or refuses
+// (false) jobs of type exec.
+func (c *CronTool) WithExecJobs(allowed bool) *CronTool {
+	cp := *c
+	cp.execJobs = allowed
+	return &cp
+}
+
+// ErrCronExecNotAllowed is returned for `cron add --type exec` in a run that
+// may not run host commands.
+var ErrCronExecNotAllowed = fmt.Errorf("cron jobs of type exec run shell commands and are available only to the bot operator in a private chat with a shell-enabled profile; schedule an llm job instead")
+
+// AsCronTool unwraps registry decorators until a CronTool is found.
+func AsCronTool(tool Tool) (*CronTool, bool) {
+	unwrapped := tool
+	for {
+		wrapped, ok := unwrapped.(interface{ Unwrap() Tool })
+		if !ok {
+			break
+		}
+		unwrapped = wrapped.Unwrap()
+	}
+	ct, ok := unwrapped.(*CronTool)
+	return ct, ok
 }
 
 func (c *CronTool) Name() string {
@@ -63,6 +96,11 @@ func (c *CronTool) GetSchema() map[string]interface{} {
 			"id": map[string]interface{}{
 				"type":        "string",
 				"description": "Job ID (for remove/toggle commands)",
+			},
+			"state": map[string]interface{}{
+				"type":        "string",
+				"description": "For toggle: 'off' pauses the job, 'on' resumes it. Omit to flip the current state",
+				"enum":        []string{"on", "off"},
 			},
 			"type": map[string]interface{}{
 				"type":        "string",
@@ -141,6 +179,10 @@ func (c *CronTool) addJob(args []string) (string, error) {
 		expression = "0 " + expression
 	}
 
+	if jobType == "exec" && !c.execJobs {
+		return "", ErrCronExecNotAllowed
+	}
+
 	if c.scheduler == nil {
 		return "", fmt.Errorf("scheduler not configured")
 	}
@@ -173,7 +215,7 @@ func (c *CronTool) listJobs() (string, error) {
 		return "", fmt.Errorf("scheduler not configured")
 	}
 
-	jobs, err := c.scheduler.ListJobs()
+	jobs, err := c.scheduler.ListAllJobs()
 	if err != nil {
 		return "", fmt.Errorf("failed to list jobs: %w", err)
 	}
@@ -200,7 +242,9 @@ func (c *CronTool) listJobs() (string, error) {
 		}
 
 		nextRun := "N/A"
-		if t, err := c.scheduler.GetNextRun(job.ID); err == nil {
+		if !job.Enabled {
+			nextRun = "paused"
+		} else if t, err := c.scheduler.GetNextRun(job.ID); err == nil {
 			nextRun = t.Format("2006-01-02 15:04")
 		}
 
@@ -230,11 +274,7 @@ func (c *CronTool) removeJob(args []string) (string, error) {
 		return "", fmt.Errorf("scheduler not configured")
 	}
 
-	jobs, err := c.scheduler.ListJobs()
-	if err != nil {
-		return "", fmt.Errorf("failed to list jobs: %w", err)
-	}
-	if err := c.verifyJobOwnership(jobID, jobs); err != nil {
+	if _, err := c.ownedJob(jobID); err != nil {
 		return "", err
 	}
 
@@ -255,26 +295,28 @@ func (c *CronTool) toggleJob(args []string) (string, error) {
 		return "", fmt.Errorf("invalid job ID: %s", args[0])
 	}
 
-	enabled := true
+	// nil = no state given: flip the current value.
+	var want *bool
 	if len(args) > 1 {
-		switch strings.ToLower(args[1]) {
-		case "off", "false", "0", "disable":
-			enabled = false
-		case "on", "true", "1", "enable":
-			enabled = true
+		v, err := parseToggleState(args[1])
+		if err != nil {
+			return "", err
 		}
+		want = &v
 	}
 
 	if c.scheduler == nil {
 		return "", fmt.Errorf("scheduler not configured")
 	}
 
-	jobs, err := c.scheduler.ListJobs()
+	job, err := c.ownedJob(jobID)
 	if err != nil {
-		return "", fmt.Errorf("failed to list jobs: %w", err)
-	}
-	if err := c.verifyJobOwnership(jobID, jobs); err != nil {
 		return "", err
+	}
+
+	enabled := !job.Enabled
+	if want != nil {
+		enabled = *want
 	}
 
 	if err := c.scheduler.ToggleJob(jobID, enabled); err != nil {
@@ -283,27 +325,42 @@ func (c *CronTool) toggleJob(args []string) (string, error) {
 
 	status := "enabled"
 	if !enabled {
-		status = "disabled"
+		status = "paused"
 	}
 
 	return fmt.Sprintf("✅ Job #%d %s", jobID, status), nil
 }
 
-// verifyJobOwnership checks that the job belongs to the current chat.
-// Accepts a pre-fetched jobs slice to avoid redundant DB queries.
-func (c *CronTool) verifyJobOwnership(jobID int64, jobs []storage.CronJob) error {
-	if c.chatID == 0 {
-		return nil // no chat context — allow (e.g. admin/TUI)
+// parseToggleState reads an on/off argument. Anything else is an error, so a
+// typo never silently enables a job.
+func parseToggleState(v string) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "off", "false", "0", "disable", "disabled", "pause", "paused":
+		return false, nil
+	case "on", "true", "1", "enable", "enabled", "resume":
+		return true, nil
+	}
+	return false, fmt.Errorf("invalid toggle state %q: use on or off", v)
+}
+
+// ownedJob looks the job up among all stored jobs, paused ones included, and
+// checks that it belongs to the current chat. A tool without a chat binding
+// (chatID 0, admin/TUI) may manage any job.
+func (c *CronTool) ownedJob(jobID int64) (storage.CronJob, error) {
+	jobs, err := c.scheduler.ListAllJobs()
+	if err != nil {
+		return storage.CronJob{}, fmt.Errorf("failed to list jobs: %w", err)
 	}
 	for _, job := range jobs {
-		if job.ID == jobID {
-			if job.ChatID != c.chatID {
-				return fmt.Errorf("job #%d does not belong to this chat", jobID)
-			}
-			return nil
+		if job.ID != jobID {
+			continue
 		}
+		if c.chatID != 0 && job.ChatID != c.chatID {
+			return storage.CronJob{}, fmt.Errorf("job #%d does not belong to this chat", jobID)
+		}
+		return job, nil
 	}
-	return fmt.Errorf("job #%d not found", jobID)
+	return storage.CronJob{}, fmt.Errorf("job #%d not found", jobID)
 }
 
 func (c *CronTool) help() string {
@@ -313,7 +370,7 @@ Commands:
   cron add <expression> <task>  - Create a new scheduled task
   cron list                     - List all scheduled tasks
   cron remove <job_id>          - Remove a task
-  cron toggle <job_id> [on|off] - Enable/disable a task
+  cron toggle <job_id> [on|off] - Resume/pause a task (no state: flip it)
 
 Cron Expression Format (5 fields):
   minute hour day-of-month month day-of-week
@@ -354,6 +411,11 @@ func (c *CronTool) ExecuteJSON(ctx context.Context, params map[string]string) (s
 			return "", fmt.Errorf("cron %s: 'id' is required", command)
 		}
 		args = append(args, id)
+		if command == "toggle" {
+			if state := firstNonEmpty(params["state"], params["enabled"]); state != "" {
+				args = append(args, state)
+			}
+		}
 	}
 	return c.Execute(ctx, args...)
 }

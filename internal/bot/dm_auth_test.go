@@ -67,7 +67,7 @@ func TestHandleMessage_DeniesUnauthorizedDirectMessageWithoutSideEffects(t *test
 		}
 	})
 
-	if len(ctx.sent) != 1 || ctx.sent[0] != unauthorizedDMMessage {
+	if len(ctx.sent) != 1 || !strings.Contains(ctx.sent[0], "Your Telegram user ID: 9001") {
 		t.Fatalf("unexpected responses: %#v", ctx.sent)
 	}
 
@@ -129,7 +129,7 @@ func TestGuardUnauthorizedDM_BlocksWrappedHandlerBeforeStateMutation(t *testing.
 	if called {
 		t.Fatal("expected wrapped handler not to be called")
 	}
-	if len(ctx.sent) != 1 || ctx.sent[0] != unauthorizedDMMessage {
+	if len(ctx.sent) != 1 || !strings.Contains(ctx.sent[0], "Your Telegram user ID: 9002") {
 		t.Fatalf("unexpected responses: %#v", ctx.sent)
 	}
 
@@ -331,7 +331,7 @@ func TestLogDeniedAccessNoPanic(t *testing.T) {
 // any database or allowlist lookup.
 func TestAuthManager_OpenMode(t *testing.T) {
 	am := &AuthManager{
-		config: config.AuthConfig{Mode: "open"},
+		config: config.AuthConfig{Mode: "open", AllowOpen: true},
 	}
 
 	if !am.CheckAccess(111, 222) {

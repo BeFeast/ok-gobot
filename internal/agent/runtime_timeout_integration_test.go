@@ -44,10 +44,11 @@ func TestRuntimeHub_ToolTimeoutAutoSpawnNotification(t *testing.T) {
 	hub := NewRuntimeHub(resolver)
 
 	events := hub.Submit(RunRequest{
-		SessionKey: "dm:999",
-		ChatID:     999,
-		Content:    "run long command",
-		Context:    context.Background(),
+		SessionKey:  "dm:999",
+		ChatID:      999,
+		Content:     "run long command",
+		Context:     context.Background(),
+		ExecAllowed: true, // the test drives the operator's `local` tool
 	})
 
 	var got *RunEvent
