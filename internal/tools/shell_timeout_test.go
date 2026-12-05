@@ -122,7 +122,7 @@ func TestFrontendVerifyStopsDevServerProcessGroup(t *testing.T) {
 }
 
 func approvedLocalCommand(dir string) *LocalCommand {
-	return &LocalCommand{WorkDir: dir, ApprovalFunc: func(string) (bool, error) { return true, nil }}
+	return &LocalCommand{WorkDir: dir, ApprovalFunc: func(context.Context, int64, string) (bool, error) { return true, nil }}
 }
 
 func shellChildPID(t *testing.T, dir string) int {
