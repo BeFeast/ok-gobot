@@ -244,9 +244,6 @@ func TestLiveStreamEditor_ScheduleEdit_TokenThreshold(t *testing.T) {
 
 func TestAckHandleAttachDetachEditor(t *testing.T) {
 	h := &AckHandle{}
-	if h.DetachEditor() != nil {
-		t.Fatal("expected nil editor before attach")
-	}
 	e := &LiveStreamEditor{}
 	h.AttachEditor(e)
 	if got := h.DetachEditor(); got != e {
@@ -254,6 +251,27 @@ func TestAckHandleAttachDetachEditor(t *testing.T) {
 	}
 	if h.DetachEditor() != nil {
 		t.Fatal("expected nil editor after detach (consume-once)")
+	}
+}
+
+// Detaching finalizes the placeholder: an editor that attaches afterwards
+// (a turn that finished before its live editor started) is stopped at once
+// and never becomes the handle's editor, so it cannot overwrite the final text.
+func TestAckHandleAttachAfterDetachStopsEditor(t *testing.T) {
+	h := &AckHandle{}
+	if h.DetachEditor() != nil {
+		t.Fatal("expected nil editor before attach")
+	}
+	late := &LiveStreamEditor{}
+	h.AttachEditor(late)
+	late.mu.Lock()
+	stopped := late.stopped
+	late.mu.Unlock()
+	if !stopped {
+		t.Fatal("editor attached after detach was not stopped")
+	}
+	if h.DetachEditor() != nil {
+		t.Fatal("editor attached after detach became the handle's editor")
 	}
 }
 
