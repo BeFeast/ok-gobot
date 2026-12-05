@@ -52,14 +52,12 @@ func (b *Bot) handleYouTubeKaraokeCommand(c telebot.Context) error {
 	timeout := cfg.Timeout + time.Minute
 	artifactRoots := append([]string(nil), b.artifactRoots...)
 	artifactRoots = append(artifactRoots, cfg.OutputDir)
-	js := runtime.NewJobService(b.store)
-	js.SetArtifactRoots(artifactRoots)
 
 	parentCtx := b.ctx
 	if parentCtx == nil {
 		parentCtx = context.Background()
 	}
-	job, err := js.StartDetached(parentCtx, runtime.JobSpec{
+	job, err := b.jobService.StartDetached(parentCtx, runtime.JobSpec{
 		Kind:               youtubeKaraokeKind,
 		Worker:             "native",
 		SessionKey:         sessionKey,

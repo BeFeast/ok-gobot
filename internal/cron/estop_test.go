@@ -81,6 +81,31 @@ func TestEstopSkipsExecFire(t *testing.T) {
 	}
 }
 
+func TestDurableFireRechecksEstopAfterScheduleGuard(t *testing.T) {
+	store := newTestStore(t)
+	t.Cleanup(func() { _ = store.Close() })
+	sched := NewScheduler(store, func(context.Context, storage.CronJob, *delegation.Job) error {
+		return fmt.Errorf("executor ran while estop was enabled")
+	})
+	sched.SetJobService(runtime.NewJobService(store))
+	reports := make(chan JobReport, 1)
+	sched.SetReportDeliverer(func(_ int64, report JobReport) { reports <- report })
+	if err := store.SetEmergencyStopEnabled(true); err != nil {
+		t.Fatal(err)
+	}
+	// Pass the schedule guard by hand to model a fire already dispatched as
+	// estop was engaged. No wall-clock cron tick is needed.
+	sched.fireDurable(storage.CronJob{ID: 1, Type: "llm", ChatID: 42}, time.Minute)
+	select {
+	case report := <-reports:
+		if report.Status != string(runtime.JobStatusCancelled) {
+			t.Fatalf("report = %+v, want cancellation", report)
+		}
+	case <-time.After(cronTestWait):
+		t.Fatal("timed out waiting for the durable job report")
+	}
+}
+
 func TestEstopSkipsLLMAndNativeFires(t *testing.T) {
 	store := newTestStore(t)
 	defer store.Close() //nolint:errcheck

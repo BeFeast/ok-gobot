@@ -210,8 +210,6 @@ func (b *Bot) startScribeAudioJob(c telebot.Context, dir, path, label string) er
 	}
 
 	timeout := cfg.Timeout + time.Minute
-	js := runtime.NewJobService(b.store)
-	js.SetArtifactRoots(append([]string(nil), b.artifactRoots...))
 	parentCtx := b.ctx
 	if parentCtx == nil {
 		parentCtx = context.Background()
@@ -219,7 +217,7 @@ func (b *Bot) startScribeAudioJob(c telebot.Context, dir, path, label string) er
 
 	transcripts := make(chan videosummary.Transcript, 1)
 	sourceLabel := fmt.Sprintf("telegram-forward %s from chat %d msg %d", label, chat.ID, msg.ID)
-	job, err := js.StartDetached(parentCtx, runtime.JobSpec{
+	job, err := b.jobService.StartDetached(parentCtx, runtime.JobSpec{
 		Kind:               scribeAudioKind,
 		Worker:             "native",
 		SessionKey:         string(sessionKey),
