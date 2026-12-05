@@ -96,7 +96,7 @@
           },
           "name": {
             "default": "",
-            "description": "Agent profile name used by /agent.",
+            "description": "Name of the configured agent profile.",
             "type": "string"
           },
           "soul_path": {

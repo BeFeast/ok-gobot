@@ -2,6 +2,11 @@
 
 ## Shell & File Tools
 
+The host-command tools (`local`, `exec`, `ssh`, `host_task`, `frontend_verify`)
+and cron `type: exec` jobs are restricted to `auth.admin_id` in its private
+Telegram chat. Workers inherit the parent run's permission, and tool and
+capability restrictions still apply.
+
 ### local
 Execute local shell commands. Commands matching the built-in danger substrings
 prompt in the originating Telegram chat. Only the requester or the configured bot
@@ -18,11 +23,21 @@ local <command>
 Dangerous patterns (require approval): `rm -rf`, `kill`, `shutdown`, `reboot`, `dd`, `mkfs`, `DROP TABLE`, `DELETE FROM`, `passwd`, `chmod 777`, etc.
 
 ### ssh
-Execute commands on remote hosts via SSH. Configured in `~/ok-gobot-soul/TOOLS.md`.
+Execute commands on remote hosts via SSH without per-command approval. Hosts
+are configured in the operator's `TOOLS.md`.
 
 ```
 ssh <command>
 ```
+
+### exec and host_task
+`host_task` delegates host work to a worker that can use `exec`. Neither tool
+prompts for per-command approval. `exec` reports `snapshot=readonly` for
+read-only calls. For changes it reports `snapshot=none` if no snapshotter ran,
+`snapshot=FAILED` if no backend captured a restore point, or the observed
+backend outcomes. Partial btrfs results list captured roots and their restore
+paths separately from failed roots. Not all changes are covered; a revert is
+not guaranteed.
 
 ### file
 Read and write files within the allowed directory. Path traversal protection enforced.

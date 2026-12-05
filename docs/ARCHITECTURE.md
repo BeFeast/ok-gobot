@@ -38,11 +38,14 @@ There is no content classifier. An answered message becomes a full agent turn
 and the model decides whether it needs tools. Explicit background work is
 requested with `/task`.
 
-A rules-first keyword router used to sit in front of this, splitting turns into
-reply / clarification / background job by scoring lead phrases and context
-terms. It was removed: the lexicon was English-only, so non-English requests
-could never score as work, and the classifier had to guess intent from a message
-the model had not read yet.
+On eligible interactive turns, if a tool is still running at the foreground wait
+limit, the runtime hands off the existing invocation and delivers its result
+later. It does not call the tool again or launch a second agent run. The tool's
+own deadline and cancellation still apply. This is separate from `/task`.
+
+`runtime.turn_timeout_seconds` bounds chat turns and detached runs such as
+`/btw`. Streaming models also have separate response-header and parsed-event
+idle timeouts under `ai`; SSE comments do not reset the idle timeout.
 
 **Files:** `internal/bot/chat_routing.go`, `internal/bot/groups.go`
 
@@ -142,18 +145,18 @@ route requests to configured models. Falls back to the default model.
 
 **Files:** `internal/ai/router.go`
 
-### 7.2 Reflection
+### 7.2 Reflection (Not Shipped)
 
-Tracks tool failures asynchronously. After repeated failures (threshold: 3), triggers
-analysis and suggests fixes based on error patterns.
+The experimental reflector can analyze repeated tool failures, but it is not
+attached to the live runtime and does not affect prompts or behavior.
 
 **Files:** `internal/agent/reflection.go`
 
-### 7.3 Self-Evolution
+### 7.3 Self-Evolution (Not Shipped)
 
-A-Evolve inspired cycle: Observe -> Analyze -> Evolve -> Gate -> Promote. Safety
-constraints include max 1 evolution/24h, human approval for large diffs, benchmark
-gating, and auto-rollback after production failures.
+When enabled, the experimental engine observes task metrics and can write
+analysis notes. It does not evaluate changes with a live model or change the
+prompts used at runtime.
 
 **Files:** `internal/evolution/engine.go`
 
@@ -964,7 +967,7 @@ single source of truth for configuration keys, types, defaults, and descriptions
           "name": {
             "type": "string",
             "default": "",
-            "description": "Agent profile name used by /agent."
+            "description": "Name of the configured agent profile."
           },
           "soul_path": {
             "type": "string",

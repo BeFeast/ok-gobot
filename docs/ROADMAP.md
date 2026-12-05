@@ -36,11 +36,11 @@ The original Phase 1-3 items are all shipped or substantially shipped. This sect
 
 ## Active Phases
 
-### Phase 4: Intelligence and Feedback Loops -- SHIPPED
+### Phase 4: Intelligence and Feedback Loops -- PARTIALLY SHIPPED
 
 10. **Multi-model routing by task type** -- SHIPPED. `[task:vision]`, `[task:coding]`, `[task:summarize]`, `[task:reasoning]` tags route to configured models. Fallback to default model.
-11. **Automatic reflection after tool failures** -- SHIPPED. Tracks repeated failures, triggers analysis after threshold, suggests fixes based on error patterns.
-12. **Self-evolution loop (A-Evolve inspired)** -- SHIPPED. Observe-Analyze-Evolve-Gate-Promote cycle with safety constraints: max 1 evolution/24h, human approval for >20% prompt diff, auto-rollback after 3 production failures.
+11. **Automatic reflection after tool failures** -- NOT SHIPPED. The experimental reflector is not wired into live runs.
+12. **Self-evolution loop (A-Evolve inspired)** -- NOT SHIPPED. The optional experiment records metrics and can write notes, but does not change live prompts or behavior.
 13. **Skill utility scoring and routing** -- SHIPPED. Skills tracked by utility score; skill router selects relevant skills per query.
 
 ### Phase 5: Hardened Autonomy -- IN PROGRESS
@@ -76,7 +76,6 @@ Documentation is treated as part of delivery from this revision on. This file, [
 
 These capabilities shipped outside the original Phase 1-3 plan:
 
-- **Rules-first chat routing** -- incoming turns classified as reply, clarify, or background job before execution.
 - **Agent lifecycle hooks** -- SessionStart, PreToolUse, PostToolUse, SessionEnd.
 - **Session fork/branch** -- fork a session to explore alternatives without losing the original.
 - **Voice/STT** -- Whisper API transcription for Telegram voice messages.
