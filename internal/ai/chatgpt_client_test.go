@@ -1,10 +1,12 @@
 package ai
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -24,6 +26,87 @@ const chatGPTIncrementalToolCallWithEmptyCompletedOutputEvent = `data: {"type":"
 	`data: {"type":"response.function_call_arguments.done","output_index":0,"item_id":"fc_test","arguments":"{\"query\":\"Netanya weather\"}"}` + "\n\n" +
 	`data: {"type":"response.output_item.done","output_index":0,"item":{"id":"fc_test","type":"function_call","status":"completed","call_id":"call_test","name":"web_search","arguments":"{\"query\":\"Netanya weather\"}"}}` + "\n\n" +
 	`data: {"type":"response.completed","response":{"id":"resp_test","status":"completed","model":"gpt-test","output":[]}}` + "\n\ndata: [DONE]\n\n"
+
+func TestChatGPTRefusalText(t *testing.T) {
+	const refusal = "I can't provide that information."
+	const refusalDelta = `data: {"type":"response.refusal.delta","item_id":"msg_test","output_index":0,"content_index":1,"delta":"I can't provide that information."}` + "\n\n"
+	const textDelta = `data: {"type":"response.output_text.delta","item_id":"msg_test","output_index":0,"content_index":0,"delta":"Here is what I can share."}` + "\n\n"
+	const refusalOnly = `data: {"type":"response.completed","response":{"id":"resp_refusal","status":"completed","output":[{"id":"msg_test","type":"message","status":"completed","role":"assistant","content":[{"type":"refusal","refusal":"I can't provide that information."}]}]}}` + "\n\n"
+	const mixed = `data: {"type":"response.completed","response":{"id":"resp_mixed","status":"completed","output":[{"id":"msg_test","type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":"Here is what I can share."},{"type":"refusal","refusal":"I can't provide that information."}]}]}}` + "\n\n"
+	const emptyOutput = `data: {"type":"response.completed","response":{"id":"resp_sparse","status":"completed","output":[]}}` + "\n\n"
+
+	for _, tt := range []struct {
+		name   string
+		stream string
+		want   string
+	}{
+		{"refusal only", refusalOnly, refusal},
+		{"mixed completed parts", mixed, "Here is what I can share.\n\n" + refusal},
+		{"streamed text with completed refusal", textDelta + mixed, "Here is what I can share.\n\n" + refusal},
+		{"streamed text and refusal echoed at completion", textDelta + refusalDelta + mixed, "Here is what I can share.\n\n" + refusal},
+		{"streamed refusal with sparse completion", textDelta + refusalDelta + emptyOutput, "Here is what I can share.\n\n" + refusal},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			client := newChatGPTSSETestClient(t, tt.stream)
+			ctx := context.Background()
+			messages := []Message{{Role: RoleUser, Content: "example"}}
+			chatMessages := []ChatMessage{{Role: RoleUser, Content: "example"}}
+
+			if text, err := client.Complete(ctx, messages); err != nil || text != tt.want {
+				t.Fatalf("Complete = (%q, %v), want %q", text, err, tt.want)
+			}
+			response, err := client.CompleteWithTools(ctx, chatMessages, nil)
+			if err != nil {
+				t.Fatalf("CompleteWithTools: %v", err)
+			}
+			if got := response.Choices[0]; got.Message.Content != tt.want || got.FinishReason != "stop" {
+				t.Fatalf("CompleteWithTools = (%q, %q), want (%q, stop)", got.Message.Content, got.FinishReason, tt.want)
+			}
+			text, reason, err := drainChatGPTStream(client.CompleteStream(ctx, messages))
+			if err != nil || text != tt.want || reason != "stop" {
+				t.Fatalf("CompleteStream = (%q, %q, %v), want (%q, stop, nil)", text, reason, err, tt.want)
+			}
+			text, reason, err = drainChatGPTStream(client.CompleteStreamWithTools(ctx, chatMessages, nil))
+			if err != nil || text != tt.want || reason != "stop" {
+				t.Fatalf("CompleteStreamWithTools = (%q, %q, %v), want (%q, stop, nil)", text, reason, err, tt.want)
+			}
+		})
+	}
+}
+
+func TestChatGPTEmptyCompletionNoticeAndMetadata(t *testing.T) {
+	var logs bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(previous) })
+
+	const stream = `data: {"type":"response.output_text.delta","output_index":1,"content_index":0,"delta":"  "}` + "\n\n" +
+		`data: {"type":"response.completed","response":{"id":"resp_empty","status":"completed","output":[{"type":"reasoning","summary":[{"type":"summary_text","text":"private reasoning fixture"}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"  "}]}]}}` + "\n\n"
+	client := newChatGPTSSETestClient(t, stream)
+	ctx := context.Background()
+	messages := []Message{{Role: RoleUser, Content: "example"}}
+	chatMessages := []ChatMessage{{Role: RoleUser, Content: "example"}}
+
+	const notice = "The model completed without returning any text. Please retry."
+	if text, err := client.Complete(ctx, messages); err != nil || text != notice {
+		t.Fatalf("Complete = (%q, %v), want the empty-output notice", text, err)
+	}
+	text, reason, err := drainChatGPTStream(client.CompleteStream(ctx, messages))
+	if err != nil || text != notice || reason != "stop" {
+		t.Fatalf("CompleteStream = (%q, %q, %v), want the empty-output notice", text, reason, err)
+	}
+	if _, err := client.CompleteWithTools(ctx, chatMessages, nil); !errors.Is(err, ErrChatGPTNoUsableOutput) {
+		t.Fatalf("CompleteWithTools error = %v, want ErrChatGPTNoUsableOutput", err)
+	}
+	text, _, err = drainChatGPTStream(client.CompleteStreamWithTools(ctx, chatMessages, nil))
+	if text != "" || !errors.Is(err, ErrChatGPTNoUsableOutput) {
+		t.Fatalf("CompleteStreamWithTools = (%q, %v), want an empty stream and ErrChatGPTNoUsableOutput", text, err)
+	}
+	log.SetOutput(previous)
+	if got := logs.String(); strings.Count(got, `response_id="resp_empty" finish_reason="stop"`) != 4 || strings.Contains(got, "private reasoning fixture") {
+		t.Fatalf("expected metadata for all four paths without response content, got %q", got)
+	}
+}
 
 func TestChatGPTCompletedOnlyTextIsNotDropped(t *testing.T) {
 	client := newChatGPTSSETestClient(t, chatGPTCompletedOnlyTextEvent)
@@ -391,6 +474,17 @@ func TestChatGPTCompleteStreamSurfacesTerminalEvents(t *testing.T) {
 	_, _, err := drainChatGPTStream(client.CompleteStream(context.Background(), []Message{{Role: RoleUser, Content: "weather"}}))
 	if err == nil || !strings.Contains(err.Error(), "response failed: server_error: upstream failed") {
 		t.Fatalf("stream error = %v", err)
+	}
+}
+
+func TestChatGPTCompletedEventDoesNotMaskIncompleteStatus(t *testing.T) {
+	const stream = `data: {"type":"response.completed","response":{"id":"resp_incomplete","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[]}}` + "\n\n"
+	client := newChatGPTSSETestClient(t, stream)
+	ctx := context.Background()
+	chunks := client.CompleteStreamWithTools(ctx, []ChatMessage{{Role: RoleUser, Content: "example"}}, nil)
+	text, reason, err := drainChatGPTStream(chunks)
+	if text != "" || reason == "stop" || err == nil || !strings.Contains(err.Error(), "max_output_tokens") {
+		t.Fatalf("stream = (%q, %q, %v), want incomplete response error", text, reason, err)
 	}
 }
 

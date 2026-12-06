@@ -2,7 +2,11 @@ package agent
 
 import (
 	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"ok-gobot/internal/ai"
@@ -67,6 +71,61 @@ func emptyFinalTestAgent(t *testing.T, client ai.Client, toolOutput string) *Too
 		schema: map[string]interface{}{"type": "object", "properties": map[string]interface{}{}},
 	})
 	return NewToolCallingAgent(client, registry, &Personality{Files: map[string]string{"IDENTITY.md": "Test Bot"}})
+}
+
+func TestChatGPTCompletionReachesTheAgentReply(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		event    string
+		want     string
+		fallback bool
+	}{
+		{
+			name:  "refusal",
+			event: `{"type":"response.completed","response":{"id":"resp_refusal","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"refusal","refusal":"I can't provide that information."}]}]}}`,
+			want:  "I can't provide that information.",
+		},
+		{
+			name:     "empty",
+			event:    `{"type":"response.completed","response":{"id":"resp_empty","status":"completed","output":[]}}`,
+			want:     "⚠️ I couldn't generate a response (empty model output). Please retry.",
+			fallback: true,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, mode := range []string{"streaming", "buffered"} {
+				t.Run(mode, func(t *testing.T) {
+					var calls atomic.Int32
+					server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+						calls.Add(1)
+						w.Header().Set("Content-Type", "text/event-stream")
+						_, _ = fmt.Fprintf(w, "data: %s\n\n", tt.event)
+					}))
+					t.Cleanup(server.Close)
+					client := ai.NewChatGPTClient(ai.ProviderConfig{
+						Name:    "chatgpt",
+						BaseURL: server.URL,
+						Model:   "test-model",
+						APIKey:  "static-test-key",
+					})
+					agent := emptyFinalTestAgent(t, client, "")
+					if mode == "streaming" {
+						agent.SetDeltaCallback(func(string) {})
+					}
+					response, err := agent.ProcessRequest(context.Background(), "example", "")
+					if err != nil {
+						t.Fatalf("ProcessRequest: %v", err)
+					}
+					if response.Message != tt.want || response.IsFallback != tt.fallback {
+						t.Fatalf("reply = (%q, fallback=%v), want (%q, fallback=%v)", response.Message, response.IsFallback, tt.want, tt.fallback)
+					}
+					if got := calls.Load(); got != 1 {
+						t.Fatalf("model requests = %d, want 1", got)
+					}
+				})
+			}
+		})
+	}
 }
 
 // An empty final turn on top of finished tool work used to end the run. Asking
