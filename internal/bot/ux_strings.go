@@ -33,6 +33,7 @@ const (
 	silentReplyDetail          = "Completed with no direct reply."
 	genericFailureDetail       = "Sorry, I encountered an error processing your request."
 	replyDeliveredDetail       = "Reply sent."
+	replyDeliveryQueuedDetail  = "The reply is saved. I’ll retry delivery."
 	replyDeliveryFailureDetail = "The reply could not be delivered completely. Please try again."
 	// fallbackStatusDetail marks a run that finished without the model ever
 	// producing an answer. Reporting those as "✅ Done" told the user the exact

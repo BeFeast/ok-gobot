@@ -101,6 +101,11 @@ func (b *Bot) drainOutbox() {
 		if !won {
 			continue // someone else is already sending this one
 		}
+		if msg.Origin == interactiveReplyOutboxOrigin {
+			msg.Attempts++
+			b.deliverInteractiveOutbox(msg, nil)
+			continue
+		}
 
 		// A redelivered answer may be a duplicate of one that did arrive: the
 		// process can die after Telegram accepted the message but before the

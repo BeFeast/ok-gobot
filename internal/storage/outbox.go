@@ -5,7 +5,7 @@ import (
 	"fmt"
 )
 
-// Durable delivery for background results.
+// Durable delivery for completed replies.
 //
 // Before this existed, a finished background answer lived only in a local
 // variable in the goroutine that produced it: if the send failed, or the
@@ -37,7 +37,7 @@ type OutboxMessage struct {
 // The row lands in 'pending': nobody is sending it yet, so the retry loop is
 // free to claim it.
 func (s *Store) EnqueueOutbox(chatID int64, text, origin string) (int64, error) {
-	return enqueueOutbox(s.db, chatID, text, origin, "pending")
+	return enqueueOutbox(s.db, chatID, text, origin, "pending", "")
 }
 
 // EnqueueOutboxSending commits a reply that the caller is about to send itself.
@@ -45,7 +45,12 @@ func (s *Store) EnqueueOutbox(chatID int64, text, origin string) (int64, error) 
 // the same text twice. The caller MUST finish with MarkOutboxDelivered or
 // RecordOutboxFailure; if it dies instead, ReclaimStaleOutbox recovers the row.
 func (s *Store) EnqueueOutboxSending(chatID int64, text, origin string) (int64, error) {
-	return enqueueOutbox(s.db, chatID, text, origin, "sending")
+	return s.EnqueueOutboxSendingWithMetadata(chatID, text, origin, "")
+}
+
+// EnqueueOutboxSendingWithMetadata also stores the delivery options for retries.
+func (s *Store) EnqueueOutboxSendingWithMetadata(chatID int64, text, origin, metadata string) (int64, error) {
+	return enqueueOutbox(s.db, chatID, text, origin, "sending", metadata)
 }
 
 // EnqueueSessionReplySending commits an assistant transcript entry and a
@@ -59,7 +64,7 @@ func (s *Store) EnqueueSessionReplySending(sessionKey string, chatID int64, text
 	if err := saveSessionMessageV2(tx, sessionKey, "assistant", text, ""); err != nil {
 		return 0, err
 	}
-	id, err := enqueueOutbox(tx, chatID, text, origin, "sending")
+	id, err := enqueueOutbox(tx, chatID, text, origin, "sending", "")
 	if err != nil {
 		return 0, err
 	}
@@ -69,15 +74,31 @@ func (s *Store) EnqueueSessionReplySending(sessionKey string, chatID int64, text
 	return id, nil
 }
 
-func enqueueOutbox(db sqlExecutor, chatID int64, text, origin, state string) (int64, error) {
+func enqueueOutbox(db sqlExecutor, chatID int64, text, origin, state, metadata string) (int64, error) {
 	res, err := db.Exec(`
-		INSERT INTO outbox (chat_id, text, origin, state, attempts)
-		VALUES (?, ?, ?, ?, CASE WHEN ? = 'sending' THEN 1 ELSE 0 END)
-	`, chatID, text, origin, state, state)
+		INSERT INTO outbox (chat_id, text, origin, state, attempts, delivery_metadata)
+		VALUES (?, ?, ?, ?, CASE WHEN ? = 'sending' THEN 1 ELSE 0 END, ?)
+	`, chatID, text, origin, state, state, metadata)
 	if err != nil {
 		return 0, err
 	}
 	return res.LastInsertId()
+}
+
+// CheckpointOutboxDelivery records progress within a claimed multipart reply.
+func (s *Store) CheckpointOutboxDelivery(id int64, metadata string) error {
+	res, err := s.db.Exec(`
+		UPDATE outbox SET delivery_metadata = ?, updated_at = CURRENT_TIMESTAMP
+		WHERE id = ? AND state = 'sending'
+	`, metadata, id)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err == nil && n != 1 {
+		return fmt.Errorf("outbox delivery %d is no longer claimed", id)
+	}
+	return err
 }
 
 // MarkOutboxDelivered records a successful send. Idempotent: re-marking an
@@ -88,16 +109,20 @@ func (s *Store) MarkOutboxDelivered(id int64, sentMessageID int64) error {
 		return err
 	}
 	defer tx.Rollback()
-	var bound int
-	if err = tx.QueryRow(`SELECT COUNT(*) FROM tessera_deliveries WHERE outbox_id=?`, id).Scan(&bound); err != nil {
-		return err
-	}
-	if bound > 0 && sentMessageID <= 0 {
-		return fmt.Errorf("Tessera delivery needs a known Telegram message ID")
-	}
+	// Start with a write so concurrent deliveries do not compete to upgrade
+	// a read transaction to SQLite's writer lock.
 	_, err = tx.Exec(`UPDATE outbox SET state='delivered',sent_message_id=?,last_error='',updated_at=CURRENT_TIMESTAMP WHERE id=? AND state!='delivered'`, sentMessageID, id)
 	if err != nil {
 		return err
+	}
+	if sentMessageID <= 0 {
+		var bound int
+		if err = tx.QueryRow(`SELECT COUNT(*) FROM tessera_deliveries WHERE outbox_id=?`, id).Scan(&bound); err != nil {
+			return err
+		}
+		if bound > 0 {
+			return fmt.Errorf("Tessera delivery needs a known Telegram message ID")
+		}
 	}
 	// Read the authoritative first ID; an idempotent second acknowledgement must
 	// not retarget a previously delivered reply binding.
