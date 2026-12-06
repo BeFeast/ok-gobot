@@ -31,6 +31,10 @@ func main() {
 func run(args []string) error {
 	// Resolve the command with Cobra before loading configuration or storage.
 	// A config-free lookup also handles invocations with flags before doctor.
+	// The Find error is ignored on purpose: Find still returns the root, and
+	// it fails for `help` and `completion`, which Cobra only adds during
+	// Execute, and for unknown commands, which Execute reports with
+	// suggestions. Both belong on the normal bootstrap path below.
 	requested, _, _ := cli.NewRootCommand(&config.Config{}, nil).Find(args)
 	var cmd *cobra.Command
 	// Doctor checks the primary config and opens storage as part of its own
