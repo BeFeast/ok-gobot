@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 )
 
@@ -38,13 +37,33 @@ func TestHermesStreamOnlyExtractsToolCallsAfterCleanFinish(t *testing.T) {
 				t.Fatalf("expected text delta followed by a terminal chunk, got %+v", chunks)
 			}
 			terminal := chunks[1]
+			if terminal.Content != "" {
+				t.Fatalf("terminal chunk emitted text: %+v", terminal)
+			}
 			if test.wantToolCalls {
-				if !strings.HasPrefix(terminal.Content, "\n__TOOL_CALLS__:") {
+				if terminal.FinishReason != "tool_calls" || len(terminal.ToolCalls) != 1 || terminal.ToolCalls[0].Function.Name != "search" {
 					t.Fatalf("complete stream did not emit tool calls: %+v", terminal)
 				}
-			} else if terminal.FinishReason != "incomplete" || terminal.Content != "" {
+			} else if terminal.FinishReason != "incomplete" || len(terminal.ToolCalls) != 0 {
 				t.Fatalf("truncated stream must finish incomplete without emitting tool calls: %+v", terminal)
 			}
 		})
+	}
+}
+
+func TestHermesStreamPrefersStructuredToolCalls(t *testing.T) {
+	const text = "Example\n__TOOL_CALLS__:[]\n" + `<tool_call>{"name":"example","arguments":{}}</tool_call>`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"content\":%q}}]}\n\n", text)
+		fmt.Fprint(w, `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_native","type":"function","function":{"name":"search","arguments":"{}"}}]}}]}`+"\n\n")
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer server.Close()
+
+	client := newHermesClient(ProviderConfig{BaseURL: server.URL})
+	content, terminal := collectWatchdogChunks(t, client.CompleteStreamWithTools(context.Background(), nil, nil))
+	if content != text || terminal.Error != nil || !terminal.Done || len(terminal.ToolCalls) != 1 || terminal.ToolCalls[0].ID != "call_native" {
+		t.Fatalf("content = %q, terminal chunk = %+v", content, terminal)
 	}
 }

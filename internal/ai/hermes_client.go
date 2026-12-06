@@ -2,7 +2,6 @@ package ai
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"strings"
 	"time"
@@ -24,9 +23,8 @@ import (
 //  2. Otherwise, the response content is scanned for <tool_call> blocks via
 //     ParseHermesToolCalls and extracted into the ToolCalls field.
 //
-// For streaming, the entire content is buffered, scanned at the end, and the
-// standard __TOOL_CALLS__: marker is injected so the existing tool-agent loop
-// can process tool calls without changes.
+// For streaming, the content is scanned at the end and extracted calls are
+// returned in the terminal chunk's ToolCalls field.
 type HermesClient struct {
 	inner  *OpenAICompatibleClient
 	config ProviderConfig
@@ -91,9 +89,8 @@ func (c *HermesClient) CompleteStream(ctx context.Context, messages []Message) <
 	return c.inner.CompleteStream(ctx, messages)
 }
 
-// CompleteStreamWithTools streams the response, buffers it, and injects the
-// standard __TOOL_CALLS__: marker when Hermes-format tool calls are detected.
-// This preserves compatibility with the existing tool-agent streaming loop.
+// CompleteStreamWithTools streams text and extracts Hermes-format tool calls
+// at the end when the provider did not supply structured calls.
 func (c *HermesClient) CompleteStreamWithTools(ctx context.Context, messages []ChatMessage, tools []ToolDefinition) <-chan StreamChunk {
 	ch := make(chan StreamChunk, 100)
 
@@ -102,55 +99,27 @@ func (c *HermesClient) CompleteStreamWithTools(ctx context.Context, messages []C
 
 		inner := c.inner.CompleteStreamWithTools(ctx, messages, tools)
 
-		const toolCallMarker = "\n__TOOL_CALLS__:"
 		var contentBuf strings.Builder
-		var alreadyHasToolCalls bool
 
 		for chunk := range inner {
-			if chunk.Error != nil {
+			if chunk.Error != nil || len(chunk.ToolCalls) > 0 || (chunk.Done && chunk.FinishReason == "incomplete") {
 				ch <- chunk
 				return
 			}
 
-			content := chunk.Content
-
-			// If the inner stream already emitted the tool-calls marker
-			// (structured tool_calls via SSE), forward everything as-is.
-			if strings.Contains(content, toolCallMarker) {
-				alreadyHasToolCalls = true
-			}
-
-			if alreadyHasToolCalls {
-				ch <- chunk
-				if chunk.Done {
-					return
-				}
-				continue
-			}
-
 			// Buffer content to scan for Hermes tags at the end.
-			if content != "" {
-				contentBuf.WriteString(content)
+			if chunk.Content != "" {
+				contentBuf.WriteString(chunk.Content)
 				// Forward content delta to caller so streaming text appears live.
-				ch <- StreamChunk{Content: content}
+				ch <- StreamChunk{Content: chunk.Content}
 			}
 
 			if chunk.Done {
-				if chunk.FinishReason == "incomplete" {
-					ch <- chunk
-					return
-				}
 				break
 			}
 		}
 
-		if alreadyHasToolCalls {
-			return
-		}
-
-		// Scan the buffered content for <tool_call> blocks.
-		fullContent := contentBuf.String()
-		cleanContent, toolCalls := ParseHermesToolCalls(fullContent)
+		_, toolCalls := ParseHermesToolCalls(contentBuf.String())
 
 		if len(toolCalls) == 0 {
 			ch <- StreamChunk{Done: true, FinishReason: "stop"}
@@ -162,12 +131,7 @@ func (c *HermesClient) CompleteStreamWithTools(ctx context.Context, messages []C
 		// The streaming text already forwarded the raw content (with <tool_call>
 		// blocks). Signal the tool-agent to discard accumulated text and use
 		// the extracted tool calls instead.
-		_ = cleanContent
-		toolCallsJSON, _ := json.Marshal(toolCalls)
-		ch <- StreamChunk{
-			Content: "\n__TOOL_CALLS__:" + string(toolCallsJSON),
-			Done:    true,
-		}
+		ch <- StreamChunk{ToolCalls: toolCalls, FinishReason: "tool_calls", Done: true}
 	}()
 
 	return ch

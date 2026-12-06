@@ -373,9 +373,8 @@ func (c *AnthropicClient) CompleteStreamWithTools(ctx context.Context, messages 
 				ordered = append(ordered, *tc)
 			}
 
-			toolCallsJSON, _ := json.Marshal(ordered)
 			ch <- StreamChunk{
-				Content:      "\n__TOOL_CALLS__:" + string(toolCallsJSON),
+				ToolCalls:    ordered,
 				FinishReason: "tool_calls",
 				Done:         true,
 			}
