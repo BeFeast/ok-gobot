@@ -215,7 +215,7 @@ func (b *Bot) sendRoleJobProofArtifact(chat *telebot.Chat, jobID string, info ar
 
 func (b *Bot) sendRoleJobAttachmentFallback(chat *telebot.Chat, jobID string, info artifactview.Info) {
 	msg := fmt.Sprintf("Proof image artifact #%d could not be attached. Use `/job %s` for durable artifact details.", info.ID, jobID)
-	if _, err := b.api.Send(chat, msg, &telebot.SendOptions{ParseMode: telebot.ModeMarkdown}); err != nil {
+	if _, err := sendLegacyMarkdownWithPlainFallback(b.api, chat, msg); err != nil {
 		log.Printf("[role] failed to send proof attachment fallback for job %s", jobID)
 	}
 }

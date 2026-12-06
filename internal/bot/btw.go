@@ -95,7 +95,7 @@ func (b *Bot) handleBtwCommand(c telebot.Context) error {
 		answer := strings.TrimSpace(result.Message)
 		if answer == "" || answer == "SILENT_REPLY" {
 			if ackMsg != nil {
-				b.api.Edit(ackMsg, "💬 _(no answer)_", &telebot.SendOptions{ParseMode: telebot.ModeMarkdown}) //nolint:errcheck
+				editLegacyMarkdownWithPlainFallback(b.api, ackMsg, "💬 _(no answer)_") //nolint:errcheck
 			}
 			return
 		}
@@ -103,16 +103,13 @@ func (b *Bot) handleBtwCommand(c telebot.Context) error {
 		// Edit the ack placeholder with the actual answer.
 		reply := fmt.Sprintf("💬 *Side query:* _%s_\n\n%s", escapeMarkdown(question), answer)
 		if ackMsg != nil {
-			if _, err := b.api.Edit(ackMsg, reply, &telebot.SendOptions{ParseMode: telebot.ModeMarkdown}); err != nil {
-				// Edit failed (e.g. message too old) — send a fresh message.
-				if _, err2 := b.api.Send(chat, reply, &telebot.SendOptions{ParseMode: telebot.ModeMarkdown}); err2 != nil {
-					log.Printf("[btw] failed to deliver answer for chat=%d: %v", chatID, err2)
-				}
+			if _, err := editLegacyMarkdownWithPlainFallback(b.api, ackMsg, reply); err == nil {
+				return
 			}
-		} else {
-			if _, err := b.api.Send(chat, reply, &telebot.SendOptions{ParseMode: telebot.ModeMarkdown}); err != nil {
-				log.Printf("[btw] failed to deliver answer for chat=%d: %v", chatID, err)
-			}
+		}
+		// Send a fresh message when the acknowledgment is missing or cannot be edited.
+		if _, err := sendLegacyMarkdownWithPlainFallback(b.api, chat, reply); err != nil {
+			log.Printf("[btw] failed to deliver answer for chat=%d: %v", chatID, err)
 		}
 	}()
 

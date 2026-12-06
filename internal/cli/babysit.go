@@ -436,33 +436,57 @@ func truncateStr(s string, maxLen int) string {
 
 // babysitNotifier sends Telegram messages when a token and chat ID are configured.
 type babysitNotifier struct {
-	token  string
+	url    string
 	chatID int64
 }
 
 func newBabysitNotifier(token string, chatID int64) *babysitNotifier {
-	return &babysitNotifier{token: token, chatID: chatID}
+	n := &babysitNotifier{chatID: chatID}
+	if token != "" {
+		n.url = fmt.Sprintf("https://api.telegram.org/bot%s/sendMessage", token)
+	}
+	return n
 }
 
 func (n *babysitNotifier) send(text string) {
-	if n.token == "" || n.chatID == 0 {
+	if n.url == "" || n.chatID == 0 {
 		return
 	}
-	payload := map[string]interface{}{
+	payload := map[string]any{
 		"chat_id":    n.chatID,
 		"text":       text,
 		"parse_mode": "Markdown",
 	}
+	if n.post(payload) {
+		delete(payload, "parse_mode")
+		n.post(payload)
+	}
+}
+
+// post reports whether Telegram rejected the Markdown entities before delivery.
+func (n *babysitNotifier) post(payload map[string]any) bool {
 	body, err := json.Marshal(payload)
 	if err != nil {
 		log.Printf("[babysit] telegram marshal error: %v", err)
-		return
+		return false
 	}
-	url := fmt.Sprintf("https://api.telegram.org/bot%s/sendMessage", n.token)
-	resp, err := http.Post(url, "application/json", bytes.NewReader(body)) //nolint:noctx
+	resp, err := http.Post(n.url, "application/json", bytes.NewReader(body)) //nolint:noctx
 	if err != nil {
-		log.Printf("[babysit] telegram send error: %v", err)
-		return
+		// The request URL contains the bot token.
+		log.Printf("[babysit] telegram send request failed")
+		return false
 	}
-	resp.Body.Close()
+	defer resp.Body.Close()
+	if _, formatted := payload["parse_mode"]; formatted && resp.StatusCode == http.StatusBadRequest {
+		var rejection struct {
+			Description string `json:"description"`
+		}
+		if json.NewDecoder(resp.Body).Decode(&rejection) == nil && strings.Contains(rejection.Description, "can't parse entities") {
+			return true
+		}
+	}
+	if resp.StatusCode != http.StatusOK {
+		log.Printf("[babysit] telegram send failed (HTTP %d)", resp.StatusCode)
+	}
+	return false
 }
