@@ -2,6 +2,7 @@ package tools
 
 import (
 	"context"
+	"path/filepath"
 	"testing"
 )
 
@@ -309,18 +310,20 @@ func TestApplyPolicy_FullyPermissivePolicyAllowsAll(t *testing.T) {
 func TestIsPathInRoots(t *testing.T) {
 	t.Parallel()
 
-	roots := []string{"/home/bot/workspace", "/tmp/data"}
+	base := t.TempDir()
+	workspace, data := filepath.Join(base, "workspace"), filepath.Join(base, "data")
+	roots := resolveFilesystemRoots([]string{workspace, data})
 
 	tests := []struct {
 		path string
 		want bool
 	}{
-		{"/home/bot/workspace/file.txt", true},
-		{"/home/bot/workspace", true},
-		{"/tmp/data/deep/file", true},
-		{"/etc/passwd", false},
-		{"/home/bot", false},
-		{"/home/bot/workspacex", false},
+		{filepath.Join(workspace, "file.txt"), true},
+		{workspace, true},
+		{filepath.Join(data, "deep", "file"), true},
+		{filepath.Join(base, "outside.txt"), false},
+		{base, false},
+		{workspace + "-sibling", false},
 	}
 
 	for _, tt := range tests {

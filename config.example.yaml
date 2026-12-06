@@ -309,8 +309,8 @@ agents: []
 control:
   enabled: false         # Set to true to enable (disabled by default for security)
   port: 8787             # Bind port (default 8787, always on 127.0.0.1)
-  token: ""              # Optional auth token; empty = no token required on loopback
-  allow_loopback_without_token: true  # Skip token check for 127.0.0.1 connections
+  web_ui_port: 8788      # Web UI port and allowed WebSocket origin (0 disables it)
+  token: ""              # Empty provisions a local control-token file
 # Connect: ws://127.0.0.1:8787/ws
 #   Auth:  Authorization: Bearer <token>  (or ?token=<token>)
 

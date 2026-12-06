@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -34,9 +35,15 @@ func newWebCommand(cfg *config.Config) *cobra.Command {
 		Short: "Launch the web UI",
 		Long:  "Start an HTTP server serving the ok-gobot web UI and open it in the default browser.",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			host, _, err := net.SplitHostPort(addr)
+			if cfg.Control.WebUIPort < 1 || cfg.Control.WebUIPort > 65535 {
+				return fmt.Errorf("set control.web_ui_port to a port between 1 and 65535 to launch the web UI")
+			}
+			host, port, err := net.SplitHostPort(addr)
 			if err != nil || (host != "127.0.0.1" && host != "localhost") {
 				return fmt.Errorf("web UI must listen on 127.0.0.1 or localhost with an explicit port")
+			}
+			if port != strconv.Itoa(cfg.Control.WebUIPort) {
+				return fmt.Errorf("web UI address must use the port configured in control.web_ui_port (%d)", cfg.Control.WebUIPort)
 			}
 			token, err := control.ResolveToken(cfg.Control.Token, cfg.ConfigPath, false)
 			if err != nil {
@@ -113,7 +120,7 @@ func newWebCommand(cfg *config.Config) *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringVar(&addr, "addr", "127.0.0.1:8788", "HTTP listen address")
+	cmd.Flags().StringVar(&addr, "addr", net.JoinHostPort("127.0.0.1", strconv.Itoa(cfg.Control.WebUIPort)), "HTTP listen address on control.web_ui_port")
 	cmd.Flags().BoolVar(&noBrowser, "no-browser", false, "don't open browser automatically")
 
 	return cmd

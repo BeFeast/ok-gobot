@@ -38,6 +38,7 @@ var DefaultModelAliases = map[string]string{
 type ControlConfig struct {
 	Enabled                   bool   `mapstructure:"enabled"`
 	Port                      int    `mapstructure:"port"`
+	WebUIPort                 int    `mapstructure:"web_ui_port"`
 	Token                     string `mapstructure:"token"`
 	AllowLoopbackWithoutToken bool   `mapstructure:"allow_loopback_without_token"` // Deprecated; ignored, loopback clients always authenticate
 }
@@ -704,6 +705,7 @@ func Load() (*Config, error) {
 	v.SetDefault("memory.curation.days", 7)
 	v.SetDefault("control.enabled", false)
 	v.SetDefault("control.port", 8787)
+	v.SetDefault("control.web_ui_port", 8788)
 	v.SetDefault("control.token", "")
 	v.SetDefault("control.allow_loopback_without_token", true)
 	v.SetDefault("runtime.session_queue_limit", 100)
@@ -902,6 +904,7 @@ func LoadFrom(configPath string) (*Config, error) {
 	v.SetDefault("memory.curation.days", 7)
 	v.SetDefault("control.enabled", false)
 	v.SetDefault("control.port", 8787)
+	v.SetDefault("control.web_ui_port", 8788)
 	v.SetDefault("control.token", "")
 	v.SetDefault("control.allow_loopback_without_token", true)
 	v.SetDefault("runtime.session_queue_limit", 100)

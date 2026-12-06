@@ -4,6 +4,7 @@ import (
 	"context"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -171,6 +172,26 @@ func TestExecReadOnlyClassificationWriteModes(t *testing.T) {
 		"git diff -opatch.txt",
 		"git diff '--output=patch.txt'",
 		"git show --output=patch.txt",
+		"git log --output=log.txt",
+		"git log --output log.txt",
+		"git log -o log.txt",
+		"git log --outpu=log.txt",
+		"git log --grep -- --output=log.txt",
+		"git status --output=log.txt",
+		"git -C repo -c color.ui=never --git-dir=.git log --output=log.txt",
+		"git -C repo --git-dir .git remote -v add mirror destination",
+		"git -v remote -v add mirror destination",
+		"git remote --verbose rename old new",
+		"git remote -v remove mirror",
+		"git remote -v set-url mirror destination",
+		"git remote -v set-head mirror main",
+		"git remote -v prune mirror",
+		"git remote -v update",
+		"git remote show mirror",
+		"git remote --future-option",
+		"git config --get branch.main.remote --replace-all",
+		"git -c core.editor=editor unknown",
+		"git branch feature # --list",
 		"hostnamectl set-hostname x",
 		"ip addr flush dev x",
 		"ip addr add 192.0.2.1/24 dev x",
@@ -193,6 +214,19 @@ func TestExecReadOnlyClassificationWriteModes(t *testing.T) {
 		"git branch --show-current",
 		"git branch --list",
 		"git branch --list feature",
+		"git log",
+		"git status --short",
+		"git remote",
+		"git remote -v",
+		"git remote --verbose",
+		"git remote show",
+		"git remote show -n mirror",
+		"git remote -v get-url --push mirror",
+		"git -C repo -c color.ui=never --git-dir=.git --no-pager log --oneline",
+		"git -C repo --git-dir .git remote -v",
+		"git -v status",
+		"git config --get branch.main.remote",
+		"git diff",
 		"git diff --stat",
 		"git diff -- --output",
 		"hostnamectl",
@@ -208,6 +242,47 @@ func TestExecReadOnlyClassificationWriteModes(t *testing.T) {
 		if !tool.isReadOnly(c) {
 			t.Errorf("%q should be read-only", c)
 		}
+	}
+}
+
+func TestExecBacksUpGitLogOutput(t *testing.T) {
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git is unavailable")
+	}
+	base := newTestExecTool(t)
+	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(base.WorkDir, "gitconfig"))
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	for _, args := range [][]string{
+		{"init", "--quiet"},
+		{"-c", "user.name=Fixture", "-c", "user.email=fixture", "commit", "--allow-empty", "-m", "fixture"},
+	} {
+		cmd := exec.Command(git, args...)
+		cmd.Dir = base.WorkDir
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, output)
+		}
+	}
+	target := filepath.Join(base.WorkDir, "history.txt")
+	if err := os.WriteFile(target, []byte("original contents"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := &countingSnapshotter{id: "git-read-only-regression"}
+	base.Snapshotter = snapshot
+	tool := base.BindChat(nil, 1).(*ExecTool)
+	out, err := tool.Execute(context.Background(), "git log --output=history.txt")
+	if err != nil || !strings.Contains(out, "exit=0") || !strings.Contains(out, "snapshot="+snapshot.id) || snapshot.calls != 1 {
+		t.Fatalf("git log returned %q, %v; snapshot calls = %d", out, err, snapshot.calls)
+	}
+	if got, err := os.ReadFile(target); err != nil || !strings.Contains(string(got), "fixture") {
+		t.Fatalf("git log output = %q, %v", got, err)
+	}
+	backups, err := filepath.Glob(filepath.Join(base.BackupDir, "*", target))
+	if err != nil || len(backups) != 1 {
+		t.Fatalf("backups = %v, %v; want one copy", backups, err)
+	}
+	if got, err := os.ReadFile(backups[0]); err != nil || string(got) != "original contents" {
+		t.Fatalf("backup = %q, %v; want original contents", got, err)
 	}
 }
 

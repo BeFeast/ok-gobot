@@ -42,8 +42,8 @@ import (
 type ExecTool struct {
 	// WorkDir is the default working directory for commands (usually the home dir).
 	WorkDir string
-	// ReadOnlyPrefixes are command prefixes treated as non-mutating: they run
-	// without taking a pre-command backup. Matching is word-boundary aware.
+	// ReadOnlyPrefixes classify non-Git commands that can skip a backup.
+	// Matching is word-boundary aware.
 	ReadOnlyPrefixes []string
 	// DefaultTimeout is applied when the caller does not specify one.
 	DefaultTimeout time.Duration
@@ -124,8 +124,6 @@ var execReadOnlyPrefixes = []string{
 	"systemctl status", "systemctl is-active", "systemctl is-enabled",
 	"systemctl list-units", "systemctl list-unit-files", "systemctl show", "systemctl --version",
 	"journalctl",
-	"git status", "git log", "git diff", "git show", "git branch", "git remote -v",
-	"git rev-parse", "git config --get", "git describe",
 	"go version", "node --version", "npm --version", "python3 --version", "docker ps",
 	"curl -s http://localhost", "curl -s http://127.0.0.1",
 	"curl -sS http://localhost", "curl -sS http://127.0.0.1",
@@ -236,9 +234,7 @@ func firstNonEmptyParam(params map[string]string, keys ...string) string {
 	return ""
 }
 
-// isReadOnly reports whether the command only inspects state (word-boundary match
-// against ReadOnlyPrefixes and free of shell chaining/redirection). It gates
-// whether a pre-command backup is taken, not whether the command runs.
+// isReadOnly classifies simple commands so they can skip the pre-command backup.
 func (t *ExecTool) isReadOnly(command string) bool {
 	c := strings.TrimSpace(command)
 	if c == "" {
@@ -248,6 +244,11 @@ func (t *ExecTool) isReadOnly(command string) bool {
 		if strings.Contains(c, m) {
 			return false
 		}
+	}
+	fields := strings.FieldsFunc(c, func(r rune) bool { return r == ' ' || r == '\t' })
+	if fields[0] == "git" {
+		// Quoting, comments or expansion can change which arguments Git sees.
+		return !strings.ContainsAny(c, "\"'$#*?[]{}") && gitReadOnly(fields[1:])
 	}
 	if mutatingArgs(c) {
 		return false
@@ -268,6 +269,108 @@ var gitBranchReadOnlyArgs = map[string]bool{
 	"--no-color": true, "--color": true, "--no-column": true, "--list": true,
 }
 
+func gitReadOnly(args []string) bool {
+	// Consume only global options with known argument boundaries. Unknown
+	// options and config overrides fall back to taking a backup.
+	for len(args) > 0 && strings.HasPrefix(args[0], "-") {
+		name, value, hasValue := strings.Cut(args[0], "=")
+		switch name {
+		case "-C", "-c", "--git-dir", "--work-tree", "--namespace":
+			if !hasValue {
+				if len(args) < 2 || strings.HasPrefix(args[1], "-") {
+					return false
+				}
+				args = args[1:]
+				value = args[0]
+			} else if name == "-C" || name == "-c" {
+				return false
+			}
+			if name == "-c" && !strings.HasPrefix(strings.ToLower(value), "color.") {
+				return false
+			}
+		case "-v", "--version", "-P", "--no-pager", "--no-optional-locks",
+			"--no-replace-objects", "--no-lazy-fetch", "--no-advice", "--bare",
+			"--literal-pathspecs", "--glob-pathspecs", "--noglob-pathspecs", "--icase-pathspecs":
+			if hasValue {
+				return false
+			}
+			if (name == "-v" || name == "--version") && len(args) == 1 {
+				return true
+			}
+		default:
+			return false
+		}
+		args = args[1:]
+	}
+	if len(args) == 0 {
+		return false
+	}
+
+	subcommand, options := args[0], args[1:]
+	for i, arg := range options {
+		// A leading "--" unambiguously ends option parsing. Later ones may
+		// be consumed as an option value, so keep looking for output flags.
+		if i == 0 && arg == "--" {
+			break
+		}
+		name, _, _ := strings.Cut(arg, "=")
+		if strings.HasPrefix(name, "-o") {
+			return false
+		}
+		if len(name) > 2 && strings.HasPrefix(name, "--") {
+			for _, option := range []string{"--output", "--ext-diff", "--textconv"} {
+				if strings.HasPrefix(option, name) {
+					return false
+				}
+			}
+		}
+	}
+
+	switch subcommand {
+	case "status", "log", "diff", "show", "rev-parse", "describe":
+		return true
+	case "branch":
+		list := false
+		for _, arg := range options {
+			if arg == "--list" {
+				list = true
+			}
+		}
+		for _, arg := range options {
+			if !gitBranchReadOnlyArgs[arg] && (!list || strings.HasPrefix(arg, "-")) {
+				return false
+			}
+		}
+		return true
+	case "remote":
+		for len(options) > 0 && (options[0] == "-v" || options[0] == "--verbose") {
+			options = options[1:]
+		}
+		if len(options) == 0 {
+			return true
+		}
+		switch options[0] {
+		case "show":
+			// Without -n, naming a remote can run a transport helper.
+			return len(options) == 1 || (len(options) == 3 && options[1] == "-n" && !strings.HasPrefix(options[2], "-"))
+		case "get-url":
+			options = options[1:]
+			for len(options) > 0 && (options[0] == "--all" || options[0] == "--push") {
+				options = options[1:]
+			}
+			return len(options) == 1 && !strings.HasPrefix(options[0], "-")
+		default:
+			return false
+		}
+	case "config":
+		// Legacy --get takes a key and an optional value pattern.
+		return (len(options) == 2 || len(options) == 3) && options[0] == "--get" &&
+			!strings.HasPrefix(options[1], "-") && (len(options) == 2 || !strings.HasPrefix(options[2], "-"))
+	default:
+		return false
+	}
+}
+
 // mutatingArgs reports whether c uses a write mode of a command whose read
 // mode is on the read-only list. It is deliberately conservative.
 func mutatingArgs(c string) bool {
@@ -276,37 +379,6 @@ func mutatingArgs(c string) bool {
 		return false
 	}
 	switch f[0] {
-	case "git":
-		if len(f) < 2 {
-			return false
-		}
-		switch f[1] {
-		case "diff", "show":
-			// Shell quoting or expansion can hide an output option from Fields.
-			if strings.ContainsAny(c, "\"'$") {
-				return true
-			}
-			for _, a := range f[2:] {
-				if a == "--" {
-					break
-				}
-				if a == "--output" || strings.HasPrefix(a, "--output=") || strings.HasPrefix(a, "-o") {
-					return true
-				}
-			}
-		case "branch":
-			list := false
-			for _, a := range f[2:] {
-				if a == "--list" {
-					list = true
-				}
-			}
-			for _, a := range f[2:] {
-				if !gitBranchReadOnlyArgs[a] && (!list || strings.HasPrefix(a, "-") || strings.ContainsAny(a, "\"'$")) {
-					return true
-				}
-			}
-		}
 	case "hostnamectl":
 		for _, a := range f[1:] {
 			if !strings.HasPrefix(a, "-") && a != "status" {

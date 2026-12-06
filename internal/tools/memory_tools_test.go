@@ -2,6 +2,7 @@ package tools
 
 import (
 	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -73,6 +74,45 @@ func TestMemoryGetTool_PathTraversalBlocked(t *testing.T) {
 	tool := NewMemoryGetTool(tmpDir)
 	if _, err := tool.Execute(context.Background(), "../outside.md"); err == nil {
 		t.Fatal("expected path traversal to fail")
+	}
+}
+
+func TestMemoryGetToolReadsFromOpenedSource(t *testing.T) {
+	for _, source := range []string{"note.md", "extra:notes/note.md"} {
+		t.Run(source, func(t *testing.T) {
+			workspace, outside := symlinkWorkspace(t)
+			base := workspace
+			if strings.HasPrefix(source, memory.ExtraSourcePrefix) {
+				base = t.TempDir()
+			}
+			tool := NewMemoryGetTool(workspace).WithExtraPaths([]memory.ExtraPath{{Name: "notes", Path: base}})
+			path := filepath.Join(base, "note.md")
+			target := filepath.Join(outside, "note.md")
+			if err := os.WriteFile(path, []byte("original note"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(target, []byte("outside note"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			ctx := context.Background()
+			file, err := tool.openSource(ctx, source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer file.Close()
+			if err := os.Rename(path, filepath.Join(base, "original.md")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(target, path); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := io.ReadAll(file); err != nil || string(got) != "original note" {
+				t.Fatalf("read from opened file = %q, %v; want original note", got, err)
+			}
+			if got, err := tool.Execute(ctx, source); err == nil || got != "" {
+				t.Fatalf("read through escaping symlink = %q, %v; want rejection", got, err)
+			}
+		})
 	}
 }
 

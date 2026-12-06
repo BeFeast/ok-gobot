@@ -155,7 +155,7 @@ func openWorkspaceTarget(ctx context.Context, tool, base, path string, create, p
 		return nil, "", promptWriteDenial(tool)
 	}
 
-	boundary, err := filesystemBoundary(ctx, tool, base, resolvedBase, resolvedPath)
+	boundary, err := filesystemBoundary(ctx, tool, resolvedBase, resolvedPath)
 	if err != nil {
 		return nil, "", err
 	}

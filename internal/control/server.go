@@ -44,6 +44,9 @@ type Config struct {
 	// Port is the TCP port to listen on (default 8787).
 	Port int `mapstructure:"port"`
 
+	// WebUIPort allows a separate loopback origin for the web UI. Zero disables it.
+	WebUIPort int `mapstructure:"web_ui_port"`
+
 	// Token is required to start the server. Clients must supply it via the
 	// Authorization: Bearer header or a supported WebSocket token transport.
 	Token string `mapstructure:"token"`
@@ -53,8 +56,9 @@ type Config struct {
 // Control is disabled by default; enable explicitly in config.yaml.
 func DefaultConfig() Config {
 	return Config{
-		Enabled: false,
-		Port:    8787,
+		Enabled:   false,
+		Port:      8787,
+		WebUIPort: 8788,
 	}
 }
 
@@ -191,8 +195,7 @@ func (s *Server) authorize(w http.ResponseWriter, r *http.Request) bool {
 }
 
 // validateOrigin checks the Origin header to prevent cross-site WebSocket hijacking.
-// The web UI may use an explicit loopback port chosen with `web --addr`.
-// Unlike a bare localhost origin, it must name a port and supply the token.
+// Browser clients must use an explicit loopback HTTP origin on a configured port.
 func (s *Server) validateOrigin(r *http.Request) bool {
 	origin := r.Header.Get("Origin")
 	if origin == "" {
@@ -202,7 +205,9 @@ func (s *Server) validateOrigin(r *http.Request) bool {
 	if err == nil && parsed.Scheme == "http" && origin == "http://"+parsed.Host && parsed.User == nil &&
 		(parsed.Hostname() == "127.0.0.1" || parsed.Hostname() == "localhost") {
 		port, err := strconv.ParseUint(parsed.Port(), 10, 16)
-		return err == nil && port != 0
+		if err == nil && port != 0 && (int(port) == s.cfg.Port || int(port) == s.cfg.WebUIPort) {
+			return true
+		}
 	}
 	log.Printf("[control] rejected WebSocket connection from origin %q", origin)
 	return false
