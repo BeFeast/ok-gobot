@@ -32,13 +32,16 @@ import (
 // Telegram currently still uses the legacy agent.RuntimeHub compatibility path.
 // New architecture work should target the chat/jobs mailbox runtime in internal/runtime.
 type Bot struct {
-	tessera               *tessera.Coordinator
-	ctx                   context.Context // bot lifetime context, set during Start
-	api                   *telebot.Bot
-	store                 *storage.Store
-	jobService            *runtime.JobService
-	outboxDirectMu        sync.Mutex
-	outboxDirect          map[int64]struct{}
+	tessera        *tessera.Coordinator
+	ctx            context.Context // bot lifetime context, set during Start
+	api            *telebot.Bot
+	store          *storage.Store
+	jobService     *runtime.JobService
+	outboxDirectMu sync.Mutex
+	outboxDirect   map[int64]struct{}
+	// replyDeliveries counts interactive replies still being sent after their
+	// run released the chat queue, so shutdown and tests can wait for them.
+	replyDeliveries       sync.WaitGroup
 	ai                    ai.Client
 	streamingAI           ai.StreamingClient
 	aiConfig              AIConfig

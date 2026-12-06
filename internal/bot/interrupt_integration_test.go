@@ -102,6 +102,20 @@ func TestHandleMessage_InterruptDefaultRespondsDuringLongToolCall(t *testing.T) 
 	})
 }
 
+func waitForReplyDeliveries(t *testing.T, b *Bot) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		b.replyDeliveries.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(botIntegrationWait):
+		t.Error("interactive reply delivery did not finish before cleanup")
+	}
+}
+
 func waitForInterruptBotIdle(t *testing.T, b *Bot, chatID int64, timeout time.Duration) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
@@ -428,6 +442,10 @@ func newHubTestBot(t *testing.T, tg *fakeTelegramAPI, aiClient ai.Client, tool t
 		ackManager:     NewAckHandleManager(),
 	}
 	resolver.MediaSender = testBot
+	// Registered after the store cleanup, so it runs first: an interactive
+	// reply may still be written to the outbox after the run released the
+	// queue, and closing the store under it fails the test's TempDir cleanup.
+	t.Cleanup(func() { waitForReplyDeliveries(t, testBot) })
 	resolver.NewUntrustedApproval = testBot.newUntrustedApproval
 	return testBot, store
 }
