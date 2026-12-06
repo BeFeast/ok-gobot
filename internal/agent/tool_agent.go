@@ -267,21 +267,15 @@ func (a *ToolCallingAgent) ProcessRequestWithContent(
 	}()
 
 	// Resolve streaming client once so we don't re-type-assert on every iteration.
-	streamClient, hasStreaming := a.aiClient.(ai.StreamingClient)
+	streamClient, _ := a.aiClient.(ai.StreamingClient)
+	if a.onDelta == nil {
+		streamClient = nil
+	}
 
 iterationLoop:
 	for iteration := 0; iteration < maxIterations; iteration++ {
 		logger.Debugf("ToolAgent: iteration %d/%d", iteration+1, maxIterations)
-		// Use streaming when a delta callback is wired and the client supports it.
-		var (
-			response *ai.ChatCompletionResponse
-			err      error
-		)
-		if a.onDelta != nil && hasStreaming {
-			response, err = a.processWithStreamingClient(ctx, streamClient, messages, toolDefinitions)
-		} else {
-			response, err = a.aiClient.CompleteWithTools(ctx, messages, toolDefinitions)
-		}
+		response, err := a.completeWithTools(ctx, streamClient, messages, toolDefinitions)
 
 		if err != nil {
 			logger.Warnf("ToolAgent: CompleteWithTools failed on iteration %d: %v", iteration+1, err)
@@ -306,7 +300,7 @@ iterationLoop:
 					MemoryContext:    memoryPack,
 				}, nil
 			}
-			if a.onDelta != nil && hasStreaming && errors.Is(err, io.ErrUnexpectedEOF) {
+			if streamClient != nil && errors.Is(err, io.ErrUnexpectedEOF) {
 				return nil, err
 			}
 			// First iteration — fallback to legacy
@@ -337,7 +331,7 @@ iterationLoop:
 		// append to that text, and an incomplete tool-call payload must never run.
 		if choice.FinishReason == "incomplete" {
 			terminalFinishReason = choice.FinishReason
-			finalResponse = strings.TrimSpace(StripThinkTags(message.Content))
+			finalResponse = strings.TrimSpace(message.Content)
 			incomplete = true
 			logger.Warnf("ToolAgent: model stream ended incomplete after %d chars", len(finalResponse))
 			break
@@ -428,7 +422,7 @@ iterationLoop:
 		}
 
 		// No more tool calls, we have the final response
-		finalResponse = strings.TrimSpace(StripThinkTags(message.Content))
+		finalResponse = strings.TrimSpace(message.Content)
 		terminalFinishReason = choice.FinishReason
 		logger.Tracef("ToolAgent: final response (%d chars): %.500s", len(finalResponse), finalResponse)
 
@@ -456,22 +450,14 @@ iterationLoop:
 			Role:    ai.RoleUser,
 			Content: iterationBudgetRetryPrompt,
 		})
-		var (
-			response *ai.ChatCompletionResponse
-			synthErr error
-		)
-		if a.onDelta != nil && hasStreaming {
-			response, synthErr = a.processWithStreamingClient(ctx, streamClient, messages, toolDefinitions)
-		} else {
-			response, synthErr = a.aiClient.CompleteWithTools(ctx, messages, toolDefinitions)
-		}
+		response, synthErr := a.completeWithTools(ctx, streamClient, messages, toolDefinitions)
 		if synthErr == nil && response != nil && len(response.Choices) > 0 {
 			choice := response.Choices[0]
 			// The retry turn can answer with a picture too, and it is the last
 			// response the run ever reads — images not collected here are gone.
 			inlineImages = append(inlineImages, choice.Message.Images...)
 			if choice.FinishReason != "incomplete" && len(choice.Message.ToolCalls) == 0 {
-				text := strings.TrimSpace(StripThinkTags(choice.Message.Content))
+				text := strings.TrimSpace(choice.Message.Content)
 				if text != "" {
 					finalResponse = text
 					completed = true
@@ -631,8 +617,27 @@ func truncateToolSummary(results []string, max int) string {
 	return joined
 }
 
+// completeWithTools returns the first choice's text with think tags filtered
+// exactly once, regardless of whether the provider used streaming.
+func (a *ToolCallingAgent) completeWithTools(
+	ctx context.Context,
+	streamClient ai.StreamingClient,
+	messages []ai.ChatMessage,
+	toolDefs []ai.ToolDefinition,
+) (*ai.ChatCompletionResponse, error) {
+	if streamClient != nil {
+		return a.processWithStreamingClient(ctx, streamClient, messages, toolDefs)
+	}
+	response, err := a.aiClient.CompleteWithTools(ctx, messages, toolDefs)
+	if err == nil && response != nil && len(response.Choices) > 0 {
+		message := &response.Choices[0].Message
+		message.Content = StripThinkTags(message.Content)
+	}
+	return response, err
+}
+
 // processWithStreamingClient executes one AI round-trip using the streaming API.
-// Text content deltas are forwarded to onDelta as they arrive.
+// Text content deltas are filtered before being forwarded to onDelta.
 // If the model returns tool calls, onDeltaReset is called (if set) to signal that
 // any accumulated streaming text should be discarded, and the tool calls are returned
 // in the response so the main loop can execute them.
@@ -662,9 +667,16 @@ func (a *ToolCallingAgent) processWithStreamingClient(
 
 	const toolCallMarker = "\n__TOOL_CALLS__:"
 	var contentBuilder strings.Builder
+	filter := thinkFilter{emit: func(text string) {
+		contentBuilder.WriteString(text)
+		if a.onDelta != nil {
+			a.onDelta(text)
+		}
+	}}
 	var toolCallsJSON string
 	var terminalFinishReason string
 	var streamedImages []ai.InlineImage
+	receivedText := false
 	chunksSeen := 0
 
 	for {
@@ -685,7 +697,7 @@ func (a *ToolCallingAgent) processWithStreamingClient(
 		}
 		if chunk.Error != nil {
 			drain()
-			if ctx.Err() == nil && errors.Is(chunk.Error, io.ErrUnexpectedEOF) && (contentBuilder.Len() > 0 || len(streamedImages) > 0) {
+			if ctx.Err() == nil && errors.Is(chunk.Error, io.ErrUnexpectedEOF) && (receivedText || len(streamedImages) > 0) {
 				terminalFinishReason = "incomplete"
 				break
 			}
@@ -700,11 +712,7 @@ func (a *ToolCallingAgent) processWithStreamingClient(
 		if idx := strings.Index(content, toolCallMarker); idx >= 0 {
 			// Emit any text that precedes the marker.
 			if idx > 0 {
-				prefix := content[:idx]
-				contentBuilder.WriteString(prefix)
-				if a.onDelta != nil {
-					a.onDelta(prefix)
-				}
+				filter.write(content[:idx])
 			}
 			toolCallsJSON = content[idx+len(toolCallMarker):]
 			drain()
@@ -712,10 +720,8 @@ func (a *ToolCallingAgent) processWithStreamingClient(
 		}
 
 		if content != "" {
-			contentBuilder.WriteString(content)
-			if a.onDelta != nil {
-				a.onDelta(content)
-			}
+			receivedText = true
+			filter.write(content)
 		}
 
 		if chunk.Done {
@@ -731,7 +737,7 @@ func (a *ToolCallingAgent) processWithStreamingClient(
 		return nil, errors.New("streaming client closed without emitting any chunk")
 	}
 
-	finalContent := StripThinkTags(contentBuilder.String())
+	filter.finish()
 
 	// Parse tool calls from the marker payload.
 	var toolCalls []ai.ToolCall
@@ -764,7 +770,7 @@ func (a *ToolCallingAgent) processWithStreamingClient(
 			Index: 0,
 			Message: ai.ChatMessage{
 				Role:      ai.RoleAssistant,
-				Content:   finalContent,
+				Content:   contentBuilder.String(),
 				ToolCalls: toolCalls,
 				Images:    streamedImages,
 			},
