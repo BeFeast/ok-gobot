@@ -32,6 +32,7 @@ type PendingApproval struct {
 	ResultCh    chan bool
 	CreatedAt   time.Time
 	ctx         context.Context
+	toolAction  bool
 }
 
 // PendingApprovalSnapshot is a read-only view of an approval that has not yet
@@ -142,6 +143,28 @@ const approvalTimeout = time.Minute
 
 // RequestApproval sends the inline prompt and waits for the decision or cancellation.
 func (am *ApprovalManager) RequestApproval(ctx context.Context, chatID, requesterID int64, command string) (bool, error) {
+	return am.requestApproval(ctx, chatID, requesterID, command, false)
+}
+
+func (am *ApprovalManager) requestToolApproval(ctx context.Context, chatID, requesterID int64, action string) (bool, error) {
+	return am.requestApproval(ctx, chatID, requesterID, action, true)
+}
+
+func (am *ApprovalManager) hasPendingToolApproval(chatID int64) bool {
+	if am == nil {
+		return false
+	}
+	am.mu.Lock()
+	defer am.mu.Unlock()
+	for _, pending := range am.pendingApprovals {
+		if pending.toolAction && pending.ChatID == chatID && pending.ctx.Err() == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func (am *ApprovalManager) requestApproval(ctx context.Context, chatID, requesterID int64, command string, toolAction bool) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, approvalTimeout)
 	defer cancel()
 	if err := ctx.Err(); err != nil {
@@ -155,6 +178,7 @@ func (am *ApprovalManager) RequestApproval(ctx context.Context, chatID, requeste
 		ResultCh:    make(chan bool, 1),
 		CreatedAt:   time.Now(),
 		ctx:         ctx,
+		toolAction:  toolAction,
 	}
 	am.mu.Lock()
 	am.pendingApprovals[requestID] = pending
@@ -181,6 +205,10 @@ func (am *ApprovalManager) RequestApproval(ctx context.Context, chatID, requeste
 
 	msg := fmt.Sprintf("⚠️ Command Approval Required\n\n"+
 		"Command: %s\n\nThis command runs on the host. Approve within %s?", command, approvalTimeout)
+	if toolAction {
+		msg = fmt.Sprintf("⚠️ Tool Approval Required\n\n"+
+			"Action: %s\n\nThis run has seen untrusted content. Approve this action within %s?", command, approvalTimeout)
+	}
 	sent := make(chan error, 1)
 	go func() {
 		_, err := am.bot.Send(telebot.ChatID(chatID), msg, &telebot.SendOptions{
@@ -193,6 +221,9 @@ func (am *ApprovalManager) RequestApproval(ctx context.Context, chatID, requeste
 	select {
 	case err := <-sent:
 		if err != nil {
+			if toolAction {
+				return false, fmt.Errorf("could not send approval prompt")
+			}
 			return false, fmt.Errorf("send approval prompt: %w", err)
 		}
 	case <-ctx.Done():

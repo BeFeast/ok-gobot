@@ -92,6 +92,9 @@ func (b *Bot) handleWithQueueMode(ctx context.Context, sessionKey agent.SessionK
 	}
 
 	mode := b.getQueueMode(chatID)
+	if mode != QueueInterrupt && b.approvalManager.hasPendingToolApproval(chatID) {
+		mode = QueueInterrupt
+	}
 	logger.Debugf("Bot: queue mode=%s for chat=%d (run active)", mode, chatID)
 
 	switch mode {

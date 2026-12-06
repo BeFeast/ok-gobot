@@ -16,6 +16,7 @@ import (
 	"ok-gobot/internal/ai"
 	"ok-gobot/internal/delegation"
 	"ok-gobot/internal/memory"
+	"ok-gobot/internal/tools"
 )
 
 // SessionKey is the canonical identifier for a chat session.
@@ -196,6 +197,11 @@ func (h *RuntimeHub) Submit(req RunRequest) <-chan RunEvent {
 	}
 	ctx, cancel := context.WithTimeout(req.Context, timeout)
 	ctx = WithExecAllowed(ctx, req.ExecAllowed)
+	if confirm := h.resolver.ConfirmUntrustedAction; confirm != nil {
+		ctx = tools.WithUntrustedApproval(ctx, func(ctx context.Context, action string) (bool, error) {
+			return confirm(ctx, req.ChatID, action)
+		})
+	}
 	slot := &runSlot{cancel: cancel, chatID: req.ChatID, detached: req.Detached}
 	if req.Detached {
 		h.register(ctx, req.SessionKey, slot)

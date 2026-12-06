@@ -19,8 +19,9 @@ import (
 	"ok-gobot/internal/shellcmd"
 )
 
-// ExecTool runs host shell commands in yolo mode: every command runs immediately,
-// no per-command approval. Safety is best-effort, not a guarantee:
+// ExecTool runs host shell commands without approval in clean runs.
+// Runs that have seen untrusted content require per-command confirmation.
+// Other safeguards are best-effort, not a guarantee:
 //
 //   - estop hard-blocks the whole exec family (the operator's panic button).
 //   - Before the first state-changing command of a run, the Snapshotter (if any)
@@ -38,7 +39,7 @@ import (
 // the resolver can bind the owning chatID for audit attribution.
 //
 // ExecTool manages its own deadline (OwnsTimeout) so the generic per-tool timeout
-// in the agent loop does not spawn it as a subagent mid-command.
+// in the agent loop does not hand it off mid-command.
 type ExecTool struct {
 	// WorkDir is the default working directory for commands (usually the home dir).
 	WorkDir string
@@ -156,8 +157,8 @@ func NewExecTool(workDir string) *ExecTool {
 func (t *ExecTool) Name() string { return "exec" }
 
 func (t *ExecTool) Description() string {
-	return "Execute a shell command on the host. Commands run immediately (yolo) — there is no " +
-		"approval prompt. Before a state-changing command, existing regular files it names " +
+	return "Execute a shell command on the host. Commands run immediately on clean runs; " +
+		"after untrusted content, operator confirmation is required. Before a state-changing command, existing regular files it names " +
 		"literally are copied to a backup directory (directories, globs and variables are not), " +
 		"and a workspace snapshot is attempted once per run; the status line reports " +
 		"snapshot=<outcomes|FAILED|none|readonly>. Nothing outside those copies and snapshot roots (for example " +
@@ -400,6 +401,9 @@ func (t *ExecTool) run(parent context.Context, command, cwd string, timeout time
 		} else {
 			workDir = filepath.Join(t.WorkDir, cwd)
 		}
+	}
+	if err := confirmUntrustedAction(parent, t.Name(), fmt.Sprintf("run %q (working directory %q, timeout %s)", command, workDir, timeout)); err != nil {
+		return "", err
 	}
 
 	// Best-effort revertability: take a per-run restore point before the first

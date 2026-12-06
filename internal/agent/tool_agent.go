@@ -959,7 +959,7 @@ func (a *ToolCallingAgent) executeToolWithTimeout(ctx context.Context, toolName,
 	var foreground <-chan time.Time
 	var capDone <-chan struct{}
 	detached := false
-	if a.ToolTimeout > 0 && a.onToolTimeout != nil && !tools.OwnsTimeout(tool) {
+	if a.ToolTimeout > 0 && a.onToolTimeout != nil && !tools.OwnsTimeout(tool) && !tools.KeepUntrustedApprovalForeground(ctx, toolName) {
 		toolCtx, toolCancel = context.WithTimeout(context.WithoutCancel(ctx), delegation.DefaultMaxDuration)
 		capDone = toolCtx.Done()
 		defer func() {

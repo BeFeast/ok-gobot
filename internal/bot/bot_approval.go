@@ -38,7 +38,7 @@ func (b *Bot) wireLocalCommandApproval() {
 	localCmd.ApprovalFunc = b.approveLocalCommand
 }
 
-// wireExecTool attaches audit and snapshots to exec, which does not prompt for approval.
+// wireExecTool attaches audit and snapshots to exec.
 func (b *Bot) wireExecTool() {
 	execToolRaw, ok := b.toolRegistry.Get("exec")
 	if !ok {
@@ -113,4 +113,35 @@ func (b *Bot) approveLocalCommand(ctx context.Context, chatID int64, command str
 		return false, fmt.Errorf("dangerous command rejected: no requester or admin available for approval")
 	}
 	return b.approvalManager.RequestApproval(ctx, chatID, requesterID, command)
+}
+
+func (b *Bot) confirmUntrustedAction(ctx context.Context, chatID int64, action string) (bool, error) {
+	if chatID == 0 || b.approvalManager == nil {
+		return false, fmt.Errorf("no chat approval channel available")
+	}
+	requesterID, _ := ctx.Value(approvalRequesterKey{}).(int64)
+	if requesterID == 0 && b.adminID == 0 {
+		return false, fmt.Errorf("no requester or admin available for approval")
+	}
+	checkEstop := func() error {
+		enabled, err := b.store.IsEmergencyStopEnabled()
+		if err != nil {
+			return fmt.Errorf("could not check estop state: %w", err)
+		}
+		if enabled {
+			return fmt.Errorf("estop active")
+		}
+		return nil
+	}
+	if err := checkEstop(); err != nil {
+		return false, err
+	}
+	approved, err := b.approvalManager.requestToolApproval(ctx, chatID, requesterID, action)
+	if err != nil || !approved {
+		return false, err
+	}
+	if err := checkEstop(); err != nil {
+		return false, err
+	}
+	return true, ctx.Err()
 }

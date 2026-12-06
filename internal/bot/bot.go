@@ -310,11 +310,12 @@ func New(token string, store *storage.Store, jobService *runtime.JobService, aiC
 			BackendOutcomeReporter: aiCfg.BackendOutcomeReporter,
 			MemoryMode:             aiCfg.MemoryMode,
 		},
-		ToolRegistry:  toolRegistry,
-		Scheduler:     scheduler,
-		MediaSender:   b,
-		Router:        modelRouter,
-		MemoryManager: memoryManager,
+		ToolRegistry:           toolRegistry,
+		Scheduler:              scheduler,
+		MediaSender:            b,
+		Router:                 modelRouter,
+		MemoryManager:          memoryManager,
+		ConfirmUntrustedAction: b.confirmUntrustedAction,
 	}
 	b.hub = agent.NewRuntimeHubWithTimeout(resolver, aiCfg.TurnTimeout)
 	b.resolver = resolver
