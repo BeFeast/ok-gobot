@@ -60,16 +60,36 @@ func TestControlRoutesRequireTokenAndLoopbackHost(t *testing.T) {
 }
 
 func TestWebSocketOrigin(t *testing.T) {
-	server := New(Config{Port: 8787, Token: "test-control-token"}, nil)
-	for origin, allow := range map[string]bool{
-		"": true, "http://127.0.0.1:8788": true, "http://localhost:8789": true,
-		"http://127.0.0.1": false, "http://localhost": false, "http://attacker.example:8788": false,
-	} {
-		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8787/ws", nil)
-		req.Header.Set("Origin", origin)
-		if got := server.validateOrigin(req); got != allow {
-			t.Errorf("Origin %q allowed = %t, want %t", origin, got, allow)
+	const controlPort, webPort = 9787, 9788
+	controlOrigin := fmt.Sprintf("http://localhost:%d", controlPort)
+	webOrigin := fmt.Sprintf("http://localhost:%d", webPort)
+	ipOrigin := fmt.Sprintf("http://127.0.0.1:%d", controlPort)
+	for _, uiPort := range []int{0, webPort} {
+		server := New(Config{Port: controlPort, WebUIPort: uiPort}, nil)
+		for origin, allow := range map[string]bool{
+			"": true, controlOrigin: true, ipOrigin: true, webOrigin: uiPort != 0,
+			"http://localhost": false, "http://localhost:0": false, "http://localhost:8787": false,
+			"http://localhost:9789": false, "http://example.invalid:9788": false,
+			webOrigin + "/": false, "https://localhost:9788": false,
+		} {
+			req := httptest.NewRequest(http.MethodGet, controlOrigin+"/ws", nil)
+			req.Header.Set("Origin", origin)
+			if got := server.validateOrigin(req); got != allow {
+				t.Errorf("web UI port %d, Origin %q allowed = %t, want %t", uiPort, origin, got, allow)
+			}
 		}
+	}
+}
+
+func TestWebSocketRejectsUnconfiguredOriginWithValidToken(t *testing.T) {
+	server := New(Config{Port: 9787, WebUIPort: 9788, Token: "test-control-token"}, nil)
+	req := httptest.NewRequest(http.MethodGet, "http://localhost:9787/ws", nil)
+	req.Header.Set("Authorization", "Bearer "+server.cfg.Token)
+	req.Header.Set("Origin", "http://localhost:9789")
+	recorder := httptest.NewRecorder()
+	server.handleWS(recorder, req)
+	if recorder.Code != http.StatusForbidden || recorder.Body.String() != "forbidden origin\n" {
+		t.Fatalf("response = %d %q; want forbidden origin", recorder.Code, recorder.Body.String())
 	}
 }
 

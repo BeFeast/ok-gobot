@@ -670,7 +670,9 @@ func (a *App) startControlServer(ctx context.Context) {
 		return
 	}
 	adapter := &stateAdapter{b: a.bot, cfg: a.config}
-	a.controlServer = control.New(control.Config{Enabled: cfg.Enabled, Port: cfg.Port, Token: token}, adapter)
+	a.controlServer = control.New(control.Config{
+		Enabled: cfg.Enabled, Port: cfg.Port, WebUIPort: cfg.WebUIPort, Token: token,
+	}, adapter)
 	a.controlServer.SetStore(a.store)
 	a.controlServer.SetArtifactRoots(a.config.Artifacts.Roots)
 	a.bot.SetControlHub(a.controlServer.Hub())

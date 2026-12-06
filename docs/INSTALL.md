@@ -358,11 +358,13 @@ Disabled by default for security. Enable when you need TUI or web UI access:
 control:
   enabled: true
   port: 8787
+  web_ui_port: 8788  # Set to 0 to disable the web UI port
   token: ""  # Empty provisions a random token on first startup
 ```
 
 - Binds to `127.0.0.1` only
 - Origin header validated (CSWSH protection)
+- For a custom web UI port, set `control.web_ui_port` in the config used by both the bot and `ok-gobot web`. The `web --addr` flag must use that port.
 - The TUI and web CLI read the generated `control-token` file beside the config. If `ok-gobot web --no-browser` is used, open the single-use URL printed by the command.
 
 ### TTS (Text-to-Speech)

@@ -454,6 +454,11 @@ single source of truth for configuration keys, types, defaults, and descriptions
           "default": 8787,
           "description": "Control server listen port."
         },
+        "web_ui_port": {
+          "type": "integer",
+          "default": 8788,
+          "description": "Loopback port for the web UI and its allowed control WebSocket origin. Zero disables the web UI port."
+        },
         "token": {
           "type": "string",
           "default": "",

@@ -56,8 +56,10 @@ func TestFallbackDocumentInboxUsesUIDDirectory(t *testing.T) {
 	defer syscall.Umask(old)
 	temp := t.TempDir()
 	t.Setenv("TMPDIR", temp)
-	// A legacy directory is irrelevant to the current user's temp inbox.
-	if err := os.WriteFile(filepath.Join(temp, "okgobot-media"), nil, 0o600); err != nil {
+	// The shared name may already be occupied by an unrelated file.
+	shared := filepath.Join(temp, "okgobot-media")
+	const existing = "existing file"
+	if err := os.WriteFile(shared, []byte(existing), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -68,6 +70,9 @@ func TestFallbackDocumentInboxUsesUIDDirectory(t *testing.T) {
 	}
 	if _, err := storeInboxDocument(dir, 42, "notes.txt", []byte("hello")); err != nil {
 		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(shared); err != nil || string(got) != existing {
+		t.Fatalf("shared path = %q, %v; want existing file intact", got, err)
 	}
 	for _, path := range []string{parent, dir} {
 		info, err := os.Stat(path)

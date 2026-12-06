@@ -7,6 +7,31 @@ import (
 	"testing"
 )
 
+func TestLoadFromControlWebUIPort(t *testing.T) {
+	for _, test := range []struct {
+		name, yaml string
+		port       int
+	}{
+		{"default", "{}\n", 8788},
+		{"custom", "control:\n  web_ui_port: 9788\n", 9788},
+		{"disabled", "control:\n  web_ui_port: 0\n", 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(path, []byte(test.yaml), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := LoadFrom(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := cfg.Control.WebUIPort; got != test.port {
+				t.Fatalf("control.web_ui_port = %d, want %d", got, test.port)
+			}
+		})
+	}
+}
+
 func TestLoadFromDefaultRuntimeConfig(t *testing.T) {
 	tmpDir, err := os.MkdirTemp("", "config-test-*")
 	if err != nil {

@@ -89,7 +89,7 @@ func TestObsidianWriteNoteRejectsSymlinkIntoMissingDirs(t *testing.T) {
 
 func TestIsPathInRootsResolvesSymlinks(t *testing.T) {
 	root, outside := symlinkWorkspace(t)
-	roots := []string{root}
+	roots := resolveFilesystemRoots([]string{root})
 	if isPathInRoots(filepath.Join(root, "link", "newdir", "file.txt"), roots) {
 		t.Error("filesystem_roots accepted a path that escapes through a symlink")
 	}
@@ -97,6 +97,55 @@ func TestIsPathInRootsResolvesSymlinks(t *testing.T) {
 		t.Error("filesystem_roots rejected a plain new path inside the root")
 	}
 	assertOutsideEmpty(t, outside)
+}
+
+func TestFilesystemRootsThroughSymlink(t *testing.T) {
+	workspace := t.TempDir()
+	current := filepath.Join(workspace, "current")
+	release := filepath.Join(workspace, "releases", "v2")
+	for _, dir := range []string{release, filepath.Join(workspace, "sibling")} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "note.txt"), []byte("note\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(filepath.Join("releases", "v2"), current); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join("..", "..", "sibling", "note.txt"), filepath.Join(release, "escape.txt")); err != nil {
+		t.Fatal(err)
+	}
+
+	registry := NewRegistry()
+	registry.Register(&FileTool{BasePath: workspace})
+	guarded := ApplyPolicy(registry, &CapabilityPolicy{FilesystemRoots: []string{current}})
+	ctx := context.Background()
+	for _, path := range []string{"current/note.txt", filepath.Join(current, "note.txt"), filepath.Join(release, "note.txt")} {
+		if got, err := guarded.Execute(ctx, "file", "read", path); err != nil || got != "note\n" {
+			t.Errorf("read %q = %q, %v; want note", path, got, err)
+		}
+	}
+	for _, path := range []string{"current/escape.txt", filepath.Join(current, "escape.txt")} {
+		_, err := guarded.Execute(ctx, "file", "read", path)
+		if denial, ok := IsToolDenial(err); !ok || denial.Family != "filesystem" {
+			t.Errorf("read %q returned %v; want filesystem denial", path, err)
+		}
+	}
+
+	// A broken configured root must not become an unrestricted policy.
+	broken := filepath.Join(workspace, "broken")
+	if err := os.Symlink("missing", broken); err != nil {
+		t.Fatal(err)
+	}
+	guarded = ApplyPolicy(registry, &CapabilityPolicy{FilesystemRoots: []string{broken}})
+	for _, path := range []string{"current/note.txt", filepath.Join(current, "note.txt")} {
+		_, err := guarded.Execute(ctx, "file", "read", path)
+		if denial, ok := IsToolDenial(err); !ok || denial.Family != "filesystem" {
+			t.Errorf("read %q with a broken root returned %v; want filesystem denial", path, err)
+		}
+	}
 }
 
 func TestObsidianReadOnlyUsesFinalNotePathInsideVault(t *testing.T) {

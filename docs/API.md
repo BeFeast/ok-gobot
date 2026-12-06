@@ -424,6 +424,7 @@ and command approvals. Used by the TUI and web UI.
 control:
   enabled: true
   port: 8787
+  web_ui_port: 8788
   token: ""
 ```
 
@@ -441,7 +442,7 @@ Authentication is required for `/ws` and `/api/mission/*`:
 
 When `token` is empty, the server provisions a random token in the `0600` file `control-token` next to the config. The TUI and `ok-gobot web` use that token automatically. `allow_loopback_without_token` no longer has any effect.
 
-The Host header must be `127.0.0.1:<control port>` or `localhost:<control port>`. WebSocket Origin, when present, must be a loopback HTTP origin with an explicit port. Mission routes do not enable CORS.
+The Host header must be `127.0.0.1:<control port>` or `localhost:<control port>`. WebSocket Origin, when present, must be a loopback HTTP origin with an explicit port matching `control.port` or a nonzero `control.web_ui_port`. Mission routes do not enable CORS.
 
 ## Message Format
 

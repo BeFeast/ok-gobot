@@ -446,6 +446,11 @@
           "default": "",
           "description": "Bearer token for control endpoints. Empty provisions a local token file.",
           "type": "string"
+        },
+        "web_ui_port": {
+          "default": 8788,
+          "description": "Loopback port for the web UI and its allowed control WebSocket origin. Zero disables the web UI port.",
+          "type": "integer"
         }
       },
       "type": "object"

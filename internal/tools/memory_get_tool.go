@@ -3,6 +3,7 @@ package tools
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"regexp"
 	"strings"
@@ -81,12 +82,13 @@ func (m *MemoryGetTool) Execute(ctx context.Context, args ...string) (string, er
 		headerPath = strings.TrimSpace(args[1])
 	}
 
-	fullPath, err := m.resolveSource(source)
+	file, err := m.openSource(ctx, source)
 	if err != nil {
 		return "", err
 	}
+	defer file.Close()
 
-	contentBytes, err := os.ReadFile(fullPath)
+	contentBytes, err := io.ReadAll(file)
 	if err != nil {
 		return "", fmt.Errorf("failed to read source %q: %w", source, err)
 	}
@@ -104,18 +106,27 @@ func (m *MemoryGetTool) Execute(ctx context.Context, args ...string) (string, er
 	return memory.SanitizeSnippet(section), nil
 }
 
-// resolveSource picks the right backing root for a given source label.
-// Plain sources (e.g. "MEMORY.md", "memory/2026-04-29.md") resolve against the
-// workspace base path. Sources prefixed with "extra:<collection>/" resolve
-// against the configured collection root with traversal protection.
-func (m *MemoryGetTool) resolveSource(source string) (string, error) {
+// openSource opens a memory source relative to its workspace or collection.
+func (m *MemoryGetTool) openSource(ctx context.Context, source string) (*os.File, error) {
+	base, path := m.basePath, source
 	if extra, rel, ok := memory.ExtraPathByLabel(m.extras, source); ok {
-		return memory.ResolveExtraPathFile(extra, rel)
+		if _, err := memory.ResolveExtraPathFile(extra, rel); err != nil {
+			return nil, err
+		}
+		base, path = extra.Path, rel
+	} else if strings.HasPrefix(source, memory.ExtraSourcePrefix) {
+		return nil, fmt.Errorf("unknown extra memory collection in source %q", source)
 	}
-	if strings.HasPrefix(source, memory.ExtraSourcePrefix) {
-		return "", fmt.Errorf("unknown extra memory collection in source %q", source)
+	root, rel, err := openWorkspacePath(ctx, m.Name(), base, path, false)
+	if err != nil {
+		return nil, err
 	}
-	return resolvePath(m.basePath, source)
+	defer root.Close()
+	file, err := root.Open(rel)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open source %q: %w", source, err)
+	}
+	return file, nil
 }
 
 func (m *MemoryGetTool) GetSchema() map[string]interface{} {

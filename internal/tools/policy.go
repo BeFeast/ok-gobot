@@ -94,14 +94,15 @@ func ApplyPolicy(registry *Registry, policy *CapabilityPolicy) *Registry {
 		return registry
 	}
 
+	roots := resolveFilesystemRoots(policy.FilesystemRoots)
 	result := &Registry{tools: make(map[string]Tool)}
 	for _, tool := range registry.List() {
-		result.tools[tool.Name()] = wrapForPolicy(tool, policy)
+		result.tools[tool.Name()] = wrapForPolicy(tool, policy, roots)
 	}
 	return result
 }
 
-func wrapForPolicy(tool Tool, policy *CapabilityPolicy) Tool {
+func wrapForPolicy(tool Tool, policy *CapabilityPolicy, roots []string) Tool {
 	name := tool.Name()
 
 	// Boolean capability denial.
@@ -118,9 +119,9 @@ func wrapForPolicy(tool Tool, policy *CapabilityPolicy) Tool {
 
 	// File-specific restrictions.
 	needsWriteGuard := (name == "file" || name == "patch") && policy.FileReadOnly
-	needsRootsGuard := (name == "file" || name == "patch" || name == "grep") && len(policy.FilesystemRoots) > 0
+	needsRootsGuard := (name == "file" || name == "patch" || name == "grep") && roots != nil
 	if needsWriteGuard || needsRootsGuard {
-		return wrapToolWithFilePolicy(tool, policy)
+		return wrapToolWithFilePolicy(tool, policy.FileReadOnly, roots)
 	}
 
 	return tool
@@ -261,7 +262,7 @@ func (g *filePolicyGuard) check(args []string) *ToolDenial {
 	}
 
 	// Filesystem roots check.
-	if len(g.filesystemRoots) > 0 {
+	if g.filesystemRoots != nil {
 		var path string
 		switch name {
 		case "file":
@@ -289,7 +290,7 @@ func (g *filePolicyGuard) check(args []string) *ToolDenial {
 type filesystemRootsKey struct{}
 
 func (g *filePolicyGuard) context(ctx context.Context) context.Context {
-	if len(g.filesystemRoots) == 0 {
+	if g.filesystemRoots == nil {
 		return ctx
 	}
 	return context.WithValue(ctx, filesystemRootsKey{}, g.filesystemRoots)
@@ -304,33 +305,14 @@ func filesystemDenial(tool, path string) *ToolDenial {
 	}
 }
 
-// filesystemBoundary returns the narrower allowed directory. A policy root
-// named inside the workspace is anchored at that location: a symlink replacing
-// it must not broaden the policy to a sibling directory.
-func filesystemBoundary(ctx context.Context, tool, base, resolvedBase, path string) (string, error) {
+// filesystemBoundary returns the intersection of the resolved workspace and
+// the matching resolved policy root.
+func filesystemBoundary(ctx context.Context, tool, resolvedBase, path string) (string, error) {
 	roots, _ := ctx.Value(filesystemRootsKey{}).([]string)
-	if len(roots) == 0 {
+	if roots == nil {
 		return resolvedBase, nil
 	}
 	for _, root := range roots {
-		root = filepath.Clean(root)
-		if !filepath.IsAbs(root) {
-			continue
-		}
-		switch {
-		case pathWithin(root, base):
-			rel, err := filepath.Rel(base, root)
-			if err != nil {
-				continue
-			}
-			root = filepath.Join(resolvedBase, rel)
-		case !pathWithin(root, resolvedBase):
-			var err error
-			root, err = resolveExistingPrefix(root)
-			if err != nil {
-				continue
-			}
-		}
 		if pathWithin(path, root) {
 			if pathWithin(resolvedBase, root) {
 				return resolvedBase, nil
@@ -341,21 +323,33 @@ func filesystemBoundary(ctx context.Context, tool, base, resolvedBase, path stri
 	return "", filesystemDenial(tool, path)
 }
 
+// resolveFilesystemRoots anchors configured paths when the policy is applied.
+// A non-nil empty result means roots were configured but none could be resolved.
+func resolveFilesystemRoots(roots []string) []string {
+	if len(roots) == 0 {
+		return nil
+	}
+	resolved := make([]string, 0, len(roots))
+	for _, root := range roots {
+		if !filepath.IsAbs(root) {
+			continue
+		}
+		if path, err := resolveExistingPrefix(root); err == nil {
+			resolved = append(resolved, path)
+		}
+	}
+	return resolved
+}
+
 // isPathInRoots reports whether the given absolute path falls under any of the
-// roots after symlinks are resolved (longest existing ancestor plus the missing
-// components), so a symlink inside a root cannot point the path elsewhere. A
-// path that cannot be resolved safely is outside every root.
+// resolved roots. A path that cannot be resolved safely is outside every root.
 func isPathInRoots(path string, roots []string) bool {
 	resolvedPath, err := resolveExistingPrefix(path)
 	if err != nil {
 		return false
 	}
 	for _, root := range roots {
-		resolvedRoot, err := resolveExistingPrefix(root)
-		if err != nil {
-			continue
-		}
-		if pathWithin(resolvedPath, resolvedRoot) {
+		if pathWithin(resolvedPath, root) {
 			return true
 		}
 	}
@@ -396,11 +390,11 @@ func (g *filePolicyGuardWithJSON) ExecuteJSON(ctx context.Context, params map[st
 	}
 }
 
-func wrapToolWithFilePolicy(tool Tool, policy *CapabilityPolicy) Tool {
+func wrapToolWithFilePolicy(tool Tool, readOnly bool, roots []string) Tool {
 	base := &filePolicyGuard{
 		tool:            tool,
-		readOnly:        policy.FileReadOnly,
-		filesystemRoots: policy.FilesystemRoots,
+		readOnly:        readOnly,
+		filesystemRoots: roots,
 	}
 
 	if schema, ok := tool.(ToolSchema); ok {
