@@ -266,6 +266,15 @@ func checkStorage(ctx context.Context, cfg *config.Config) checkResult {
 		return result
 	}
 
+	// A fresh install has no database until the first start creates it.
+	// Report that as a warning so the documented doctor-then-start flow works,
+	// and leave the path untouched.
+	if _, err := os.Stat(cfg.StoragePath); errors.Is(err, os.ErrNotExist) {
+		result.warning = true
+		result.message = fmt.Sprintf("Not created yet (the first start creates it): %s", cfg.StoragePath)
+		return result
+	}
+
 	store, err := storage.OpenReadOnly(cfg.StoragePath)
 	if err != nil {
 		result.message = err.Error()

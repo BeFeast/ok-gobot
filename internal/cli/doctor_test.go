@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -53,6 +54,17 @@ func TestDoctorStorageWithImmediateWriter(t *testing.T) {
 				t.Fatalf("commit after doctor: %v", err)
 			}
 		})
+	}
+}
+
+func TestDoctorStorageMissingDatabaseWarns(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "missing", "bot.db")
+	result := checkStorage(context.Background(), &config.Config{StoragePath: path})
+	if result.passed || !result.warning || !result.required {
+		t.Fatalf("missing database: passed=%t warning=%t required=%t, want a required warning", result.passed, result.warning, result.required)
+	}
+	if _, err := os.Stat(filepath.Dir(path)); !os.IsNotExist(err) {
+		t.Fatalf("doctor created the storage directory: stat error = %v", err)
 	}
 }
 
