@@ -306,13 +306,6 @@ iterationLoop:
 					MemoryContext:    memoryPack,
 				}, nil
 			}
-			if errors.Is(err, ai.ErrChatGPTNoUsableOutput) {
-				// A completed empty turn needs the usual empty-output notice,
-				// without resending the request through the legacy client.
-				completed = true
-				terminalFinishReason = "stop"
-				break
-			}
 			if a.onDelta != nil && hasStreaming && errors.Is(err, io.ErrUnexpectedEOF) {
 				return nil, err
 			}

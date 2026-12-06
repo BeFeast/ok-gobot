@@ -16,16 +16,14 @@ import (
 )
 
 const (
-	defaultChatGPTBaseURL    = "https://chatgpt.com/backend-api"
-	chatGPTCodexPath         = "/codex/responses"
-	chatGPTEmptyOutputNotice = "The model completed without returning any text. Please retry."
+	defaultChatGPTBaseURL = "https://chatgpt.com/backend-api"
+	chatGPTCodexPath      = "/codex/responses"
 )
 
-// ErrChatGPTNoUsableOutput indicates a completed tool-enabled response with
-// neither user-visible text nor tool calls.
-var ErrChatGPTNoUsableOutput = errors.New("ChatGPT API returned no usable text or tool calls")
-
-var errChatGPTStreamEndedEarly = fmt.Errorf("ChatGPT API stream ended without a completed response: %w", io.ErrUnexpectedEOF)
+var (
+	errChatGPTNoUsableOutput   = errors.New("ChatGPT API returned no usable text or tool calls")
+	errChatGPTStreamEndedEarly = fmt.Errorf("ChatGPT API stream ended without a completed response: %w", io.ErrUnexpectedEOF)
+)
 
 // ChatGPTClient implements Client and StreamingClient for ChatGPT's Codex Responses API.
 // This uses the chatgpt.com/backend-api/codex/responses endpoint which follows the
@@ -231,18 +229,41 @@ func chatGPTTerminalError(data []byte, eventType string) error {
 }
 
 func parseChatGPTCompletion(data string) (chatGPTResponseCompleted, error) {
+	payload := []byte(data)
 	var completed chatGPTResponseCompleted
-	if err := json.Unmarshal([]byte(data), &completed); err != nil {
-		return completed, errors.New("ChatGPT API completed response could not be decoded")
+	var warning string
+	if err := json.Unmarshal(payload, &completed); err != nil {
+		// Read the terminal metadata without decoding the output fields.
+		var metadata struct {
+			Response struct {
+				ID     string `json:"id"`
+				Status string `json:"status"`
+			} `json:"response"`
+		}
+		_ = json.Unmarshal(payload, &metadata)
+		completed.Response.ID = metadata.Response.ID
+		completed.Response.Status = metadata.Response.Status
+		completed.Response.Output = nil
+		warning = "could not decode completed response"
 	}
+	finishReason := "stop"
 	switch completed.Response.Status {
 	case "", "completed":
-		return completed, nil
 	case "failed", "incomplete":
-		return completed, chatGPTTerminalError([]byte(data), "response."+completed.Response.Status)
+		finishReason = completed.Response.Status
 	default:
-		return completed, errors.New("ChatGPT API completed event carried an unexpected response status")
+		completed.Response.Output = nil
+		if warning == "" {
+			warning = "completed response carried an unknown status"
+		}
 	}
+	if warning != "" {
+		logger.Warnf("ChatGPT %s: response_id=%q finish_reason=%q", warning, completed.Response.ID, finishReason)
+	}
+	if finishReason != "stop" {
+		return completed, chatGPTTerminalError(payload, "response."+finishReason)
+	}
+	return completed, nil
 }
 
 type chatGPTOutput struct {
@@ -318,7 +339,7 @@ func (output *chatGPTOutput) complete(event chatGPTResponseCompleted, hasToolCal
 	}
 	if !output.hasText && strings.TrimSpace(text) == "" {
 		logger.Warnf("ChatGPT completed without usable output: response_id=%q finish_reason=%q", event.Response.ID, "stop")
-		return "", "stop", ErrChatGPTNoUsableOutput
+		return "", "stop", errChatGPTNoUsableOutput
 	}
 	return text, "stop", nil
 }
@@ -589,10 +610,8 @@ func (c *ChatGPTClient) Complete(ctx context.Context, messages []Message) (strin
 		return "", errChatGPTStreamEndedEarly
 	}
 
-	tail, _, err := output.complete(completedResponse, false)
-	if err != nil {
-		return chatGPTEmptyOutputNotice, nil
-	}
+	// Legacy callers can pass an empty completion to the delivery guard.
+	tail, _, _ := output.complete(completedResponse, false)
 	content := text.String() + tail
 	logger.Debugf("ChatGPT Complete response: len=%d", len(content))
 	return content, nil
@@ -889,13 +908,11 @@ func (c *ChatGPTClient) CompleteStream(ctx context.Context, messages []Message) 
 					break
 				}
 				tail, finishReason, err := output.complete(completed, false)
-				if err != nil {
-					tail = chatGPTEmptyOutputNotice
-				}
 				ch <- StreamChunk{
 					Content:      tail,
 					Done:         true,
 					FinishReason: finishReason,
+					Error:        err,
 				}
 				return
 			}

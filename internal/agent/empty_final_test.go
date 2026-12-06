@@ -74,22 +74,32 @@ func emptyFinalTestAgent(t *testing.T, client ai.Client, toolOutput string) *Too
 }
 
 func TestChatGPTCompletionReachesTheAgentReply(t *testing.T) {
+	const empty = `{"type":"response.completed","response":{"id":"resp_empty","status":"completed","output":[]}}`
 	for _, tt := range []struct {
-		name     string
-		event    string
-		want     string
-		fallback bool
+		name   string
+		event  string
+		legacy string
+		want   string
+		calls  int32
 	}{
 		{
 			name:  "refusal",
 			event: `{"type":"response.completed","response":{"id":"resp_refusal","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"refusal","refusal":"I can't provide that information."}]}]}}`,
 			want:  "I can't provide that information.",
+			calls: 1,
 		},
 		{
-			name:     "empty",
-			event:    `{"type":"response.completed","response":{"id":"resp_empty","status":"completed","output":[]}}`,
-			want:     "⚠️ I couldn't generate a response (empty model output). Please retry.",
-			fallback: true,
+			name:   "legacy recovers empty completion",
+			event:  empty,
+			legacy: `{"type":"response.completed","response":{"id":"resp_legacy","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Recovered answer."}]}]}}`,
+			want:   "Recovered answer.",
+			calls:  2,
+		},
+		{
+			name:   "empty legacy result reaches the delivery guard",
+			event:  empty,
+			legacy: empty,
+			calls:  2,
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -97,9 +107,12 @@ func TestChatGPTCompletionReachesTheAgentReply(t *testing.T) {
 				t.Run(mode, func(t *testing.T) {
 					var calls atomic.Int32
 					server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-						calls.Add(1)
+						event := tt.event
+						if calls.Add(1) > 1 {
+							event = tt.legacy
+						}
 						w.Header().Set("Content-Type", "text/event-stream")
-						_, _ = fmt.Fprintf(w, "data: %s\n\n", tt.event)
+						_, _ = fmt.Fprintf(w, "data: %s\n\n", event)
 					}))
 					t.Cleanup(server.Close)
 					client := ai.NewChatGPTClient(ai.ProviderConfig{
@@ -116,11 +129,11 @@ func TestChatGPTCompletionReachesTheAgentReply(t *testing.T) {
 					if err != nil {
 						t.Fatalf("ProcessRequest: %v", err)
 					}
-					if response.Message != tt.want || response.IsFallback != tt.fallback {
-						t.Fatalf("reply = (%q, fallback=%v), want (%q, fallback=%v)", response.Message, response.IsFallback, tt.want, tt.fallback)
+					if response.Message != tt.want {
+						t.Fatalf("reply = %q, want %q", response.Message, tt.want)
 					}
-					if got := calls.Load(); got != 1 {
-						t.Fatalf("model requests = %d, want 1", got)
+					if got := calls.Load(); got != tt.calls {
+						t.Fatalf("model requests = %d, want %d", got, tt.calls)
 					}
 				})
 			}
