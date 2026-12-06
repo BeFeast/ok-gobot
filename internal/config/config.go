@@ -253,6 +253,7 @@ type Config struct {
 	Telegram       TelegramConfig       `mapstructure:"telegram"`
 	AI             AIConfig             `mapstructure:"ai"`
 	Auth           AuthConfig           `mapstructure:"auth"`
+	Security       SecurityConfig       `mapstructure:"security"`
 	API            APIConfig            `mapstructure:"api"`
 	Control        ControlConfig        `mapstructure:"control"`
 	Browser        BrowserConfig        `mapstructure:"browser"`
@@ -282,6 +283,16 @@ type Config struct {
 	LogLevel       string               `mapstructure:"log_level"`
 	SoulPath       string               `mapstructure:"soul_path"`  // Path to agent personality files (deprecated, use agents)
 	RolesPath      string               `mapstructure:"roles_path"` // Directory of role manifests to auto-register on startup
+}
+
+type SecurityConfig struct {
+	// ConfirmAfterUntrusted requires operator approval for host actions after
+	// untrusted content. Defaults to true; false restores legacy approval behavior.
+	ConfirmAfterUntrusted *bool `mapstructure:"confirm_after_untrusted"`
+}
+
+func (c SecurityConfig) RequiresUntrustedApproval() bool {
+	return c.ConfirmAfterUntrusted == nil || *c.ConfirmAfterUntrusted
 }
 
 // TelegramConfig holds Telegram bot configuration
@@ -640,6 +651,7 @@ func Load() (*Config, error) {
 	v.SetDefault("api.webhook_chat", int64(0))
 	v.SetDefault("artifacts.roots", []string{})
 	v.SetDefault("skills.trust_workspace_scripts", false)
+	v.SetDefault("security.confirm_after_untrusted", true)
 	v.SetDefault("obsidian.vault_dir", "")
 	v.SetDefault("obsidian.read_only", false)
 	v.SetDefault("tessera.enabled", false)
@@ -838,6 +850,7 @@ func LoadFrom(configPath string) (*Config, error) {
 	v.SetDefault("api.webhook_chat", int64(0))
 	v.SetDefault("artifacts.roots", []string{})
 	v.SetDefault("skills.trust_workspace_scripts", false)
+	v.SetDefault("security.confirm_after_untrusted", true)
 	v.SetDefault("obsidian.vault_dir", "")
 	v.SetDefault("obsidian.read_only", false)
 	v.SetDefault("tessera.enabled", false)

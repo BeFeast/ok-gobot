@@ -170,7 +170,11 @@ func TestTelegramLocalApproval(t *testing.T) {
 				t.Fatalf("expected plain prompt in originating chat, got %+v", prompt)
 			}
 			var markup telebot.ReplyMarkup
-			if err := json.Unmarshal([]byte(prompt.Markup), &markup); err != nil || len(markup.InlineKeyboard) != 1 || len(markup.InlineKeyboard[0]) != 2 {
+			rows := 1
+			if tc.tainted {
+				rows = 2
+			}
+			if err := json.Unmarshal([]byte(prompt.Markup), &markup); err != nil || len(markup.InlineKeyboard) != rows || len(markup.InlineKeyboard[0]) != 2 {
 				t.Fatalf("invalid approval keyboard: %s (%v)", prompt.Markup, err)
 			}
 			buttons := markup.InlineKeyboard[0]
@@ -194,6 +198,9 @@ func TestTelegramLocalApproval(t *testing.T) {
 			}
 			press("stranger", buttons[0].Data, strangerID, chat, errApprovalForbidden.Error())
 			press("other-chat", buttons[0].Data, requesterID, &telebot.Chat{ID: 1020}, errApprovalExpired.Error())
+			if !tc.tainted {
+				press("legacy-run-grant", "\fapprove_run|"+id, requesterID, chat, errApprovalExpired.Error())
+			}
 			if pending := testBot.approvalManager.Pending(); len(pending) != 1 || pending[0].ID != id {
 				t.Fatal("unauthorized callback changed pending approval")
 			}
@@ -233,6 +240,123 @@ func TestTelegramLocalApproval(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestTelegramRunApproval(t *testing.T) {
+	for _, toggleEstop := range []bool{false, true} {
+		name := "next run needs approval"
+		if toggleEstop {
+			name = "estop revokes grant even after reset"
+		}
+		t.Run(name, func(t *testing.T) {
+			tg := newFakeTelegramAPI(t)
+			client := &runApprovalAIClient{longCommand: "echo first-action # " + strings.Repeat("界", 700) + " audit-tail"}
+			testBot, store := newHubTestBot(t, tg, client, &tools.LocalCommand{WorkDir: t.TempDir()})
+			if toggleEstop {
+				client.onFirst = func() error {
+					if err := store.SetEmergencyStopEnabled(true); err != nil {
+						return err
+					}
+					return store.SetEmergencyStopEnabled(false)
+				}
+			}
+			sender := &telebot.User{ID: 71}
+			testBot.adminID = sender.ID
+			testBot.toolRegistry.Register(approvalWebFixture{})
+			testBot.approvalManager = NewApprovalManager(testBot.api)
+			testBot.InitializeApprovalSystem()
+			testBot.RegisterApprovalHandlers()
+			testBot.api.Handle(telebot.OnText, func(c telebot.Context) error { return testBot.handleMessage(t.Context(), c) })
+			chat := &telebot.Chat{ID: 1019, Type: telebot.ChatPrivate}
+			send := func(id int) {
+				testBot.api.ProcessUpdate(telebot.Update{Message: &telebot.Message{
+					ID: id, Sender: sender, Chat: chat, Text: "try two actions",
+				}})
+			}
+			awaitPrompt := func(afterID int) telegramRequest {
+				t.Helper()
+				return tg.waitForRequest(t, "a new tool approval prompt", botIntegrationWait, func(req telegramRequest) bool {
+					return req.MessageID > afterID && strings.Contains(req.Text, "Tool Approval Required")
+				})
+			}
+			press := func(prompt telegramRequest, run bool) {
+				t.Helper()
+				var markup telebot.ReplyMarkup
+				if err := json.Unmarshal([]byte(prompt.Markup), &markup); err != nil || len(markup.InlineKeyboard) != 2 || len(markup.InlineKeyboard[0]) != 2 || len(markup.InlineKeyboard[1]) != 1 {
+					t.Fatalf("invalid tool keyboard: %s (%v)", prompt.Markup, err)
+				}
+				button := markup.InlineKeyboard[0][1]
+				if run {
+					button = markup.InlineKeyboard[1][0]
+					if button.Text != "Approve for this run" || !strings.HasPrefix(button.Data, "\fapprove_run|") {
+						t.Fatalf("missing run approval button: %+v", button)
+					}
+				}
+				testBot.api.ProcessUpdate(telebot.Update{Callback: &telebot.Callback{
+					ID: button.Data, Data: button.Data, Sender: sender, Message: &telebot.Message{ID: prompt.MessageID, Chat: chat},
+				}})
+			}
+			send(1)
+			first := awaitPrompt(0)
+			if !strings.Contains(first.Text, "…") || strings.Contains(first.Text, "audit-tail") {
+				t.Fatal("long action was not truncated in the prompt")
+			}
+			if pending := testBot.approvalManager.Pending(); len(pending) != 1 || !strings.Contains(pending[0].Command, client.longCommand) {
+				t.Fatal("the pending approval lost the full action")
+			}
+			press(first, true)
+			if !toggleEstop {
+				notice := tg.waitForText(t, "Allowed for this run: local:", botIntegrationWait)
+				if !strings.Contains(notice.Text, "echo second-action") || !strings.Contains(notice.Text, "…") || strings.Contains(notice.Text, "notice-tail") {
+					t.Fatalf("expected a truncated notice for the second action, got %q", notice.Text)
+				}
+				tg.waitForText(t, "finished both actions", botIntegrationWait)
+				waitForInterruptBotIdle(t, testBot, chat.ID, botIntegrationWait)
+				send(2)
+			}
+			second := awaitPrompt(first.MessageID)
+			if toggleEstop != strings.Contains(second.Text, "echo second-action") {
+				t.Fatalf("unexpected next prompt: %q", second.Text)
+			}
+			press(second, false)
+			waitForInterruptBotIdle(t, testBot, chat.ID, botIntegrationWait)
+		})
+	}
+}
+
+type runApprovalAIClient struct {
+	longCommand string
+	onFirst     func() error
+}
+
+func (*runApprovalAIClient) Complete(context.Context, []ai.Message) (string, error) {
+	return "", errors.New("unexpected completion without tools")
+}
+
+func (client *runApprovalAIClient) CompleteWithTools(_ context.Context, messages []ai.ChatMessage, _ []ai.ToolDefinition) (*ai.ChatCompletionResponse, error) {
+	last := messages[len(messages)-1]
+	if last.Role == ai.RoleUser {
+		return aiToolCallResponse("web_fetch", `{"input":"sample page"}`), nil
+	}
+	command := client.longCommand
+	switch {
+	case strings.Contains(last.Content, "first-action"):
+		if client.onFirst != nil {
+			if err := client.onFirst(); err != nil {
+				return nil, err
+			}
+		}
+		command = "echo second-action # " + strings.Repeat("界", 200) + " notice-tail"
+	case strings.Contains(last.Content, "second-action"):
+		return aiTextResponse("finished both actions"), nil
+	case !untrusted.Present(last.Content):
+		return aiTextResponse("stopped"), nil
+	}
+	args, err := json.Marshal(map[string]string{"input": command})
+	if err != nil {
+		return nil, err
+	}
+	return aiToolCallResponse("local", string(args)), nil
 }
 
 type approvalAIClient struct {

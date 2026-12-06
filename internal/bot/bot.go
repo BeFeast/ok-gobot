@@ -129,7 +129,7 @@ type AIConfig struct {
 }
 
 // New creates a new bot instance
-func New(token string, store *storage.Store, jobService *runtime.JobService, aiClient ai.Client, aiCfg AIConfig, personality *agent.Personality, agentRegistry *agent.AgentRegistry, authCfg config.AuthConfig, groupsCfg config.GroupsConfig, ttsCfg config.TTSConfig, browserCfg config.BrowserConfig, obsidianCfg config.ObsidianConfig, sttCfg config.STTConfig, videoSummaryCfg config.VideoSummaryConfig, youtubeKaraokeCfg config.YouTubeKaraokeConfig, scheduler tools.CronScheduler, memoryManager *memory.MemoryManager, memoryExtraPaths []memory.ExtraPath, sessionMemoryEnabled bool, memoryStatus MemoryStatusProvider, contacts map[string]int64) (*Bot, error) {
+func New(token string, store *storage.Store, jobService *runtime.JobService, aiClient ai.Client, aiCfg AIConfig, personality *agent.Personality, agentRegistry *agent.AgentRegistry, authCfg config.AuthConfig, securityCfg config.SecurityConfig, groupsCfg config.GroupsConfig, ttsCfg config.TTSConfig, browserCfg config.BrowserConfig, obsidianCfg config.ObsidianConfig, sttCfg config.STTConfig, videoSummaryCfg config.VideoSummaryConfig, youtubeKaraokeCfg config.YouTubeKaraokeConfig, scheduler tools.CronScheduler, memoryManager *memory.MemoryManager, memoryExtraPaths []memory.ExtraPath, sessionMemoryEnabled bool, memoryStatus MemoryStatusProvider, contacts map[string]int64) (*Bot, error) {
 	pref := telebot.Settings{
 		Token:  token,
 		Poller: &telebot.LongPoller{Timeout: 10 * time.Second},
@@ -310,12 +310,16 @@ func New(token string, store *storage.Store, jobService *runtime.JobService, aiC
 			BackendOutcomeReporter: aiCfg.BackendOutcomeReporter,
 			MemoryMode:             aiCfg.MemoryMode,
 		},
-		ToolRegistry:           toolRegistry,
-		Scheduler:              scheduler,
-		MediaSender:            b,
-		Router:                 modelRouter,
-		MemoryManager:          memoryManager,
-		ConfirmUntrustedAction: b.confirmUntrustedAction,
+		ToolRegistry:             toolRegistry,
+		Scheduler:                scheduler,
+		MediaSender:              b,
+		Router:                   modelRouter,
+		MemoryManager:            memoryManager,
+		NewUntrustedApproval:     b.newUntrustedApproval,
+		DisableUntrustedApproval: !securityCfg.RequiresUntrustedApproval(),
+	}
+	if resolver.DisableUntrustedApproval {
+		log.Println("[startup] security.confirm_after_untrusted is off; legacy tool approvals apply")
 	}
 	b.hub = agent.NewRuntimeHubWithTimeout(resolver, aiCfg.TurnTimeout)
 	b.resolver = resolver

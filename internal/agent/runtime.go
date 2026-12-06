@@ -111,6 +111,17 @@ type RunRequest struct {
 	// OnBackgroundToolResult delivers the result of a tool still running after
 	// the foreground wait. It runs independently of the foreground callbacks.
 	OnBackgroundToolResult func(toolName, output string, err error)
+
+	untrustedApproval *runUntrustedApproval
+}
+
+type runUntrustedApprovalKey struct{}
+
+type runUntrustedApproval struct {
+	hub     *RuntimeHub
+	chatID  int64
+	root    context.Context
+	confirm func(context.Context, string) (bool, error)
 }
 
 // runSlot holds the state of a single active run.
@@ -197,9 +208,22 @@ func (h *RuntimeHub) Submit(req RunRequest) <-chan RunEvent {
 	}
 	ctx, cancel := context.WithTimeout(req.Context, timeout)
 	ctx = WithExecAllowed(ctx, req.ExecAllowed)
-	if confirm := h.resolver.ConfirmUntrustedAction; confirm != nil {
+	ctx = tools.WithUntrustedApprovalMode(ctx, h.resolver.DisableUntrustedApproval)
+	if newApproval := h.resolver.NewUntrustedApproval; newApproval != nil && !h.resolver.DisableUntrustedApproval {
+		approval := req.untrustedApproval
+		if approval == nil {
+			approval = &runUntrustedApproval{hub: h, chatID: req.ChatID, root: ctx, confirm: newApproval(req.ChatID)}
+		}
+		ctx = context.WithValue(ctx, runUntrustedApprovalKey{}, approval)
 		ctx = tools.WithUntrustedApproval(ctx, func(ctx context.Context, action string) (bool, error) {
-			return confirm(ctx, req.ChatID, action)
+			if err := approval.root.Err(); err != nil {
+				return false, err
+			}
+			approved, err := approval.confirm(ctx, action)
+			if rootErr := approval.root.Err(); rootErr != nil {
+				return false, rootErr
+			}
+			return approved, err
 		})
 	}
 	slot := &runSlot{cancel: cancel, chatID: req.ChatID, detached: req.Detached}
@@ -575,15 +599,20 @@ func (h *RuntimeHub) SubmitAndWait(ctx context.Context, chatID int64, task strin
 	job = job.WithDefaults()
 
 	subKey := SessionKey(fmt.Sprintf("subagent:%d:%d", chatID, time.Now().UnixNano()))
+	approval, _ := ctx.Value(runUntrustedApprovalKey{}).(*runUntrustedApproval)
+	if approval != nil && (approval.hub != h || approval.chatID != chatID) {
+		approval = nil
+	}
 
 	events := h.Submit(RunRequest{
-		SessionKey:  subKey,
-		ChatID:      chatID,
-		Content:     task,
-		Context:     ctx,
-		Job:         &job,
-		IsSubagent:  true,
-		ExecAllowed: ExecAllowedFromContext(ctx),
+		SessionKey:        subKey,
+		ChatID:            chatID,
+		Content:           task,
+		Context:           ctx,
+		Job:               &job,
+		IsSubagent:        true,
+		ExecAllowed:       ExecAllowedFromContext(ctx),
+		untrustedApproval: approval,
 	})
 
 	select {

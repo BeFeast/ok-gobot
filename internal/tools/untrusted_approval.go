@@ -8,6 +8,16 @@ import (
 )
 
 type untrustedApprovalKey struct{}
+type untrustedApprovalDisabledKey struct{}
+
+// WithUntrustedApprovalMode sets whether this run restores legacy approvals.
+func WithUntrustedApprovalMode(ctx context.Context, disabled bool) context.Context {
+	return context.WithValue(ctx, untrustedApprovalDisabledKey{}, disabled)
+}
+
+func needsUntrustedApproval(ctx context.Context) bool {
+	return untrusted.Seen(ctx) && ctx.Value(untrustedApprovalDisabledKey{}) != true
+}
 
 // WithUntrustedApproval binds operator confirmation to a foreground run's
 // lifetime, even when an invocation also has a background execution context.
@@ -27,7 +37,7 @@ func WithUntrustedApproval(ctx context.Context, request func(context.Context, st
 // KeepUntrustedApprovalForeground prevents the tool handoff timer from
 // expiring while a tainted run is waiting for the operator's decision.
 func KeepUntrustedApprovalForeground(ctx context.Context, toolName string) bool {
-	if !untrusted.Seen(ctx) {
+	if !needsUntrustedApproval(ctx) {
 		return false
 	}
 	switch toolName {
@@ -39,7 +49,7 @@ func KeepUntrustedApprovalForeground(ctx context.Context, toolName string) bool 
 }
 
 func confirmUntrustedAction(ctx context.Context, toolName, detail string) error {
-	if !untrusted.Seen(ctx) {
+	if !needsUntrustedApproval(ctx) {
 		return nil
 	}
 	if err := ctx.Err(); err != nil {

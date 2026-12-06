@@ -5,7 +5,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"sync/atomic"
 	"time"
+
+	"gopkg.in/telebot.v4"
 
 	"ok-gobot/internal/evidence"
 	"ok-gobot/internal/storage"
@@ -115,33 +118,65 @@ func (b *Bot) approveLocalCommand(ctx context.Context, chatID int64, command str
 	return b.approvalManager.RequestApproval(ctx, chatID, requesterID, command)
 }
 
-func (b *Bot) confirmUntrustedAction(ctx context.Context, chatID int64, action string) (bool, error) {
-	if chatID == 0 || b.approvalManager == nil {
-		return false, fmt.Errorf("no chat approval channel available")
-	}
-	requesterID, _ := ctx.Value(approvalRequesterKey{}).(int64)
-	if requesterID == 0 && b.adminID == 0 {
-		return false, fmt.Errorf("no requester or admin available for approval")
-	}
-	checkEstop := func() error {
-		enabled, err := b.store.IsEmergencyStopEnabled()
+func (b *Bot) newUntrustedApproval(chatID int64) func(context.Context, string) (bool, error) {
+	var grant atomic.Pointer[string]
+	checkEstop := func() (string, error) {
+		enabled, revision, err := b.store.EmergencyStopState()
 		if err != nil {
-			return fmt.Errorf("could not check estop state: %w", err)
+			return "", fmt.Errorf("could not check estop state: %w", err)
 		}
 		if enabled {
-			return fmt.Errorf("estop active")
+			return "", fmt.Errorf("estop active")
 		}
-		return nil
+		return revision, nil
 	}
-	if err := checkEstop(); err != nil {
-		return false, err
+	return func(ctx context.Context, action string) (bool, error) {
+		if chatID == 0 || b.approvalManager == nil {
+			return false, fmt.Errorf("no chat approval channel available")
+		}
+		requesterID, _ := ctx.Value(approvalRequesterKey{}).(int64)
+		if requesterID == 0 && b.adminID == 0 {
+			return false, fmt.Errorf("no requester or admin available for approval")
+		}
+		revision, err := checkEstop()
+		if err != nil {
+			return false, err
+		}
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		if active := grant.Load(); active != nil && *active == revision {
+			auditUntrustedAction(chatID, "run-grant-used", action)
+			go b.announceUntrustedAction(chatID, approvalPreview(action, 160))
+			return true, ctx.Err()
+		}
+		decision, err := b.approvalManager.requestToolApproval(ctx, chatID, requesterID, action)
+		if err != nil || decision == approvalDenied {
+			return false, err
+		}
+		current, err := checkEstop()
+		if err != nil {
+			return false, err
+		}
+		if current != revision {
+			return false, fmt.Errorf("estop changed during confirmation; approval expired")
+		}
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		if decision == approvalForRun {
+			grant.Store(&revision)
+		}
+		return true, nil
 	}
-	approved, err := b.approvalManager.requestToolApproval(ctx, chatID, requesterID, action)
-	if err != nil || !approved {
-		return false, err
+}
+
+func (b *Bot) announceUntrustedAction(chatID int64, preview string) {
+	_, err := b.api.Send(telebot.ChatID(chatID), "Allowed for this run: "+preview, &telebot.SendOptions{
+		ParseMode:             telebot.ModeDefault,
+		DisableWebPagePreview: true,
+	})
+	if err != nil {
+		log.Printf("[approval] could not send run grant notice: chatID=%d", chatID)
 	}
-	if err := checkEstop(); err != nil {
-		return false, err
-	}
-	return true, ctx.Err()
 }

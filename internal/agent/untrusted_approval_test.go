@@ -30,7 +30,7 @@ func TestUntrustedToolApproval(t *testing.T) {
 		{"cron", `{"command":"toggle","id":"1","state":"on"}`, "Job #1 enabled"},
 		{"ssh", `{"input":"echo remote"}`, "ssh-ran"},
 	} {
-		for _, decision := range []string{"clean", "allow", "deny", "unavailable"} {
+		for _, decision := range []string{"clean", "allow", "deny", "unavailable", "disabled"} {
 			t.Run(tc.name+"/"+decision, func(t *testing.T) {
 				workDir := t.TempDir()
 				if err := os.WriteFile(filepath.Join(workDir, "ssh"), []byte("#!/bin/sh\necho ssh-ran\n"), 0o700); err != nil {
@@ -51,7 +51,7 @@ func TestUntrustedToolApproval(t *testing.T) {
 				registry.Register(tools.NewCronTool(scheduler, 1).WithExecJobs(true))
 				registry.Register(&tools.SSHTool{})
 				client := &approvalSequenceClient{name: tc.name, args: tc.args, fetch: decision != "clean"}
-				ctx := t.Context()
+				ctx := tools.WithUntrustedApprovalMode(t.Context(), decision == "disabled")
 				prompts := 0
 				if decision != "unavailable" {
 					ctx = tools.WithUntrustedApproval(ctx, func(_ context.Context, action string) (bool, error) {
@@ -79,7 +79,7 @@ func TestUntrustedToolApproval(t *testing.T) {
 				if prompts != wantPrompts {
 					t.Fatalf("approval prompts = %d, want %d", prompts, wantPrompts)
 				}
-				if decision == "clean" || decision == "allow" {
+				if decision == "clean" || decision == "allow" || decision == "disabled" {
 					if denial != nil || !strings.Contains(client.result, tc.output) {
 						t.Fatalf("tool did not run: result=%q denial=%v", client.result, denial)
 					}
@@ -94,7 +94,7 @@ func TestUntrustedToolApproval(t *testing.T) {
 						t.Fatal("a denied tool executed")
 					}
 				}
-				if tc.name == "local" && (legacyCalls == 1) != (decision == "clean") {
+				if tc.name == "local" && (legacyCalls == 1) != (decision == "clean" || decision == "disabled") {
 					t.Fatalf("legacy local approval calls = %d for %s", legacyCalls, decision)
 				}
 			})

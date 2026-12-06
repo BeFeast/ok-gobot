@@ -62,6 +62,11 @@ auth:
   allowed_users: []
   admin_id: 0  # Set your Telegram user ID; a denied DM shows it.
 
+# Keep confirmation for host actions after untrusted content (default: true).
+# Set to false to restore legacy approvals. Restart the bot after changing it.
+security:
+  confirm_after_untrusted: true
+
 # HTTP API configuration
 api:
   enabled: false  # Set to true to enable HTTP API

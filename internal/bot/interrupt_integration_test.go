@@ -419,7 +419,7 @@ func newHubTestBot(t *testing.T, tg *fakeTelegramAPI, aiClient ai.Client, tool t
 		ackManager:     NewAckHandleManager(),
 	}
 	resolver.MediaSender = testBot
-	resolver.ConfirmUntrustedAction = testBot.confirmUntrustedAction
+	resolver.NewUntrustedApproval = testBot.newUntrustedApproval
 	return testBot, store
 }
 

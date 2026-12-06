@@ -204,7 +204,7 @@ func (l *LocalCommand) Execute(ctx context.Context, args ...string) (string, err
 	if l.ApprovalFunc == nil {
 		return "", fmt.Errorf("local command approval is not configured")
 	}
-	if untrusted.Seen(ctx) {
+	if needsUntrustedApproval(ctx) {
 		if err := confirmUntrustedAction(ctx, l.Name(), fmt.Sprintf("run %q (working directory %q)", command, l.WorkDir)); err != nil {
 			return "", err
 		}
