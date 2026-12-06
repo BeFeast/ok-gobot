@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 )
 
@@ -62,26 +61,14 @@ func TestCompleteStreamWithToolsKeepsParallelToolCallsApart(t *testing.T) {
 		httpClient: &http.Client{},
 	}
 
-	const marker = "\n__TOOL_CALLS__:"
-	var payload string
-	for chunk := range c.CompleteStreamWithTools(context.Background(), []ChatMessage{{Role: "user", Content: "compare a and b"}}, nil) {
-		if chunk.Error != nil {
-			t.Fatalf("stream returned an error: %v", chunk.Error)
-		}
-		if idx := strings.Index(chunk.Content, marker); idx >= 0 && payload == "" {
-			payload = chunk.Content[idx+len(marker):]
-		}
-	}
-	if payload == "" {
-		t.Fatal("no tool calls delivered")
+	content, terminal := collectWatchdogChunks(t, c.CompleteStreamWithTools(context.Background(), []ChatMessage{{Role: "user", Content: "compare a and b"}}, nil))
+	if content != "" || terminal.Error != nil || !terminal.Done || terminal.FinishReason != "tool_calls" {
+		t.Fatalf("content = %q, terminal chunk = %+v", content, terminal)
 	}
 
-	var toolCalls []ToolCall
-	if err := json.Unmarshal([]byte(payload), &toolCalls); err != nil {
-		t.Fatalf("tool call payload is not valid JSON: %v (%q)", err, payload)
-	}
+	toolCalls := terminal.ToolCalls
 	if len(toolCalls) != 2 {
-		t.Fatalf("got %d tool calls, want 2: %q", len(toolCalls), payload)
+		t.Fatalf("got %d tool calls, want 2: %+v", len(toolCalls), toolCalls)
 	}
 	want := map[string]string{
 		"call_a": `{"url":"https://a.example/one"}`,

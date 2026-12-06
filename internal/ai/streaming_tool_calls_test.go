@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 )
 
@@ -17,7 +16,7 @@ import (
 //
 // That ordering is the whole point of the fixture. The client used to announce
 // the terminal chunk on the finish_reason delta while the tool call was still
-// buffered, and built the marker chunk only at [DONE] — which the consumer,
+// buffered, and delivered the calls only at [DONE] — which the consumer,
 // already stopped, never read. The turn then looked like a model that said
 // nothing at all.
 func toolCallSSEServer(t *testing.T) *httptest.Server {
@@ -70,35 +69,23 @@ func TestCompleteStreamWithToolsEmitsToolCallsOnFinishReasonChunk(t *testing.T) 
 		httpClient: &http.Client{},
 	}
 
-	const marker = "\n__TOOL_CALLS__:"
-	var payload string
-	// The agent loop stops reading at the first Done chunk, so anything the
-	// caller needs must have arrived by then. Recording the payload only until
-	// Done is what makes this test fail on the old ordering.
-	done := false
+	var terminal StreamChunk
 	for chunk := range c.CompleteStreamWithTools(context.Background(), []ChatMessage{{Role: "user", Content: "draw two cats"}}, nil) {
 		if chunk.Error != nil {
 			t.Fatalf("stream returned an error: %v", chunk.Error)
 		}
-		if done {
-			continue
+		if chunk.Content != "" {
+			t.Fatalf("tool-only stream emitted text: %q", chunk.Content)
 		}
-		if idx := strings.Index(chunk.Content, marker); idx >= 0 {
-			payload = chunk.Content[idx+len(marker):]
-		}
-		if chunk.Done {
-			done = true
+		if chunk.Done && !terminal.Done {
+			terminal = chunk
 		}
 	}
 
-	if payload == "" {
-		t.Fatal("the stream reached Done without delivering the buffered tool calls: the agent loop stops there, so the call is lost and the turn reads to the user as empty model output")
+	if !terminal.Done || terminal.FinishReason != "tool_calls" {
+		t.Fatalf("expected tool_calls terminal chunk, got %+v", terminal)
 	}
-
-	var toolCalls []ToolCall
-	if err := json.Unmarshal([]byte(payload), &toolCalls); err != nil {
-		t.Fatalf("tool call payload is not valid JSON: %v (%q)", err, payload)
-	}
+	toolCalls := terminal.ToolCalls
 	if len(toolCalls) != 1 {
 		t.Fatalf("got %d tool calls, want 1", len(toolCalls))
 	}

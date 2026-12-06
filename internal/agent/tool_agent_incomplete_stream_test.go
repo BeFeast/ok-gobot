@@ -36,8 +36,11 @@ func (c *incompleteStreamClient) CompleteStreamWithTools(context.Context, []ai.C
 	ch := make(chan ai.StreamChunk, 2)
 	ch <- ai.StreamChunk{Content: "Partial answer "}
 	ch <- ai.StreamChunk{
-		Content: `
-__TOOL_CALLS__:[{"id":"call_partial","type":"function","function":{"name":"trap","arguments":"{\"input\":\"never\"}"}}]`,
+		ToolCalls: []ai.ToolCall{{
+			ID:       "call_partial",
+			Type:     "function",
+			Function: ai.FunctionCall{Name: "trap", Arguments: `{"input":"never"}`},
+		}},
 		Done:         true,
 		FinishReason: "incomplete",
 	}

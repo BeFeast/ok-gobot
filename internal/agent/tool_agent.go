@@ -674,7 +674,6 @@ func (a *ToolCallingAgent) processWithStreamingClient(
 		}()
 	}
 
-	const toolCallMarker = "\n__TOOL_CALLS__:"
 	var contentBuilder strings.Builder
 	filter := thinkFilter{emit: func(text string) {
 		contentBuilder.WriteString(text)
@@ -682,7 +681,7 @@ func (a *ToolCallingAgent) processWithStreamingClient(
 			a.onDelta(text)
 		}
 	}}
-	var toolCallsJSON string
+	var toolCalls []ai.ToolCall
 	var terminalFinishReason string
 	var streamedImages []ai.InlineImage
 	receivedText := false
@@ -715,25 +714,13 @@ func (a *ToolCallingAgent) processWithStreamingClient(
 
 		streamedImages = append(streamedImages, chunk.Images...)
 
-		content := chunk.Content
-
-		// Detect the tool-calls marker embedded in the content.
-		if idx := strings.Index(content, toolCallMarker); idx >= 0 {
-			// Emit any text that precedes the marker.
-			if idx > 0 {
-				filter.write(content[:idx])
-			}
-			toolCallsJSON = content[idx+len(toolCallMarker):]
-			drain()
-			break
-		}
-
-		if content != "" {
+		if chunk.Content != "" {
 			receivedText = true
-			filter.write(content)
+			filter.write(chunk.Content)
 		}
 
 		if chunk.Done {
+			toolCalls = chunk.ToolCalls
 			break
 		}
 	}
@@ -748,23 +735,12 @@ func (a *ToolCallingAgent) processWithStreamingClient(
 
 	filter.finish()
 
-	// Parse tool calls from the marker payload.
-	var toolCalls []ai.ToolCall
-	if toolCallsJSON != "" {
-		if err := json.Unmarshal([]byte(toolCallsJSON), &toolCalls); err != nil {
-			logger.Warnf("ToolAgent: failed to parse streaming tool calls: %v", err)
-		}
+	finishReason := terminalFinishReason
+	if len(toolCalls) > 0 && finishReason != "incomplete" {
 		// When tool calls follow streamed text, signal the caller to discard the text.
-		if len(toolCalls) > 0 && terminalFinishReason != "incomplete" && a.onDeltaReset != nil {
+		if a.onDeltaReset != nil {
 			a.onDeltaReset()
 		}
-	}
-
-	finishReason := terminalFinishReason
-	if finishReason == "incomplete" {
-		// Keep the terminal state even if the truncated stream contained a
-		// parseable tool marker; ProcessRequest must not execute that payload.
-	} else if len(toolCalls) > 0 {
 		finishReason = "tool_calls"
 	} else if finishReason == "" {
 		finishReason = "stop"

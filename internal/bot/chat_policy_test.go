@@ -130,7 +130,7 @@ func newChatPolicyTestBot(t *testing.T, tg *fakeTelegramAPI, groupMode string) (
 		ToolRegistry: registry,
 	}
 
-	return &Bot{
+	testBot := &Bot{
 		api:          api,
 		store:        store,
 		ai:           aiClient,
@@ -153,7 +153,11 @@ func newChatPolicyTestBot(t *testing.T, tg *fakeTelegramAPI, groupMode string) (
 		mediaGroupBuf:  NewMediaGroupBuffer(),
 		queueManager:   NewQueueManager(),
 		ackManager:     NewAckHandleManager(),
-	}, aiClient
+	}
+	// Runs before the store cleanup registered above: an interactive reply can
+	// still be written to the outbox after the run released the queue.
+	t.Cleanup(func() { waitForReplyDeliveries(t, testBot) })
+	return testBot, aiClient
 }
 
 // TestDirectMessagePolicy_EveryMessageIsAnAgentTurn is the core of the new

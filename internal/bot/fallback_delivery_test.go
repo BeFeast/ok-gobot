@@ -153,7 +153,7 @@ func newEmptyFinalTestBot(t *testing.T, tg *fakeTelegramAPI) (*Bot, *storage.Sto
 		ToolRegistry: registry,
 	}
 
-	return &Bot{
+	testBot := &Bot{
 		api:          api,
 		store:        store,
 		ai:           aiClient,
@@ -175,7 +175,11 @@ func newEmptyFinalTestBot(t *testing.T, tg *fakeTelegramAPI) (*Bot, *storage.Sto
 		mediaGroupBuf:  NewMediaGroupBuffer(),
 		queueManager:   NewQueueManager(),
 		ackManager:     NewAckHandleManager(),
-	}, store
+	}
+	// Runs before the store cleanup registered above: an interactive reply can
+	// still be written to the outbox after the run released the queue.
+	t.Cleanup(func() { waitForReplyDeliveries(t, testBot) })
+	return testBot, store
 }
 
 type instantTool struct{ name string }
