@@ -122,6 +122,7 @@ type fakeTelegramAPI struct {
 	markdownSendFailures int
 	approvalSendFailure  bool
 	rejectRequest        func(telegramRequest) (int, string)
+	beforeResponse       func(telegramRequest)
 	updates              chan struct{}
 }
 
@@ -132,6 +133,7 @@ type telegramRequest struct {
 	Action     string
 	ChatID     int64
 	MessageID  int
+	ReplyToID  int
 	Commands   string // raw JSON for setMyCommands
 	Markup     string
 	CallbackID string
@@ -185,6 +187,7 @@ func (f *fakeTelegramAPI) handle(w http.ResponseWriter, r *http.Request) {
 		ParseMode:  payload["parse_mode"],
 		Action:     payload["action"],
 		ChatID:     parseInt64(payload["chat_id"]),
+		ReplyToID:  int(parseInt64(payload["reply_to_message_id"])),
 		Commands:   payload["commands"],
 		Markup:     payload["reply_markup"],
 		CallbackID: payload["callback_query_id"],
@@ -217,6 +220,9 @@ func (f *fakeTelegramAPI) handle(w http.ResponseWriter, r *http.Request) {
 	}
 	f.mu.Unlock()
 
+	if f.beforeResponse != nil {
+		f.beforeResponse(req)
+	}
 	select {
 	case f.updates <- struct{}{}:
 	default:

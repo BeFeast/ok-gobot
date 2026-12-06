@@ -34,7 +34,7 @@ func sessionKeyForChat(chat *telebot.Chat) agent.SessionKey {
 // path and renders the resulting events back to Telegram. New feature work should
 // land on the chat/jobs runtime contract instead of expanding this flow.
 func (b *Bot) processViaHub(ctx context.Context, delivery telegramDelivery, sessionKey agent.SessionKey, content, session string) error {
-	return b.processViaHubWithContent(ctx, delivery, sessionKey, content, nil, session, nil, b.ackManager.Peek(delivery.Chat.ID))
+	return b.processViaHubWithContent(ctx, delivery, sessionKey, content, nil, session, nil, b.ackManager.Peek(delivery.Chat.ID), nil)
 }
 
 func (b *Bot) runViaHubAsync(
@@ -52,7 +52,7 @@ func (b *Bot) runViaHubAsync(
 	turnAck := b.ackManager.Peek(chatID)
 
 	go func() {
-		defer func() {
+		finishRun := func() {
 			if runToken == "" {
 				return
 			}
@@ -77,9 +77,10 @@ func (b *Bot) runViaHubAsync(
 					b.runViaHubAsync(ctx, telegramDelivery{Chat: delivery.Chat}, sessionKey, qContent, nil, session, qOverrides, errorText, nextToken)
 				})
 			}
-		}()
+		}
+		defer finishRun()
 
-		if err := b.processViaHubWithContent(ctx, delivery, sessionKey, content, userContent, session, overrides, turnAck); err != nil {
+		if err := b.processViaHubWithContent(ctx, delivery, sessionKey, content, userContent, session, overrides, turnAck, finishRun); err != nil {
 			log.Printf("[bot] async hub run failed for session %s: %v", sessionKey, err)
 			if errorText != "" {
 				b.api.Send(delivery.Chat, errorText) //nolint:errcheck
@@ -97,6 +98,7 @@ func (b *Bot) processViaHubWithContent(
 	session string,
 	overrides *agent.RunOverrides,
 	turnAck *AckHandle,
+	onReplyReady func(),
 ) error {
 	// Clear inherited authority on queued, combined, media or synthetic turns.
 	ctx = tesseraRunContext(ctx, delivery, content, len(userContent) > 0)
@@ -454,34 +456,16 @@ func (b *Bot) processViaHubWithContent(
 		liveEditor.Stop()
 	}
 
-	// Rich Messages accept up to 32768 UTF-8 characters and natively render the
-	// GitHub-flavored Markdown produced by the model.
-	chunks := splitMessage(msg, maxTelegramRichMessageLen)
-
 	ackHandle := b.ackManager.TakeIfCurrent(turnAck)
-	if result.IsFallback {
-		b.updateAckStatus(ackHandle, jobStatusFailed, fallbackStatusDetail)
+	replyToID := replyTarget.MessageID
+	if replyToID == -1 && delivery.Message != nil {
+		replyToID = delivery.Message.ID
 	}
-	delivered := true
-	for i, chunk := range chunks {
-		sendOpts := &telebot.SendOptions{}
-		if i == 0 {
-			switch {
-			case replyTarget.MessageID == -1:
-				sendOpts.ReplyTo = delivery.Message
-			case replyTarget.MessageID > 0:
-				sendOpts.ReplyTo = &telebot.Message{ID: replyTarget.MessageID}
-			}
-		}
-		if _, err := b.sendTelegramRichMarkdown(delivery.Chat, chunk, sendOpts); err != nil {
-			delivered = false
-			log.Printf("[bot] failed to send chunk %d for chat %d: %v", i, chatID, err)
-		}
-	}
-	if !delivered {
-		b.reportReplyDeliveryFailure(delivery.Chat, ackHandle)
-	} else if !result.IsFallback {
-		b.removeAckAfterReply(ackHandle)
+	var deliverDM func()
+	if delivery.Chat.Type == telebot.ChatPrivate {
+		deliverDM = b.prepareInteractiveReply(delivery.Chat, msg, replyToID, ackHandle, result.IsFallback)
+	} else {
+		b.deliverHubReply(delivery.Chat, msg, replyToID, ackHandle, result.IsFallback)
 	}
 
 	// Persist to scoped daily memory.
@@ -523,8 +507,39 @@ func (b *Bot) processViaHubWithContent(
 		log.Printf("[bot] stored the question without the synthetic fallback reply")
 	}
 
+	if deliverDM != nil {
+		// The answer and its history are ready. Telegram delivery can take
+		// longer than a new turn, so release the active run before any send.
+		if onReplyReady != nil {
+			onReplyReady()
+		}
+		stopTyping()
+		deliverDM()
+	}
 	log.Printf("[bot] session %s processed (agent: %s)", sessionKey, profileName)
 	return nil
+}
+
+func (b *Bot) deliverHubReply(chat *telebot.Chat, text string, replyToID int, ack *AckHandle, fallback bool) {
+	if fallback {
+		b.updateAckStatus(ack, jobStatusFailed, fallbackStatusDetail)
+	}
+	delivered := true
+	for i, chunk := range splitMessage(text, maxTelegramRichMessageLen) {
+		options := &telebot.SendOptions{}
+		if i == 0 && replyToID > 0 {
+			options.ReplyTo = &telebot.Message{ID: replyToID}
+		}
+		if _, err := b.sendTelegramRichMarkdown(chat, chunk, options); err != nil {
+			delivered = false
+			log.Printf("[bot] failed to send chunk %d for chat %d: %v", i, chat.ID, err)
+		}
+	}
+	if !delivered {
+		b.reportReplyDeliveryFailure(chat, ack)
+	} else if !fallback {
+		b.removeAckAfterReply(ack)
+	}
 }
 
 const backgroundToolOutboxOrigin = "background_tool"
