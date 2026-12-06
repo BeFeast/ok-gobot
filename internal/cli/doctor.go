@@ -4,11 +4,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
+	"net"
 	"net/netip"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -18,6 +24,7 @@ import (
 	"ok-gobot/internal/browser"
 	"ok-gobot/internal/config"
 	"ok-gobot/internal/control"
+	"ok-gobot/internal/storage"
 )
 
 // ANSI color codes
@@ -43,47 +50,45 @@ func newDoctorCommand(cfg *config.Config) *cobra.Command {
 		Short: "Run diagnostics to check system health",
 		Long:  `Verify that all required dependencies and configurations are properly set up.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			fmt.Println("🦞 ok-gobot diagnostics")
-			fmt.Println("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
-			fmt.Println()
+			out := cmd.OutOrStdout()
+			fmt.Fprintln(out, "🦞 ok-gobot diagnostics")
+			fmt.Fprintln(out, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+			fmt.Fprintln(out)
 
-			var results []checkResult
 			var hasFailures bool
-
-			// Run all checks
-			results = append(results, checkConfigFile(cfg))
-			results = append(results, checkTelegramToken(cfg))
-			results = append(results, checkProvider(cfg)...)
-			results = append(results, checkStoragePath(cfg))
-			results = append(results, checkSecuritySettings(cfg)...)
-			results = append(results, checkPDFToText())
-			results = append(results, checkWhisper())
-			results = append(results, checkFFmpeg())
-			results = append(results, checkBrowser(cmd.Context(), cfg, runRemoteBrowserCheck)...)
-
-			// Print results
-			for _, result := range results {
-				printResult(result)
-				if result.required && !result.passed && !result.warning {
-					hasFailures = true
+			report := func(results ...checkResult) {
+				for _, result := range results {
+					printResult(out, result)
+					if result.required && !result.passed && !result.warning {
+						hasFailures = true
+					}
 				}
 			}
+			report(checkConfigFile(cfg))
+			report(checkTelegramToken(cfg))
+			report(checkProvider(cfg)...)
+			report(checkStorage(cmd.Context(), cfg))
+			report(checkSecuritySettings(cfg)...)
+			report(checkPDFToText())
+			report(checkWhisper())
+			report(checkFFmpeg())
+			report(checkBrowser(cmd.Context(), cfg, runRemoteBrowserCheck)...)
 
-			fmt.Println()
-			fmt.Println("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+			fmt.Fprintln(out)
+			fmt.Fprintln(out, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
 
 			if hasFailures {
-				fmt.Printf("%s✗ Some required checks failed%s\n", colorRed, colorReset)
+				fmt.Fprintf(out, "%s✗ Some required checks failed%s\n", colorRed, colorReset)
 				return fmt.Errorf("diagnostics failed")
 			}
 
-			fmt.Printf("%s✓ All required checks passed%s\n", colorGreen, colorReset)
+			fmt.Fprintf(out, "%s✓ All required checks passed%s\n", colorGreen, colorReset)
 			return nil
 		},
 	}
 }
 
-func printResult(result checkResult) {
+func printResult(out io.Writer, result checkResult) {
 	var symbol, color, typeLabel string
 
 	switch {
@@ -108,13 +113,13 @@ func printResult(result checkResult) {
 		typeLabel = fmt.Sprintf(" %s[optional]%s", colorCyan, colorReset)
 	}
 
-	fmt.Printf("%s%s%s %s%s", color, symbol, colorReset, result.name, typeLabel)
+	fmt.Fprintf(out, "%s%s%s %s%s", color, symbol, colorReset, result.name, typeLabel)
 
 	if result.message != "" {
-		fmt.Printf("\n  %s%s%s", color, result.message, colorReset)
+		fmt.Fprintf(out, "\n  %s%s%s", color, result.message, colorReset)
 	}
 
-	fmt.Println()
+	fmt.Fprintln(out)
 }
 
 func checkConfigFile(cfg *config.Config) checkResult {
@@ -147,7 +152,7 @@ func checkConfigFile(cfg *config.Config) checkResult {
 	var yamlData map[string]interface{}
 	if err := yaml.Unmarshal(data, &yamlData); err != nil {
 		result.passed = false
-		result.message = fmt.Sprintf("Invalid YAML syntax: %v", err)
+		result.message = "Invalid YAML configuration: " + SafeConfigError(err)
 		return result
 	}
 
@@ -219,120 +224,188 @@ func checkProvider(cfg *config.Config) []checkResult {
 	}
 	probe := ai.ProbeProvider(ctx, pcfg, droidCfg)
 
+	result := checkResult{name: label, required: true}
 	switch probe.Status {
 	case ai.ProbeOK:
-		okMsg := fmt.Sprintf("%s: ok (model %s, latency %dms)", provider, probe.Model, probe.Latency.Milliseconds())
-		// Surface qualified results (e.g. "auth probe inconclusive: …") so a
-		// green check never hides a caveat the probe took care to record.
-		if detail := strings.TrimSpace(probe.Detail); detail != "" && strings.Contains(detail, "inconclusive") {
-			okMsg += " — " + detail
-		}
-		return []checkResult{{
-			name:     label,
-			required: true,
-			passed:   true,
-			message:  okMsg,
-		}}
-
+		result.passed = true
+		result.message = fmt.Sprintf("OK (model %s, latency %dms)", probe.Model, probe.Latency.Milliseconds())
 	case ai.ProbeAuthFailed:
-		msg := fmt.Sprintf("%s: authentication failed (check API key)", provider)
-		return []checkResult{{
-			name:     label,
-			required: true,
-			message:  msg,
-		}}
-
+		result.message = "Authentication failed (check provider credentials)"
 	case ai.ProbeEndpointUnreachable:
-		msg := fmt.Sprintf("%s: endpoint unreachable (check base_url)", provider)
-		if probe.Detail != "" {
-			msg += "\n  " + probe.Detail
+		if provider == "droid" {
+			result.message = fmt.Sprintf("%s executable not found", probe.Backend)
+		} else {
+			result.message = fmt.Sprintf("Endpoint unreachable or invalid response (check base_url: %s)", doctorEndpoint(probe.BaseURL))
 		}
-		return []checkResult{{
-			name:     label,
-			required: true,
-			message:  msg,
-		}}
-
 	case ai.ProbeModelNotFound:
-		available := ""
-		if len(probe.AvailableModels) > 0 {
-			shown := probe.AvailableModels
-			if len(shown) > 5 {
-				shown = shown[:5]
-			}
-			available = strings.Join(shown, ", ")
-			if len(probe.AvailableModels) > 5 {
-				available += fmt.Sprintf(" … and %d more", len(probe.AvailableModels)-5)
-			}
-		}
-		msg := fmt.Sprintf("%s: model %s not found", provider, probe.Model)
-		if available != "" {
-			msg += fmt.Sprintf(" (available: %s)", available)
-		}
-		return []checkResult{{
-			name:     label,
-			required: true,
-			warning:  true,
-			message:  msg,
-		}}
-
+		result.warning = true
+		result.message = fmt.Sprintf("Model %s not found", probe.Model)
+	case ai.ProbeQuotaFailed:
+		result.message = "Provider quota exhausted"
+	case ai.ProbeRateLimited:
+		result.message = "Provider rate limit reached"
+	case ai.ProbeToolMissing:
+		result.message = "Required provider tool is unavailable"
 	case ai.ProbeSkipped:
-		return []checkResult{{
-			name:     label,
-			required: true,
-			passed:   false,
-			message:  fmt.Sprintf("%s: %s", provider, probe.Detail),
-		}}
-
+		result.message = "Provider check skipped (configure base_url for custom providers)"
 	default:
-		return []checkResult{{
-			name:     label,
-			required: true,
-			message:  probe.Detail,
-		}}
+		result.message = "Provider check failed"
 	}
+	// Probe details and model lists can contain arbitrary provider responses.
+	if !result.passed && probe.HTTPStatus != 0 {
+		result.message += fmt.Sprintf(" (HTTP %d)", probe.HTTPStatus)
+	}
+	return []checkResult{result}
 }
 
-func checkStoragePath(cfg *config.Config) checkResult {
+func checkStorage(ctx context.Context, cfg *config.Config) checkResult {
 	result := checkResult{
-		name:     "Storage path",
+		name:     "SQLite storage",
 		required: true,
 	}
 
 	if cfg.StoragePath == "" {
-		result.passed = false
 		result.message = "Storage path not configured"
 		return result
 	}
 
-	// Get directory
-	dir := filepath.Dir(cfg.StoragePath)
+	// storage_path may be a SQLite DSN (file: prefix, ?params); the bot passes
+	// it to the driver unchanged, so check the file it names.
+	dbPath := sqliteFilePath(cfg.StoragePath)
 
-	// Check if directory exists
-	if _, err := os.Stat(dir); os.IsNotExist(err) {
-		// Try to create it
-		if err := os.MkdirAll(dir, 0755); err != nil {
-			result.passed = false
-			result.message = fmt.Sprintf("Directory doesn't exist and cannot be created: %s", dir)
+	// A fresh install has no database until the first start creates it.
+	// Report that as a warning so the documented doctor-then-start flow works,
+	// and leave the path untouched. Deploy gates set requireStorageEnv: there a
+	// missing database means doctor is looking at a different path than the
+	// running service, which must fail.
+	if _, err := os.Stat(dbPath); errors.Is(err, os.ErrNotExist) {
+		if os.Getenv(requireStorageEnv) == "1" {
+			result.message = fmt.Sprintf("Database does not exist: %s", dbPath)
 			return result
 		}
-		result.passed = true
-		result.message = fmt.Sprintf("Created directory: %s", dir)
+		if dir := nearestExistingDir(filepath.Dir(dbPath)); dir == "" || syscall.Access(dir, accessWriteOK) != nil {
+			result.message = fmt.Sprintf("Database does not exist and cannot be created (no writable parent directory): %s", dbPath)
+			return result
+		}
+		result.warning = true
+		result.message = fmt.Sprintf("Not created yet (the first start creates it): %s", dbPath)
 		return result
 	}
 
-	// Check if writable
-	testFile := filepath.Join(dir, ".ok-gobot-write-test")
-	if err := os.WriteFile(testFile, []byte("test"), 0644); err != nil {
-		result.passed = false
-		result.message = fmt.Sprintf("Directory not writable: %s", dir)
+	store, err := storage.OpenReadOnly(dbPath)
+	if err != nil {
+		result.message = err.Error()
 		return result
 	}
-	os.Remove(testFile)
+	defer store.Close()
+
+	// Ping opens a connection. Read the schema version as well to verify
+	// that SQLite can read the database without depending on its schema age.
+	var schemaVersion int
+	if err := store.DB().QueryRowContext(ctx, "PRAGMA schema_version").Scan(&schemaVersion); err != nil {
+		result.message = fmt.Sprintf("Could not read database: %v", err)
+		return result
+	}
 
 	result.passed = true
-	result.message = fmt.Sprintf("Exists and writable: %s", dir)
+	result.message = fmt.Sprintf("Readable: %s", dbPath)
 	return result
+}
+
+// yamlLinePattern matches only the line prefix of a YAML diagnostic: a syntax
+// error ("yaml: line N: ...") or the first entry of an unmarshal error list
+// ("yaml: unmarshal errors:\n  line N: ..."). Text elsewhere in an error can
+// come from the file, so it is never searched.
+var yamlLinePattern = regexp.MustCompile(`yaml: (?:unmarshal errors:\n\s*)?line (\d+):`)
+
+// SafeConfigError describes a configuration load or parse error without
+// echoing values from the file: YAML and decoder errors can quote them, so
+// only the error class and the line number are kept.
+func SafeConfigError(err error) string {
+	switch {
+	case err == nil:
+		return "no error"
+	case errors.Is(err, fs.ErrPermission):
+		return "permission denied"
+	case errors.Is(err, fs.ErrNotExist):
+		return "file not found"
+	}
+	text := err.Error()
+	// Decoder errors name fields and values from the file; classify them
+	// before looking for a YAML line number.
+	if strings.Contains(text, "decoding") || strings.Contains(text, "cannot parse") {
+		return "a field has the wrong type"
+	}
+	if m := yamlLinePattern.FindStringSubmatch(text); m != nil {
+		return "YAML error at line " + m[1] + " (syntax, or a value of the wrong kind)"
+	}
+	return "unreadable or invalid (check readability, syntax and field types)"
+}
+
+// sqliteFilePath returns the filesystem path of a storage_path that may be
+// written as a SQLite DSN.
+func sqliteFilePath(path string) string {
+	if rest, ok := strings.CutPrefix(path, "file:"); ok {
+		// SQLite URI: drop query and fragment, an empty or localhost
+		// authority, and decode %XX escapes the way SQLite does.
+		if i := strings.IndexAny(rest, "?#"); i >= 0 {
+			rest = rest[:i]
+		}
+		if after, ok := strings.CutPrefix(rest, "//"); ok {
+			if i := strings.IndexByte(after, '/'); i >= 0 {
+				rest = after[i:]
+			} else {
+				rest = ""
+			}
+		}
+		if decoded, err := url.PathUnescape(rest); err == nil {
+			rest = decoded
+		}
+		return rest
+	}
+	// Plain path: the driver strips ?params and uses the rest literally.
+	if i := strings.IndexByte(path, '?'); i >= 0 {
+		path = path[:i]
+	}
+	return path
+}
+
+// requireStorageEnv makes a missing database a failure instead of a warning.
+// The production installer sets it; older binaries ignore it.
+const requireStorageEnv = "OKGOBOT_DOCTOR_REQUIRE_STORAGE"
+
+// accessWriteOK is W_OK for access(2).
+const accessWriteOK = 0x2
+
+// nearestExistingDir returns dir or its closest existing ancestor when that is
+// a directory, and "" otherwise.
+func nearestExistingDir(dir string) string {
+	for {
+		info, err := os.Stat(dir)
+		if err == nil {
+			if info.IsDir() {
+				return dir
+			}
+			return ""
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return ""
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return ""
+		}
+		dir = parent
+	}
+}
+
+func doctorEndpoint(rawURL string) string {
+	endpoint, err := url.Parse(rawURL)
+	if err != nil || endpoint.Host == "" || (endpoint.Scheme != "http" && endpoint.Scheme != "https") {
+		return "(invalid or unset URL)"
+	}
+	// Display the origin only. Credentials may occur in any other component.
+	return (&url.URL{Scheme: endpoint.Scheme, Host: endpoint.Host}).String()
 }
 
 func checkPDFToText() checkResult {
@@ -444,7 +517,7 @@ func checkChrome() checkResult {
 func checkBrowser(ctx context.Context, cfg *config.Config, checkRemote remoteBrowserCheckFunc) []checkResult {
 	profiles, err := configuredBrowserProfiles(cfg)
 	if err != nil {
-		return []checkResult{{name: "Remote browser CDP", required: true, message: err.Error()}}
+		return []checkResult{{name: "Remote browser CDP", required: true, message: "Invalid browser profiles (check names, accounts, debug_url, and default_profile)"}}
 	}
 	if !profiles.UsesRemoteCDP() {
 		return []checkResult{checkChrome()}
@@ -464,25 +537,38 @@ func checkBrowser(ctx context.Context, cfg *config.Config, checkRemote remoteBro
 			endpoint = profile.DebugURL
 		}
 		if err != nil {
-			result.message = fmt.Sprintf("Endpoint: %s\n  %v", endpoint, err)
+			reason := "CDP check"
 			var stageErr *browser.RemoteCheckError
 			if errors.As(err, &stageErr) {
-				result.message = fmt.Sprintf("Endpoint: %s\n  %s stage failed: %v", endpoint, stageErr.Stage, stageErr.Err)
+				reason = string(stageErr.Stage) + " stage"
 			}
+			result.message = fmt.Sprintf("Endpoint: %s\n  %s failed%s", doctorEndpoint(endpoint), reason, doctorBrowserError(err))
 			results = append(results, result)
 			continue
 		}
 
 		result.passed = true
-		result.message = fmt.Sprintf(
-			"Endpoint: %s\n  discovery, WebSocket, target, evaluation and cleanup passed; %s (protocol %s)",
-			endpoint,
-			diagnostic.BrowserProduct,
-			diagnostic.ProtocolVersion,
-		)
+		result.message = fmt.Sprintf("Endpoint: %s\n  discovery, WebSocket, target, evaluation and cleanup passed", doctorEndpoint(endpoint))
 		results = append(results, result)
 	}
 	return results
+}
+
+func doctorBrowserError(err error) string {
+	// Browser errors can include URLs with credentials and remote CDP payloads.
+	var dnsErr *net.DNSError
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return ": timed out"
+	case errors.Is(err, context.Canceled):
+		return ": canceled"
+	case errors.Is(err, syscall.ECONNREFUSED):
+		return ": connection refused"
+	case errors.As(err, &dnsErr):
+		return ": DNS lookup failed"
+	default:
+		return ""
+	}
 }
 
 // checkSecuritySettings warns about risky auth, control, and API configurations.
