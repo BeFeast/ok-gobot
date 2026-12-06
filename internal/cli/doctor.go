@@ -5,12 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 	"time"
@@ -150,7 +152,7 @@ func checkConfigFile(cfg *config.Config) checkResult {
 	var yamlData map[string]interface{}
 	if err := yaml.Unmarshal(data, &yamlData); err != nil {
 		result.passed = false
-		result.message = "Invalid YAML configuration (expected a mapping)"
+		result.message = "Invalid YAML configuration: " + SafeConfigError(err)
 		return result
 	}
 
@@ -267,26 +269,30 @@ func checkStorage(ctx context.Context, cfg *config.Config) checkResult {
 		return result
 	}
 
+	// storage_path may be a SQLite DSN (file: prefix, ?params); the bot passes
+	// it to the driver unchanged, so check the file it names.
+	dbPath := sqliteFilePath(cfg.StoragePath)
+
 	// A fresh install has no database until the first start creates it.
 	// Report that as a warning so the documented doctor-then-start flow works,
 	// and leave the path untouched. Deploy gates set requireStorageEnv: there a
 	// missing database means doctor is looking at a different path than the
 	// running service, which must fail.
-	if _, err := os.Stat(cfg.StoragePath); errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(dbPath); errors.Is(err, os.ErrNotExist) {
 		if os.Getenv(requireStorageEnv) == "1" {
-			result.message = fmt.Sprintf("Database does not exist: %s", cfg.StoragePath)
+			result.message = fmt.Sprintf("Database does not exist: %s", dbPath)
 			return result
 		}
-		if dir := nearestExistingDir(filepath.Dir(cfg.StoragePath)); dir == "" || syscall.Access(dir, accessWriteOK) != nil {
-			result.message = fmt.Sprintf("Database does not exist and cannot be created (no writable parent directory): %s", cfg.StoragePath)
+		if dir := nearestExistingDir(filepath.Dir(dbPath)); dir == "" || syscall.Access(dir, accessWriteOK) != nil {
+			result.message = fmt.Sprintf("Database does not exist and cannot be created (no writable parent directory): %s", dbPath)
 			return result
 		}
 		result.warning = true
-		result.message = fmt.Sprintf("Not created yet (the first start creates it): %s", cfg.StoragePath)
+		result.message = fmt.Sprintf("Not created yet (the first start creates it): %s", dbPath)
 		return result
 	}
 
-	store, err := storage.OpenReadOnly(cfg.StoragePath)
+	store, err := storage.OpenReadOnly(dbPath)
 	if err != nil {
 		result.message = err.Error()
 		return result
@@ -302,8 +308,42 @@ func checkStorage(ctx context.Context, cfg *config.Config) checkResult {
 	}
 
 	result.passed = true
-	result.message = fmt.Sprintf("Readable: %s", cfg.StoragePath)
+	result.message = fmt.Sprintf("Readable: %s", dbPath)
 	return result
+}
+
+var yamlLinePattern = regexp.MustCompile(`\bline (\d+)\b`)
+
+// SafeConfigError describes a configuration load or parse error without
+// echoing values from the file: YAML and decoder errors can quote them, so
+// only the error class and the line number are kept.
+func SafeConfigError(err error) string {
+	switch {
+	case err == nil:
+		return "no error"
+	case errors.Is(err, fs.ErrPermission):
+		return "permission denied"
+	case errors.Is(err, fs.ErrNotExist):
+		return "file not found"
+	}
+	text := err.Error()
+	if m := yamlLinePattern.FindStringSubmatch(text); m != nil {
+		return "YAML error at line " + m[1] + " (syntax, or a value of the wrong kind)"
+	}
+	if strings.Contains(text, "decoding") || strings.Contains(text, "cannot parse") {
+		return "a field has the wrong type"
+	}
+	return "unreadable or invalid (check readability, syntax and field types)"
+}
+
+// sqliteFilePath returns the filesystem path of a storage_path that may be
+// written as a SQLite DSN.
+func sqliteFilePath(path string) string {
+	path = strings.TrimPrefix(path, "file:")
+	if i := strings.IndexByte(path, '?'); i >= 0 {
+		path = path[:i]
+	}
+	return path
 }
 
 // requireStorageEnv makes a missing database a failure instead of a warning.

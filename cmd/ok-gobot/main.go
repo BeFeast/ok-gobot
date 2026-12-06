@@ -39,7 +39,7 @@ func run(args []string) error {
 		cfg, err := config.Load()
 		if err != nil {
 			// Decoder errors can include values from the configuration file.
-			return fmt.Errorf("config file: could not load configuration (check readability, syntax, and field types)")
+			return fmt.Errorf("config file: could not load configuration: %s", cli.SafeConfigError(err))
 		}
 		cmd = cli.NewRootCommand(cfg, nil)
 	} else {

@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 
+	"gopkg.in/yaml.v3"
+
 	"ok-gobot/internal/config"
 	"ok-gobot/internal/storage"
 )
@@ -92,6 +94,37 @@ func TestDoctorStorageMissingDatabaseUnderReadOnlyParentFails(t *testing.T) {
 	result := checkStorage(context.Background(), &config.Config{StoragePath: filepath.Join(parent, "sub", "bot.db")})
 	if result.passed || result.warning {
 		t.Fatalf("uncreatable database: passed=%t warning=%t, want a failure", result.passed, result.warning)
+	}
+}
+
+func TestSafeConfigErrorKeepsOnlyClassAndLine(t *testing.T) {
+	var data map[string]interface{}
+	err := yaml.Unmarshal([]byte("telegram:\n  token: example-credential\n bad: [\n"), &data)
+	if err == nil {
+		t.Fatal("expected a YAML error")
+	}
+	got := SafeConfigError(err)
+	if !strings.Contains(got, "line ") || strings.Contains(got, "example-credential") {
+		t.Fatalf("SafeConfigError(yaml) = %q, want a line number and no values", got)
+	}
+	err = fmt.Errorf("1 error(s) decoding:\n\n* cannot parse 'telegram.admin_id' as int: example-credential")
+	if got := SafeConfigError(err); strings.Contains(got, "example-credential") || !strings.Contains(got, "wrong type") {
+		t.Fatalf("SafeConfigError(decode) = %q", got)
+	}
+	if got := SafeConfigError(fmt.Errorf("open config: %w", os.ErrPermission)); got != "permission denied" {
+		t.Fatalf("SafeConfigError(permission) = %q", got)
+	}
+}
+
+func TestDoctorStorageAcceptsDSNStoragePath(t *testing.T) {
+	cfg, db := openDoctorTestDB(t)
+	if _, err := db.Exec("CREATE TABLE example (value INTEGER)"); err != nil {
+		t.Fatal(err)
+	}
+	cfg.StoragePath = "file:" + cfg.StoragePath + "?_busy_timeout=5000"
+	t.Setenv(requireStorageEnv, "1")
+	if result := checkStorage(context.Background(), cfg); !result.passed {
+		t.Fatalf("DSN storage path: %s", result.message)
 	}
 }
 
