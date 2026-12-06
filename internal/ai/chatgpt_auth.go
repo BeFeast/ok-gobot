@@ -41,10 +41,23 @@ type chatGPTAuthManager struct {
 	refresh codexRefreshFunc
 }
 
+type chatGPTRefreshState struct {
+	mu     sync.Mutex
+	active *chatGPTRefresh
+}
+
+type chatGPTRefresh struct {
+	done          chan struct{}
+	creds         chatGPTCredentials
+	readErr       error
+	commandFailed bool
+	canceled      bool
+}
+
 // Codex owns a single auth cache per CODEX_HOME. Clients are frequently
 // recreated for model overrides, so refresh coordination must be process-wide,
 // not tied to a ChatGPTClient instance.
-var chatGPTRefreshLocks sync.Map // map[cleaned auth cache path]*sync.Mutex
+var chatGPTRefreshStates sync.Map // map[cleaned auth cache path]*chatGPTRefreshState
 
 func newChatGPTAuthManager(config ProviderConfig) *chatGPTAuthManager {
 	return &chatGPTAuthManager{
@@ -59,81 +72,108 @@ func (a *chatGPTAuthManager) credentials(ctx context.Context) (chatGPTCredential
 		return chatGPTCredentials{accessToken: a.config.APIKey, static: true}, nil
 	}
 
-	creds, err := a.readCodexCredentials()
-	if err != nil {
-		return chatGPTCredentials{}, err
-	}
-	if creds.expiresAt.After(a.now().Add(chatGPTRefreshWindow)) {
-		return creds, nil
-	}
-
-	return a.refreshCredentials(ctx, creds.accessToken, false)
+	return a.refreshCredentials(ctx, "")
 }
 
 func (a *chatGPTAuthManager) refreshRejected(ctx context.Context, rejectedToken string) (chatGPTCredentials, error) {
 	if a.config.APIKey != "" {
 		return chatGPTCredentials{accessToken: a.config.APIKey, static: true}, nil
 	}
-	return a.refreshCredentials(ctx, rejectedToken, true)
+	return a.refreshCredentials(ctx, rejectedToken)
 }
 
-func (a *chatGPTAuthManager) refreshCredentials(ctx context.Context, observedToken string, force bool) (chatGPTCredentials, error) {
+func (a *chatGPTAuthManager) refreshCredentials(ctx context.Context, rejectedToken string) (chatGPTCredentials, error) {
 	authPath, codexHome, err := a.authLocations()
 	if err != nil {
 		return chatGPTCredentials{}, err
 	}
-	refreshLock := chatGPTRefreshLock(authPath)
-	refreshLock.Lock()
-	defer refreshLock.Unlock()
-
-	// Always reread after acquiring the lock. Another request may already have
-	// refreshed Codex's cache while this request was waiting.
-	current, err := a.readCodexCredentials()
-	if err != nil {
-		return chatGPTCredentials{}, err
-	}
-	if force {
-		if current.accessToken != observedToken && current.expiresAt.After(a.now().Add(chatGPTRefreshWindow)) {
-			return current, nil
+	state := chatGPTRefreshStateFor(authPath)
+	for {
+		if err := ctx.Err(); err != nil {
+			return chatGPTCredentials{}, err
 		}
-	} else if current.expiresAt.After(a.now().Add(chatGPTRefreshWindow)) {
-		return current, nil
-	}
+		state.mu.Lock()
+		if active := state.active; active != nil {
+			state.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return chatGPTCredentials{}, ctx.Err()
+			case <-active.done:
+				if err := ctx.Err(); err != nil {
+					return chatGPTCredentials{}, err
+				}
+				creds, err := active.credentials(a.now(), rejectedToken)
+				if err != nil && active.canceled {
+					continue
+				}
+				return creds, err
+			}
+		}
 
-	binary := strings.TrimSpace(a.config.ChatGPTCodexBinary)
-	if binary == "" {
-		binary = "codex"
+		current, err := readCodexCredentials(authPath)
+		if err != nil || current.usableUntil(a.now().Add(chatGPTRefreshWindow), rejectedToken) {
+			state.mu.Unlock()
+			return current, err
+		}
+		active := &chatGPTRefresh{done: make(chan struct{})}
+		state.active = active
+		state.mu.Unlock()
+
+		binary := strings.TrimSpace(a.config.ChatGPTCodexBinary)
+		if binary == "" {
+			binary = "codex"
+		}
+		active.commandFailed = a.refresh(ctx, binary, codexHome) != nil
+		active.creds, active.readErr = readCodexCredentials(authPath)
+		ctxErr := ctx.Err()
+		active.canceled = ctxErr != nil
+
+		state.mu.Lock()
+		state.active = nil
+		close(active.done)
+		state.mu.Unlock()
+		if ctxErr != nil {
+			return chatGPTCredentials{}, ctxErr
+		}
+		return active.credentials(a.now(), rejectedToken)
 	}
-	if err := a.refresh(ctx, binary, codexHome); err != nil {
+}
+
+func (refresh *chatGPTRefresh) credentials(now time.Time, rejectedToken string) (chatGPTCredentials, error) {
+	if refresh.commandFailed {
+		if refresh.readErr == nil && refresh.creds.usableUntil(now, rejectedToken) {
+			return refresh.creds, nil
+		}
 		// The callback or CLI may return stderr containing credentials. Keep the
 		// public error deliberately opaque.
 		return chatGPTCredentials{}, errors.New("Codex CLI auth refresh failed")
 	}
-
-	refreshed, err := a.readCodexCredentials()
-	if err != nil {
-		return chatGPTCredentials{}, err
+	if refresh.readErr != nil {
+		return chatGPTCredentials{}, refresh.readErr
 	}
-	if !refreshed.expiresAt.After(a.now().Add(chatGPTRefreshWindow)) {
+	if !refresh.creds.usableUntil(now.Add(chatGPTRefreshWindow), rejectedToken) {
 		return chatGPTCredentials{}, errors.New("Codex auth cache did not provide fresh credentials")
 	}
-	return refreshed, nil
+	return refresh.creds, nil
 }
 
-func chatGPTRefreshLock(authPath string) *sync.Mutex {
-	key := filepath.Clean(authPath)
+func (creds chatGPTCredentials) usableUntil(deadline time.Time, rejectedToken string) bool {
+	return creds.accessToken != rejectedToken && creds.expiresAt.After(deadline)
+}
+
+func chatGPTRefreshStateFor(authPath string) *chatGPTRefreshState {
+	key, err := filepath.Abs(authPath)
+	if err != nil {
+		key = authPath
+	}
 	if runtime.GOOS == "windows" {
 		key = strings.ToLower(key)
 	}
-	lock, _ := chatGPTRefreshLocks.LoadOrStore(key, &sync.Mutex{})
-	return lock.(*sync.Mutex)
+	state, _ := chatGPTRefreshStates.LoadOrStore(key, &chatGPTRefreshState{})
+	return state.(*chatGPTRefreshState)
 }
 
-func (a *chatGPTAuthManager) readCodexCredentials() (chatGPTCredentials, error) {
-	authPath, _, err := a.authLocations()
-	if err != nil {
-		return chatGPTCredentials{}, err
-	}
+func readCodexCredentials(authPath string) (chatGPTCredentials, error) {
 	data, err := os.ReadFile(authPath)
 	if err != nil {
 		return chatGPTCredentials{}, errors.New("cannot read Codex auth cache")

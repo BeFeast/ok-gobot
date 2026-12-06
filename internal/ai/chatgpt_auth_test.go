@@ -148,10 +148,10 @@ func TestChatGPTAuthMissingAndMalformedAreSecretSafe(t *testing.T) {
 	}
 }
 
-func TestChatGPTConcurrentRefreshIsSharedAcrossManagers(t *testing.T) {
+func TestChatGPTConcurrentRefreshRecoveryIsSharedAcrossManagers(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
 	authPath := filepath.Join(t.TempDir(), "auth.json")
-	oldToken := testJWT(t, now.Add(time.Minute))
+	oldToken := testJWT(t, now.Add(-time.Minute))
 	newToken := testJWT(t, now.Add(time.Hour))
 	writeCodexAuth(t, authPath, oldToken, "acct-old")
 
@@ -159,7 +159,10 @@ func TestChatGPTConcurrentRefreshIsSharedAcrossManagers(t *testing.T) {
 	refresh := func(context.Context, string, string) error {
 		refreshCalls.Add(1)
 		time.Sleep(30 * time.Millisecond)
-		return writeCodexAuthFile(authPath, newToken, "acct-new")
+		if err := writeCodexAuthFile(authPath, newToken, "acct-new"); err != nil {
+			return err
+		}
+		return errors.New("model request failed after saving credentials")
 	}
 	managerA := newChatGPTAuthManager(ProviderConfig{ChatGPTAuthFile: authPath})
 	managerB := newChatGPTAuthManager(ProviderConfig{ChatGPTAuthFile: authPath})
@@ -196,6 +199,50 @@ func TestChatGPTConcurrentRefreshIsSharedAcrossManagers(t *testing.T) {
 	}
 	if got := refreshCalls.Load(); got != 1 {
 		t.Fatalf("refresh calls = %d, want 1", got)
+	}
+}
+
+func TestChatGPTRefreshWaiterCanCancel(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	authPath := filepath.Join(t.TempDir(), "auth.json")
+	writeCodexAuth(t, authPath, testJWT(t, now.Add(-time.Minute)), "acct")
+	manager := newChatGPTAuthManager(ProviderConfig{ChatGPTAuthFile: authPath})
+	manager.now = func() time.Time { return now }
+	started := make(chan struct{})
+	release := make(chan struct{})
+	finished := make(chan struct{})
+	var first sync.Once
+	manager.refresh = func(context.Context, string, string) error {
+		first.Do(func() {
+			close(started)
+			<-release
+		})
+		return errors.New("refresh failed")
+	}
+	go func() {
+		defer close(finished)
+		_, _ = manager.credentials(context.Background())
+	}()
+	<-started
+	t.Cleanup(func() {
+		close(release)
+		<-finished
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	waiter := make(chan error, 1)
+	go func() {
+		_, err := manager.credentials(ctx)
+		waiter <- err
+	}()
+	select {
+	case err := <-waiter:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("credentials() error = %v, want context deadline exceeded", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("canceled waiter remained blocked on the active refresh")
 	}
 }
 
@@ -313,10 +360,77 @@ func TestChatGPTRetriesOnceAfterUnauthorized(t *testing.T) {
 	}
 }
 
+func TestChatGPTRecoversAfterIdleWhenRefreshCommandFails(t *testing.T) {
+	for _, test := range []struct {
+		name           string
+		tokenLifetime  time.Duration
+		wantRejections int32
+	}{
+		{name: "expired token", tokenLifetime: time.Hour},
+		{name: "rejected token", tokenLifetime: 72 * time.Hour, wantRejections: 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			now := time.Unix(1_800_000_000, 0)
+			authPath := filepath.Join(t.TempDir(), "auth.json")
+			oldToken := testJWT(t, now.Add(test.tokenLifetime))
+			newToken := testJWT(t, now.Add(96*time.Hour))
+			writeCodexAuth(t, authPath, oldToken, "acct-old")
+
+			var rejectOld atomic.Bool
+			var rejections atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				switch req.Header.Get("Authorization") {
+				case "Bearer " + oldToken:
+					if rejectOld.Load() {
+						rejections.Add(1)
+						w.WriteHeader(http.StatusUnauthorized)
+						return
+					}
+				case "Bearer " + newToken:
+					if req.Header.Get("ChatGPT-Account-ID") != "acct-new" {
+						t.Error("retry did not use the reloaded account ID")
+						w.WriteHeader(http.StatusForbidden)
+						return
+					}
+				default:
+					t.Error("request used unexpected credentials")
+					w.WriteHeader(http.StatusForbidden)
+					return
+				}
+				_, _ = fmt.Fprint(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\ndata: [DONE]\n\n")
+			}))
+			t.Cleanup(server.Close)
+
+			client := NewChatGPTClient(ProviderConfig{Name: "chatgpt", BaseURL: server.URL, ChatGPTAuthFile: authPath})
+			client.auth.now = func() time.Time { return now }
+			var refreshCalls int
+			client.auth.refresh = func(context.Context, string, string) error {
+				refreshCalls++
+				writeCodexAuth(t, authPath, newToken, "acct-new")
+				return errors.New("model request failed after saving credentials")
+			}
+			complete := func() {
+				t.Helper()
+				got, err := client.Complete(context.Background(), []Message{{Role: "user", Content: "hello"}})
+				if err != nil || got != "ok" {
+					t.Fatalf("Complete() = %q, %v; want ok", got, err)
+				}
+			}
+			complete()
+			now = now.Add(48 * time.Hour)
+			rejectOld.Store(true)
+			complete()
+			if refreshCalls != 1 || rejections.Load() != test.wantRejections {
+				t.Fatalf("refreshes=%d rejections=%d; want 1 and %d", refreshCalls, rejections.Load(), test.wantRejections)
+			}
+		})
+	}
+}
+
 func TestChatGPTRefreshErrorsDoNotLeakSecrets(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
 	authPath := filepath.Join(t.TempDir(), "auth.json")
-	token := testJWT(t, now.Add(time.Minute))
+	token := testJWT(t, now.Add(-time.Minute))
 	writeCodexAuth(t, authPath, token, "acct")
 	secret := "refresh-stderr-secret"
 
@@ -331,6 +445,20 @@ func TestChatGPTRefreshErrorsDoNotLeakSecrets(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), secret) {
 		t.Fatalf("error leaked refresh output: %v", err)
+	}
+}
+
+func TestChatGPTRefreshFailureDoesNotReuseRejectedToken(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	authPath := filepath.Join(t.TempDir(), "auth.json")
+	token := testJWT(t, now.Add(time.Hour))
+	writeCodexAuth(t, authPath, token, "acct")
+	manager := newChatGPTAuthManager(ProviderConfig{ChatGPTAuthFile: authPath})
+	manager.now = func() time.Time { return now }
+	manager.refresh = func(context.Context, string, string) error { return errors.New("refresh failed") }
+
+	if _, err := manager.refreshRejected(context.Background(), token); err == nil {
+		t.Fatal("refreshRejected() unexpectedly accepted the rejected credential")
 	}
 }
 
