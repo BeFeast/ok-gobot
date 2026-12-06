@@ -1340,22 +1340,28 @@ func (s *Store) ResetSession(chatID int64) error {
 // IsEmergencyStopEnabled reports whether dangerous tool families are disabled.
 // Missing state defaults to false so the bot starts in the trusted default mode.
 func (s *Store) IsEmergencyStopEnabled() (bool, error) {
-	var raw string
-	err := s.db.QueryRow(`SELECT value FROM app_state WHERE key = ?`, emergencyStopStateKey).Scan(&raw)
+	enabled, _, err := s.EmergencyStopState()
+	return enabled, err
+}
+
+// EmergencyStopState also returns a revision that changes on each estop write.
+func (s *Store) EmergencyStopState() (bool, string, error) {
+	var raw, revision string
+	err := s.db.QueryRow(`SELECT value, updated_at FROM app_state WHERE key = ?`, emergencyStopStateKey).Scan(&raw, &revision)
 	if err == sql.ErrNoRows {
-		return false, nil
+		return false, "", nil
 	}
 	if err != nil {
-		return false, err
+		return false, "", err
 	}
 
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "", "0", "false", "off":
-		return false, nil
+		return false, revision, nil
 	case "1", "true", "on":
-		return true, nil
+		return true, revision, nil
 	default:
-		return false, fmt.Errorf("invalid estop state %q", raw)
+		return false, "", fmt.Errorf("invalid estop state %q", raw)
 	}
 }
 
@@ -1368,11 +1374,11 @@ func (s *Store) SetEmergencyStopEnabled(enabled bool) error {
 
 	_, err := s.db.Exec(`
 		INSERT INTO app_state (key, value, updated_at)
-		VALUES (?, ?, CURRENT_TIMESTAMP)
+		VALUES (?, ?, ?)
 		ON CONFLICT(key) DO UPDATE SET
 			value = excluded.value,
-			updated_at = CURRENT_TIMESTAMP
-	`, emergencyStopStateKey, value)
+			updated_at = excluded.updated_at
+	`, emergencyStopStateKey, value, time.Now().UTC().Format(time.RFC3339Nano))
 	return err
 }
 

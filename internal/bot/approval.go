@@ -10,10 +10,12 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"gopkg.in/telebot.v4"
 
 	"ok-gobot/internal/control"
+	"ok-gobot/internal/redact"
 )
 
 // ApprovalManager handles dangerous command approvals
@@ -29,10 +31,19 @@ type PendingApproval struct {
 	ChatID      int64
 	RequesterID int64
 	Command     string
-	ResultCh    chan bool
+	ResultCh    chan approvalDecision
 	CreatedAt   time.Time
 	ctx         context.Context
+	toolAction  bool
 }
+
+type approvalDecision uint8
+
+const (
+	approvalDenied approvalDecision = iota
+	approvalOnce
+	approvalForRun
+)
 
 // PendingApprovalSnapshot is a read-only view of an approval that has not yet
 // been resolved. It is safe to expose to local Mission Control diagnostics.
@@ -140,21 +151,65 @@ func (am *ApprovalManager) IsDangerous(command string) bool {
 
 const approvalTimeout = time.Minute
 
+// approvalPreview limits the chat display, not the action recorded for audit.
+func approvalPreview(action string, limit int) string {
+	if utf8.RuneCountInString(action) <= limit {
+		return action
+	}
+	remaining := limit - 1
+	for index := range action {
+		if remaining == 0 {
+			return action[:index] + "…"
+		}
+		remaining--
+	}
+	return action
+}
+
 // RequestApproval sends the inline prompt and waits for the decision or cancellation.
 func (am *ApprovalManager) RequestApproval(ctx context.Context, chatID, requesterID int64, command string) (bool, error) {
+	decision, err := am.requestApproval(ctx, chatID, requesterID, command, false)
+	return decision == approvalOnce, err
+}
+
+func (am *ApprovalManager) requestToolApproval(ctx context.Context, chatID, requesterID int64, action string) (approvalDecision, error) {
+	auditUntrustedAction(chatID, "requested", action)
+	return am.requestApproval(ctx, chatID, requesterID, action, true)
+}
+
+func auditUntrustedAction(chatID int64, event, action string) {
+	log.Printf("[approval] chatID=%d event=%s action=%q", chatID, event, redact.Redact(redact.Assignments(action)))
+}
+
+func (am *ApprovalManager) hasPendingToolApproval(chatID int64) bool {
+	if am == nil {
+		return false
+	}
+	am.mu.Lock()
+	defer am.mu.Unlock()
+	for _, pending := range am.pendingApprovals {
+		if pending.toolAction && pending.ChatID == chatID && pending.ctx.Err() == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func (am *ApprovalManager) requestApproval(ctx context.Context, chatID, requesterID int64, command string, toolAction bool) (approvalDecision, error) {
 	ctx, cancel := context.WithTimeout(ctx, approvalTimeout)
 	defer cancel()
 	if err := ctx.Err(); err != nil {
-		return false, err
+		return approvalDenied, err
 	}
 	requestID := rand.Text()
 	pending := &PendingApproval{
 		ChatID:      chatID,
 		RequesterID: requesterID,
 		Command:     command,
-		ResultCh:    make(chan bool, 1),
+		ResultCh:    make(chan approvalDecision, 1),
 		CreatedAt:   time.Now(),
 		ctx:         ctx,
+		toolAction:  toolAction,
 	}
 	am.mu.Lock()
 	am.pendingApprovals[requestID] = pending
@@ -170,7 +225,7 @@ func (am *ApprovalManager) RequestApproval(ctx context.Context, chatID, requeste
 		am.mu.Lock()
 		defer am.mu.Unlock()
 		if am.pendingApprovals[requestID] != nil {
-			am.resolveLocked(requestID, false)
+			am.resolveLocked(requestID, approvalDenied)
 		}
 	}()
 
@@ -181,6 +236,12 @@ func (am *ApprovalManager) RequestApproval(ctx context.Context, chatID, requeste
 
 	msg := fmt.Sprintf("⚠️ Command Approval Required\n\n"+
 		"Command: %s\n\nThis command runs on the host. Approve within %s?", command, approvalTimeout)
+	if toolAction {
+		btnRun := keyboard.Data("Approve for this run", approveRunEndpoint, requestID)
+		keyboard.Inline(keyboard.Row(btnApprove, btnDeny), keyboard.Row(btnRun))
+		msg = fmt.Sprintf("⚠️ Tool Approval Required\n\n"+
+			"Action: %s\n\nThis run has seen untrusted content. Approve once, or allow further host actions in this run and its workers, within %s.", approvalPreview(command, 600), approvalTimeout)
+	}
 	sent := make(chan error, 1)
 	go func() {
 		_, err := am.bot.Send(telebot.ChatID(chatID), msg, &telebot.SendOptions{
@@ -193,17 +254,20 @@ func (am *ApprovalManager) RequestApproval(ctx context.Context, chatID, requeste
 	select {
 	case err := <-sent:
 		if err != nil {
-			return false, fmt.Errorf("send approval prompt: %w", err)
+			if toolAction {
+				return approvalDenied, fmt.Errorf("could not send approval prompt")
+			}
+			return approvalDenied, fmt.Errorf("send approval prompt: %w", err)
 		}
 	case <-ctx.Done():
-		return false, fmt.Errorf("approval wait ended: %w", ctx.Err())
+		return approvalDenied, fmt.Errorf("approval wait ended: %w", ctx.Err())
 	}
 
 	select {
 	case approved := <-pending.ResultCh:
 		return approved, nil
 	case <-ctx.Done():
-		return false, fmt.Errorf("approval wait ended: %w", ctx.Err())
+		return approvalDenied, fmt.Errorf("approval wait ended: %w", ctx.Err())
 	}
 }
 
@@ -212,17 +276,17 @@ var (
 	errApprovalForbidden = errors.New("only the requester or bot admin can answer this approval")
 )
 
-func (am *ApprovalManager) resolveTelegram(id string, approved bool, chatID, senderID, adminID int64) error {
+func (am *ApprovalManager) resolveTelegram(id string, decision approvalDecision, chatID, senderID, adminID int64) error {
 	am.mu.Lock()
 	defer am.mu.Unlock()
 	pending := am.pendingApprovals[id]
-	if pending == nil || pending.ctx.Err() != nil || pending.ChatID != chatID {
+	if pending == nil || pending.ctx.Err() != nil || pending.ChatID != chatID || (decision == approvalForRun && !pending.toolAction) {
 		return errApprovalExpired
 	}
 	if senderID == 0 || (senderID != pending.RequesterID && senderID != adminID) {
 		return errApprovalForbidden
 	}
-	am.resolveLocked(id, approved)
+	am.resolveLocked(id, decision)
 	return nil
 }
 
@@ -233,20 +297,24 @@ func (am *ApprovalManager) Resolve(id string, approved bool) error {
 	if pending := am.pendingApprovals[id]; pending == nil || pending.ctx.Err() != nil {
 		return errApprovalExpired
 	}
-	am.resolveLocked(id, approved)
+	decision := approvalDenied
+	if approved {
+		decision = approvalOnce
+	}
+	am.resolveLocked(id, decision)
 	return nil
 }
 
-func (am *ApprovalManager) resolveLocked(id string, approved bool) {
+func (am *ApprovalManager) resolveLocked(id string, decision approvalDecision) {
 	pending := am.pendingApprovals[id]
 	delete(am.pendingApprovals, id)
-	pending.ResultCh <- approved
-	log.Printf("[approval] resolved: chatID=%d approved=%t", pending.ChatID, approved)
+	pending.ResultCh <- decision
+	log.Printf("[approval] resolved: chatID=%d approved=%t for_run=%t", pending.ChatID, decision != approvalDenied, decision == approvalForRun)
 
 	if am.controlHub != nil {
 		am.controlHub.Emit(control.EvtApprovalResolved, control.ApprovalResolvedPayload{
 			ApprovalID: id,
-			Approved:   approved,
+			Approved:   decision != approvalDenied,
 		})
 	}
 }
@@ -263,7 +331,7 @@ func (am *ApprovalManager) CancelAllPending(reason string) int {
 
 	n := 0
 	for id := range am.pendingApprovals {
-		am.resolveLocked(id, false)
+		am.resolveLocked(id, approvalDenied)
 		n++
 	}
 	if n > 0 {

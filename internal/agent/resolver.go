@@ -55,18 +55,20 @@ type AIResolverConfig struct {
 // It is injected into RuntimeHub so the hub can own agent creation
 // without external orchestration from the transport adapter.
 type RunResolver struct {
-	Store              SessionStore
-	Registry           *AgentRegistry
-	DefaultPersonality *Personality
-	AIConfig           AIResolverConfig
-	ToolRegistry       *tools.Registry
-	Scheduler          tools.CronScheduler
-	SubagentSubmitter  tools.SubagentSubmitter // injected after hub creation
-	MediaSender        tools.MediaSender       // sends generated media into the current chat (implemented by the bot)
-	HooksDir           string                  // path to hooks directory; empty = ~/.ok-gobot/hooks/
-	Router             *ai.Router              // optional: task-type model router
-	MemoryManager      *memory.MemoryManager   // optional: active recall context pack source
-	MemoryPackBudget   memory.ContextPackBudget
+	Store                    SessionStore
+	Registry                 *AgentRegistry
+	DefaultPersonality       *Personality
+	AIConfig                 AIResolverConfig
+	ToolRegistry             *tools.Registry
+	Scheduler                tools.CronScheduler
+	SubagentSubmitter        tools.SubagentSubmitter // injected after hub creation
+	MediaSender              tools.MediaSender       // sends generated media into the current chat (implemented by the bot)
+	HooksDir                 string                  // path to hooks directory; empty = ~/.ok-gobot/hooks/
+	Router                   *ai.Router              // optional: task-type model router
+	MemoryManager            *memory.MemoryManager   // optional: active recall context pack source
+	MemoryPackBudget         memory.ContextPackBudget
+	NewUntrustedApproval     func(chatID int64) func(context.Context, string) (bool, error)
+	DisableUntrustedApproval bool
 	// DeepThink, when non-nil, registers the deep_think escalation tool for
 	// main chat agents (never for sub-agents, so an escalation cannot escalate).
 	DeepThink *deepthink.Policy

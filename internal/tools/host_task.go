@@ -12,7 +12,7 @@ import (
 // HostTaskTool delegates host operations to a sub-agent. It is the main agent's
 // only door to execution: SOUL.md forbids the main session from running any
 // shell itself, so the main agent spawns a host-ops worker that owns the exec
-// tool (yolo — commands run immediately, no approval). This mirrors browser_task,
+// tool (commands run immediately on clean runs). This mirrors browser_task,
 // but for mutating host work rather than read-only browsing.
 //
 // Before building the worker prompt, the tool probes the host snapshot backends
@@ -42,7 +42,7 @@ func (t *HostTaskTool) OwnsTimeout() bool { return true }
 func (t *HostTaskTool) Description() string {
 	return "Spawn a host-operations worker to carry out a task on the machine: install packages, " +
 		"edit configuration files, restart services, run smoke tests, and record evidence. Commands " +
-		"run immediately (no approval). Reverting is NOT guaranteed: a workspace snapshot is attempted " +
+		"run immediately unless the run has seen untrusted content, which requires operator confirmation. Reverting is NOT guaranteed: a workspace snapshot is attempted " +
 		"only when the host has a snapshot backend, it never covers /etc, installed packages or " +
 		"systemd units, and per-command backups cover only existing files named in the command. " +
 		"Use this to actually perform host operations instead of writing a runbook and stopping."
@@ -66,6 +66,9 @@ func (t *HostTaskTool) ExecuteJSON(ctx context.Context, params map[string]string
 func (t *HostTaskTool) run(ctx context.Context, task string) (string, error) {
 	if t.submitter == nil {
 		return "", fmt.Errorf("subagent submitter not configured")
+	}
+	if err := confirmUntrustedAction(ctx, t.Name(), fmt.Sprintf("delegate host task %q", task)); err != nil {
+		return "", err
 	}
 
 	probe := t.probe
@@ -129,7 +132,7 @@ TASK: %s
 %s
 
 HOW YOU WORK:
-- Use the exec tool to run shell commands on the host. Commands run immediately — there is no approval step.
+- Use the exec tool to run shell commands on the host. After the run sees untrusted content, each command requires operator confirmation.
 - Prefer the smallest, most reversible step. exec copies existing regular files that a command names literally; it does not copy directories or paths behind globs or variables.
 - After a change, run a smoke test and verify the result yourself (rc=0 and a real check) before claiming success.
 - Never send private code, credentials, or personal data to third-party services.

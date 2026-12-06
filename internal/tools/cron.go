@@ -126,13 +126,13 @@ func (c *CronTool) Execute(ctx context.Context, args ...string) (string, error) 
 
 	switch command {
 	case "add":
-		return c.addJob(cmdArgs)
+		return c.addJob(ctx, cmdArgs)
 	case "list":
 		return c.listJobs()
 	case "remove", "delete":
 		return c.removeJob(cmdArgs)
 	case "toggle":
-		return c.toggleJob(cmdArgs)
+		return c.toggleJob(ctx, cmdArgs)
 	case "help":
 		return c.help(), nil
 	default:
@@ -140,7 +140,7 @@ func (c *CronTool) Execute(ctx context.Context, args ...string) (string, error) 
 	}
 }
 
-func (c *CronTool) addJob(args []string) (string, error) {
+func (c *CronTool) addJob(ctx context.Context, args []string) (string, error) {
 	if len(args) < 2 {
 		return "", fmt.Errorf("usage: cron add <expression> <task> [--type exec] [--timeout 900]\n\nExamples:\n" +
 			"  cron add \"0 9 * * *\" \"Good morning reminder\"\n" +
@@ -192,6 +192,9 @@ func (c *CronTool) addJob(args []string) (string, error) {
 	if jobType == "exec" {
 		if timeoutSec == 0 {
 			timeoutSec = 900
+		}
+		if err := confirmUntrustedAction(ctx, c.Name(), fmt.Sprintf("schedule recurring shell command %q (schedule %q, timeout %ds)", task, expression, timeoutSec)); err != nil {
+			return "", err
 		}
 		jobID, err = c.scheduler.AddExecJob(expression, task, c.chatID, timeoutSec)
 	} else {
@@ -285,7 +288,7 @@ func (c *CronTool) removeJob(args []string) (string, error) {
 	return fmt.Sprintf("✅ Job #%d removed", jobID), nil
 }
 
-func (c *CronTool) toggleJob(args []string) (string, error) {
+func (c *CronTool) toggleJob(ctx context.Context, args []string) (string, error) {
 	if len(args) == 0 {
 		return "", fmt.Errorf("usage: cron toggle <job_id> [on|off]")
 	}
@@ -317,6 +320,11 @@ func (c *CronTool) toggleJob(args []string) (string, error) {
 	enabled := !job.Enabled
 	if want != nil {
 		enabled = *want
+	}
+	if enabled && job.Type == "exec" {
+		if err := confirmUntrustedAction(ctx, c.Name(), fmt.Sprintf("enable shell job #%d: %q (schedule %q)", jobID, job.Task, job.Expression)); err != nil {
+			return "", err
+		}
 	}
 
 	if err := c.scheduler.ToggleJob(jobID, enabled); err != nil {

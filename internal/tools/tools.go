@@ -148,6 +148,9 @@ func (s *SSHTool) Execute(ctx context.Context, args ...string) (string, error) {
 	if len(args) == 0 {
 		return "", fmt.Errorf("no command specified")
 	}
+	if err := confirmUntrustedAction(ctx, s.Name(), fmt.Sprintf("run %q on %q", strings.Join(args, " "), s.User+"@"+s.Host)); err != nil {
+		return "", err
+	}
 
 	cmdArgs := []string{
 		"-o", "StrictHostKeyChecking=accept-new",
@@ -200,6 +203,12 @@ func (l *LocalCommand) Execute(ctx context.Context, args ...string) (string, err
 	// policy has been explicitly wired by the runtime.
 	if l.ApprovalFunc == nil {
 		return "", fmt.Errorf("local command approval is not configured")
+	}
+	if needsUntrustedApproval(ctx) {
+		if err := confirmUntrustedAction(ctx, l.Name(), fmt.Sprintf("run %q (working directory %q)", command, l.WorkDir)); err != nil {
+			return "", err
+		}
+		return l.run(ctx, command, 60*time.Second)
 	}
 
 	approved, err := l.ApprovalFunc(ctx, l.boundChatID, command)

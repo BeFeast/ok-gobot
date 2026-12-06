@@ -412,6 +412,18 @@ single source of truth for configuration keys, types, defaults, and descriptions
         }
       }
     },
+    "security": {
+      "type": "object",
+      "default": {},
+      "description": "Bot-wide operator confirmation policy.",
+      "properties": {
+        "confirm_after_untrusted": {
+          "type": "boolean",
+          "default": true,
+          "description": "Require operator confirmation for host actions after untrusted content. Set to false to restore legacy approval behavior, including the dangerous-command check for local. Restart the bot after changing this setting."
+        }
+      }
+    },
     "api": {
       "type": "object",
       "default": {},

@@ -12,6 +12,7 @@ import (
 	"ok-gobot/internal/ai"
 	"ok-gobot/internal/delegation"
 	"ok-gobot/internal/tools"
+	"ok-gobot/internal/untrusted"
 )
 
 func TestRuntimeHub_ToolTimeoutHandsOffOnce(t *testing.T) {
@@ -40,6 +41,9 @@ func testToolHandoff(t *testing.T, stop bool) {
 	}
 	registry := tools.NewRegistry()
 	registry.Register(tool)
+	for _, name := range []string{"exec", "local", "browser"} {
+		registry.Register(&mockTool{name: name})
+	}
 
 	results := make(chan toolResult, 1)
 	client := &timeoutNotificationAIClient{}
@@ -65,7 +69,7 @@ func testToolHandoff(t *testing.T, stop bool) {
 	events := hub.Submit(RunRequest{
 		SessionKey:  key,
 		ChatID:      999,
-		Content:     "run long command",
+		Content:     untrusted.Wrap("document", "read a slow page"),
 		Context:     ctx,
 		ExecAllowed: true,
 		OnBackgroundToolResult: func(_ string, output string, err error) {
@@ -78,6 +82,9 @@ func testToolHandoff(t *testing.T, stop bool) {
 	case toolCtx = <-tool.started:
 	case <-ctx.Done():
 		t.Fatal("tool did not start")
+	}
+	if !untrusted.Seen(toolCtx) {
+		t.Fatal("slow invocation lost its parent run's taint")
 	}
 
 	select {
@@ -142,6 +149,13 @@ func testToolHandoff(t *testing.T, stop bool) {
 	}
 	if count := tool.calls.Load(); count != 1 {
 		t.Fatalf("tool invoked %d times, want 1", count)
+	}
+	wantCalls := int32(2)
+	if !stop {
+		wantCalls++
+	}
+	if count := client.calls.Load(); count != wantCalls {
+		t.Fatalf("model called %d times, want %d foreground calls and no retry agent", count, wantCalls)
 	}
 }
 
@@ -253,7 +267,7 @@ func (tool *stubbornTestTool) Execute(ctx context.Context, _ ...string) (string,
 	return "late tool output", nil
 }
 
-type timeoutNotificationAIClient struct{}
+type timeoutNotificationAIClient struct{ calls atomic.Int32 }
 
 type handoffTestTool struct {
 	started  chan context.Context
@@ -262,7 +276,7 @@ type handoffTestTool struct {
 	calls    atomic.Int32
 }
 
-func (tool *handoffTestTool) Name() string { return "local" }
+func (tool *handoffTestTool) Name() string { return "web_fetch" }
 func (tool *handoffTestTool) Description() string {
 	return "slow tool for timeout integration testing"
 }
@@ -287,10 +301,14 @@ func (c *timeoutNotificationAIClient) Complete(_ context.Context, _ []ai.Message
 
 func (c *timeoutNotificationAIClient) CompleteWithTools(_ context.Context, messages []ai.ChatMessage, _ []ai.ToolDefinition) (*ai.ChatCompletionResponse, error) {
 	last := messages[len(messages)-1]
+	c.calls.Add(1)
 
 	if last.Role == ai.RoleUser {
 		if last.Content == "follow-up" {
 			return timeoutAITextResponse("done"), nil
+		}
+		if untrusted.Present(last.Content) {
+			return timeoutAIToolCallResponse("web_fetch", `{"input":"sample page"}`), nil
 		}
 		return timeoutAIToolCallResponse("local", `{"command":"sleep 30"}`), nil
 	}
