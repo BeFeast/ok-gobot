@@ -20,8 +20,13 @@ import (
 
 func testPhoto(fileID string) []byte {
 	photo := image.NewRGBA(image.Rect(0, 0, 1, 1))
-	if fileID == "first" {
+	switch fileID {
+	case "first":
 		photo.Set(0, 0, color.White)
+	case "second":
+		photo.Set(0, 0, color.Black)
+	case "third":
+		photo.Set(0, 0, color.RGBA{G: 255, A: 255})
 	}
 	var buffer bytes.Buffer
 	_ = jpeg.Encode(&buffer, photo, nil)
@@ -79,6 +84,48 @@ func TestPhotoTurnPreservesEveryImage(t *testing.T) {
 			waitForInterruptBotIdle(t, bot, 4242, botIntegrationWait)
 			assertPhotoRequest(t, request)
 		})
+	}
+}
+
+func TestPhotoAlbumThreeImagesOutOfOrder(t *testing.T) {
+	telegram := newFakeTelegramAPI(t)
+	client := &photoRecordingClient{requests: make(chan ai.ChatMessage, 4)}
+	bot, _ := newHubTestBot(t, telegram, client, &blockingTool{name: "unused"})
+	t.Cleanup(bot.mediaGroupBuf.Stop)
+	// Telegram may deliver album members out of message-id order.
+	updates := []*fakeContext{
+		photoUpdate(102, "trip-album", "third", ""),
+		photoUpdate(100, "trip-album", "first", "three photo set"),
+		photoUpdate(101, "trip-album", "second", ""),
+	}
+	for _, update := range updates {
+		if err := bot.handlePhotoMessage(context.Background(), update); err != nil {
+			t.Fatal(err)
+		}
+	}
+	request := waitPhotoRequest(t, client)
+	telegram.waitForText(t, "photos received", botIntegrationWait)
+	waitForInterruptBotIdle(t, bot, 4242, botIntegrationWait)
+
+	wantImages := []string{
+		base64.StdEncoding.EncodeToString(testPhoto("first")),
+		base64.StdEncoding.EncodeToString(testPhoto("second")),
+		base64.StdEncoding.EncodeToString(testPhoto("third")),
+	}
+	var images []string
+	for _, block := range request.ContentBlocks {
+		if block.Type == "image" {
+			images = append(images, block.Source.Data)
+		}
+	}
+	if len(images) != 3 {
+		t.Fatalf("model received %d images; want 3", len(images))
+	}
+	if !reflect.DeepEqual(images, wantImages) {
+		t.Errorf("images not in message-id order: got %d blocks", len(images))
+	}
+	if !strings.Contains(request.Content, "three photo set") {
+		t.Errorf("model lost caption: %q", request.Content)
 	}
 }
 
