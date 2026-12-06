@@ -148,7 +148,7 @@ func TestStreamToolFragmentsRefreshIdleWindow(t *testing.T) {
 		t.Fatal(err)
 	}
 	content, last := collectWatchdogChunks(t, client.(StreamingClient).CompleteStreamWithTools(ctx, nil, nil))
-	if !strings.HasPrefix(content, "\n__TOOL_CALLS__:") || last.FinishReason != "tool_calls" || last.Error != nil {
+	if content != "" || !last.Done || last.FinishReason != "tool_calls" || last.Error != nil || len(last.ToolCalls) != 1 {
 		t.Fatalf("content = %q, terminal chunk = %+v", content, last)
 	}
 }
@@ -179,7 +179,7 @@ func TestStreamMalformedAndTruncatedEvents(t *testing.T) {
 				if last.Error == nil || !strings.Contains(last.Error.Error(), "consecutive malformed") {
 					t.Fatalf("terminal chunk = %+v", last)
 				}
-			} else if content != test.content || !last.Done || last.FinishReason != "incomplete" || last.Error != nil {
+			} else if content != test.content || !last.Done || last.FinishReason != "incomplete" || last.Error != nil || len(last.ToolCalls) != 0 {
 				t.Fatalf("content = %q, terminal chunk = %+v", content, last)
 			}
 		})

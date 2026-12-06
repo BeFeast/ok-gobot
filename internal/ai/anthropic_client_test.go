@@ -61,7 +61,7 @@ func TestAnthropicClientCompleteStreamTextDeltas(t *testing.T) {
 	}
 }
 
-func TestAnthropicClientCompleteStreamWithToolsMarker(t *testing.T) {
+func TestAnthropicClientCompleteStreamWithToolCalls(t *testing.T) {
 	t.Parallel()
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -94,31 +94,12 @@ func TestAnthropicClientCompleteStreamWithToolsMarker(t *testing.T) {
 	})
 
 	ch := client.CompleteStreamWithTools(context.Background(), []ChatMessage{{Role: RoleUser, Content: "find x"}}, nil)
-	var marker string
-	var text strings.Builder
-	for chunk := range ch {
-		if chunk.Error != nil {
-			t.Fatalf("unexpected stream error: %v", chunk.Error)
-		}
-		if strings.HasPrefix(chunk.Content, "\n__TOOL_CALLS__:") {
-			marker = chunk.Content
-		} else {
-			text.WriteString(chunk.Content)
-		}
+	text, terminal := collectWatchdogChunks(t, ch)
+	if text != "Working..." || terminal.Error != nil || !terminal.Done || terminal.FinishReason != "tool_calls" {
+		t.Fatalf("content = %q, terminal chunk = %+v", text, terminal)
 	}
 
-	if text.String() != "Working..." {
-		t.Fatalf("unexpected streamed text: %q", text.String())
-	}
-	if marker == "" {
-		t.Fatal("expected tool-calls marker chunk")
-	}
-
-	payload := strings.TrimPrefix(marker, "\n__TOOL_CALLS__:")
-	var calls []ToolCall
-	if err := json.Unmarshal([]byte(payload), &calls); err != nil {
-		t.Fatalf("failed to parse tool-calls marker: %v", err)
-	}
+	calls := terminal.ToolCalls
 	if len(calls) != 1 {
 		t.Fatalf("expected one tool call, got %d", len(calls))
 	}

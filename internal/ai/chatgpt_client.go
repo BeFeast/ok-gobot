@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"sort"
 	"strings"
 
 	"ok-gobot/internal/logger"
@@ -358,22 +357,6 @@ func completedChatGPTToolCalls(event chatGPTResponseCompleted) []ToolCall {
 				Arguments: item.Arguments,
 			},
 		})
-	}
-	return toolCalls
-}
-
-func orderedChatGPTToolCalls(toolCallsMap map[int]*ToolCall) []ToolCall {
-	indexes := make([]int, 0, len(toolCallsMap))
-	for index := range toolCallsMap {
-		indexes = append(indexes, index)
-	}
-	sort.Ints(indexes)
-
-	toolCalls := make([]ToolCall, 0, len(indexes))
-	for _, index := range indexes {
-		if toolCall := toolCallsMap[index]; toolCall != nil {
-			toolCalls = append(toolCalls, *toolCall)
-		}
 	}
 	return toolCalls
 }
@@ -789,7 +772,7 @@ func (c *ChatGPTClient) CompleteWithTools(ctx context.Context, messages []ChatMe
 		return nil, errChatGPTStreamEndedEarly
 	}
 	if len(toolCalls) == 0 {
-		toolCalls = orderedChatGPTToolCalls(toolCallsMap)
+		toolCalls = orderedToolCalls(toolCallsMap)
 	}
 	tail, finishReason, err := output.complete(completed, len(toolCalls) > 0)
 	if err != nil {
@@ -1125,15 +1108,12 @@ func (c *ChatGPTClient) CompleteStreamWithTools(ctx context.Context, messages []
 				}
 				toolCalls := completedChatGPTToolCalls(completed)
 				if len(toolCalls) == 0 {
-					toolCalls = orderedChatGPTToolCalls(toolCallsMap)
+					toolCalls = orderedToolCalls(toolCallsMap)
 				}
 				tail, finishReason, err := output.complete(completed, len(toolCalls) > 0)
-				if len(toolCalls) > 0 {
-					toolCallsJSON, _ := json.Marshal(toolCalls)
-					tail += "\n__TOOL_CALLS__:" + string(toolCallsJSON)
-				}
 				ch <- StreamChunk{
 					Content:      tail,
+					ToolCalls:    toolCalls,
 					Done:         true,
 					FinishReason: finishReason,
 					Error:        err,

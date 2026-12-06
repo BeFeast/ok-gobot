@@ -3,7 +3,6 @@ package ai
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -270,16 +269,11 @@ func TestChatGPTCompletedOnlyToolCallIsNotDropped(t *testing.T) {
 	}
 	assertChatGPTToolCall(t, withTools.Choices[0].Message.ToolCalls)
 
-	streamed := collectChatGPTStream(t, client.CompleteStreamWithTools(ctx, []ChatMessage{{Role: RoleUser, Content: "weather"}}, nil))
-	const marker = "\n__TOOL_CALLS__:"
-	if !strings.HasPrefix(streamed, marker) {
-		t.Fatalf("streamed tool call = %q", streamed)
+	streamed, terminal := collectWatchdogChunks(t, client.CompleteStreamWithTools(ctx, []ChatMessage{{Role: RoleUser, Content: "weather"}}, nil))
+	if streamed != "" || terminal.Error != nil || !terminal.Done || terminal.FinishReason != "tool_calls" {
+		t.Fatalf("content = %q, terminal chunk = %+v", streamed, terminal)
 	}
-	var toolCalls []ToolCall
-	if err := json.Unmarshal([]byte(strings.TrimPrefix(streamed, marker)), &toolCalls); err != nil {
-		t.Fatalf("decode streamed tool calls: %v", err)
-	}
-	assertChatGPTToolCall(t, toolCalls)
+	assertChatGPTToolCall(t, terminal.ToolCalls)
 }
 
 func TestChatGPTIncrementalToolCallSurvivesEmptyCompletedOutput(t *testing.T) {
@@ -491,24 +485,11 @@ func TestChatGPTStreamWithToolsRecoversToolCallFromDoneEvents(t *testing.T) {
 		`data: {"type":"response.completed","response":{"id":"resp_test","status":"completed","model":"gpt-test","output":[]}}` + "\n\ndata: [DONE]\n\n"
 	client := newChatGPTSSETestClient(t, stream)
 
-	content, _, err := drainChatGPTStream(client.CompleteStreamWithTools(context.Background(), []ChatMessage{{Role: RoleUser, Content: "weather"}}, nil))
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	content, terminal := collectWatchdogChunks(t, client.CompleteStreamWithTools(context.Background(), []ChatMessage{{Role: RoleUser, Content: "weather"}}, nil))
+	if content != "" || terminal.Error != nil || !terminal.Done || terminal.FinishReason != "tool_calls" {
+		t.Fatalf("content = %q, terminal chunk = %+v", content, terminal)
 	}
-	idx := strings.Index(content, "\n__TOOL_CALLS__:")
-	if idx < 0 {
-		t.Fatalf("no tool-call marker in %q", content)
-	}
-	var toolCalls []ToolCall
-	if err := json.Unmarshal([]byte(content[idx+len("\n__TOOL_CALLS__:"):]), &toolCalls); err != nil {
-		t.Fatalf("tool calls did not parse: %v", err)
-	}
-	if len(toolCalls) != 1 || toolCalls[0].Function.Name != "web_search" {
-		t.Fatalf("tool calls = %+v", toolCalls)
-	}
-	if toolCalls[0].Function.Arguments != `{"query":"Netanya weather"}` {
-		t.Fatalf("arguments = %q", toolCalls[0].Function.Arguments)
-	}
+	assertChatGPTToolCall(t, terminal.ToolCalls)
 }
 
 func TestChatGPTCompleteStreamSurfacesTerminalEvents(t *testing.T) {
