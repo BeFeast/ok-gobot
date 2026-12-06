@@ -1,122 +1,114 @@
 package bot
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"fmt"
 	"io"
 	"log"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"gopkg.in/telebot.v4"
 
+	"ok-gobot/internal/agent"
 	"ok-gobot/internal/ai"
 	"ok-gobot/internal/logger"
 	"ok-gobot/internal/untrusted"
 )
 
 const (
-	// mediaGroupTimeout - how long to wait for more photos in a media group
-	mediaGroupTimeout = 1500 * time.Millisecond
-	// maxMediaSize - max file size to download (10 MB)
-	maxMediaSize = 10 * 1024 * 1024
+	mediaGroupQuietTime = 400 * time.Millisecond
+	mediaGroupMaxWait   = 1500 * time.Millisecond
+	mediaGroupMaxPhotos = 10
+	mediaGroupMaxBytes  = 10 * 1024 * 1024
+	maxMediaSize        = 10 * 1024 * 1024
 )
 
-// MediaGroupBuffer collects photos that arrive as a media group
 type MediaGroupBuffer struct {
-	mu     sync.Mutex
-	groups map[string]*mediaGroupEntry
-	timers map[string]*time.Timer
+	mu      sync.Mutex
+	groups  map[mediaGroupKey]*mediaGroupEntry
+	stopped bool
+}
+
+type mediaGroupKey struct {
+	chatID int64
+	id     string
 }
 
 type mediaGroupEntry struct {
-	chatID  int64
-	photos  []downloadedMedia
-	caption string
-	ctx     telebot.Context
+	photos   []*telebot.Message
+	deadline time.Time
+	timer    *time.Timer
+	version  int
+	skipped  int
+	respond  bool
 }
 
-type downloadedMedia struct {
-	data     []byte
-	mimeType string
-	fileName string
-}
-
-// NewMediaGroupBuffer creates a new media group buffer
 func NewMediaGroupBuffer() *MediaGroupBuffer {
-	return &MediaGroupBuffer{
-		groups: make(map[string]*mediaGroupEntry),
-		timers: make(map[string]*time.Timer),
-	}
+	return &MediaGroupBuffer{groups: make(map[mediaGroupKey]*mediaGroupEntry)}
 }
 
-// AddPhoto adds a photo to a media group buffer
-// Returns true if this is a new standalone photo (no media group), false if buffered
-func (mgb *MediaGroupBuffer) AddPhoto(groupID string, chatID int64, photo downloadedMedia, caption string, c telebot.Context, callback func([]downloadedMedia, string, telebot.Context)) bool {
-	if groupID == "" {
-		// Standalone photo, process immediately
-		callback([]downloadedMedia{photo}, caption, c)
-		return true
-	}
-
+func (mgb *MediaGroupBuffer) AddPhoto(msg *telebot.Message, respond bool, callback func([]*telebot.Message, int)) {
 	mgb.mu.Lock()
 	defer mgb.mu.Unlock()
-
-	entry, exists := mgb.groups[groupID]
-	if !exists {
-		entry = &mediaGroupEntry{
-			chatID:  chatID,
-			caption: caption,
-			ctx:     c,
-		}
-		mgb.groups[groupID] = entry
-	}
-
-	entry.photos = append(entry.photos, photo)
-	if caption != "" && entry.caption == "" {
-		entry.caption = caption
-	}
-
-	// Reset timer
-	if timer, ok := mgb.timers[groupID]; ok {
-		timer.Stop()
-	}
-	mgb.timers[groupID] = time.AfterFunc(mediaGroupTimeout, func() {
-		mgb.flush(groupID, callback)
-	})
-
-	return false
-}
-
-func (mgb *MediaGroupBuffer) flush(groupID string, callback func([]downloadedMedia, string, telebot.Context)) {
-	mgb.mu.Lock()
-	entry, exists := mgb.groups[groupID]
-	if !exists {
-		mgb.mu.Unlock()
+	if mgb.stopped {
 		return
 	}
-	delete(mgb.groups, groupID)
-	if timer, ok := mgb.timers[groupID]; ok {
-		timer.Stop()
-		delete(mgb.timers, groupID)
-	}
-	mgb.mu.Unlock()
 
-	callback(entry.photos, entry.caption, entry.ctx)
+	key := mediaGroupKey{chatID: msg.Chat.ID, id: msg.AlbumID}
+	entry := mgb.groups[key]
+	if entry == nil {
+		entry = &mediaGroupEntry{deadline: time.Now().Add(mediaGroupMaxWait)}
+		mgb.groups[key] = entry
+	}
+	entry.respond = entry.respond || respond
+	index, exists := slices.BinarySearchFunc(entry.photos, msg.ID, func(photo *telebot.Message, id int) int {
+		return cmp.Compare(photo.ID, id)
+	})
+	if exists {
+		return
+	}
+	if len(entry.photos) < mediaGroupMaxPhotos {
+		entry.photos = slices.Insert(entry.photos, index, msg)
+	} else {
+		entry.skipped++
+		if index < mediaGroupMaxPhotos {
+			copy(entry.photos[index+1:], entry.photos[index:])
+			entry.photos[index] = msg
+		}
+	}
+	if entry.timer != nil {
+		entry.timer.Stop()
+	}
+	entry.version++
+	version := entry.version
+	entry.timer = time.AfterFunc(min(mediaGroupQuietTime, time.Until(entry.deadline)), func() {
+		mgb.mu.Lock()
+		if mgb.groups[key] != entry || entry.version != version {
+			mgb.mu.Unlock()
+			return
+		}
+		delete(mgb.groups, key)
+		mgb.mu.Unlock()
+		if entry.respond {
+			callback(entry.photos, entry.skipped)
+		}
+	})
 }
 
-// Stop cleans up all buffers
 func (mgb *MediaGroupBuffer) Stop() {
 	mgb.mu.Lock()
 	defer mgb.mu.Unlock()
-	for _, timer := range mgb.timers {
-		timer.Stop()
+	mgb.stopped = true
+	for _, entry := range mgb.groups {
+		entry.timer.Stop()
 	}
-	mgb.groups = make(map[string]*mediaGroupEntry)
-	mgb.timers = make(map[string]*time.Timer)
+	clear(mgb.groups)
 }
 
 // registerMediaHandlers sets up handlers for photos, voice, stickers, documents
@@ -234,35 +226,85 @@ func (b *Bot) handlePhotoMessage(ctx context.Context, c telebot.Context) error {
 		return c.Send("🔒 Not authorized.")
 	}
 
-	// Group check
-	if !b.groupManager.ShouldRespond(chatID, msg, b.api.Me.Username) {
+	if msg.Photo == nil {
+		return nil
+	}
+	respond := b.groupManager.ShouldRespond(chatID, msg, b.api.Me.Username)
+	if msg.AlbumID != "" {
+		b.mediaGroupBuf.AddPhoto(msg, respond, func(photos []*telebot.Message, skipped int) {
+			if ctx.Err() == nil {
+				b.processPhotoAlbum(ctx, photos, skipped)
+			}
+		})
+		return nil
+	}
+	if !respond {
 		return nil
 	}
 
-	photo := msg.Photo
-	if photo == nil {
-		return nil
+	input, _, err := b.photoInput(msg, maxMediaSize)
+	if err != nil {
+		log.Printf("[photo] failed to process photo: %v", err)
+		return c.Send("❌ Could not process the photo. Check that it is no larger than 10 MB and try again.")
+	}
+	b.routePhotoTurn(ctx, newTelegramDelivery(c), input, true)
+	return nil
+}
+
+func (b *Bot) processPhotoAlbum(ctx context.Context, photos []*telebot.Message, skipped int) {
+	remaining := mediaGroupMaxBytes
+	inputs := make([]chatInput, 0, len(photos)+1)
+	for _, msg := range photos {
+		if ctx.Err() != nil {
+			return
+		}
+		input, size, err := b.photoInput(msg, remaining)
+		if err != nil {
+			log.Printf("[photo] skipped album photo: %v", err)
+			skipped++
+			if caption := forwardedText(msg, msg.Caption); caption != "" {
+				inputs = append(inputs, chatInput{text: caption, lastMessageID: msg.ID})
+			}
+			continue
+		}
+		remaining -= size
+		inputs = append(inputs, input)
+	}
+	first := photos[0]
+	hasContent := len(inputs) > 0
+	if skipped > 0 {
+		notice := fmt.Sprintf("⚠️ Skipped %d album photo(s) because of download errors or the album limits (%d photos, 10 MB total).", skipped, mediaGroupMaxPhotos)
+		if _, err := b.api.Send(first.Chat, notice); err != nil {
+			log.Printf("[photo] could not send album notice: %v", err)
+		}
+		inputs = append(inputs, chatInput{text: notice})
+	}
+	if !hasContent {
+		return
+	}
+	combined := combineChatInputs(inputs)
+	combined.lastMessageID = photos[len(photos)-1].ID
+	b.routePhotoTurn(ctx, telegramDelivery{Chat: first.Chat, Message: first}, combined, false)
+}
+
+func (b *Bot) photoInput(msg *telebot.Message, limit int) (chatInput, int, error) {
+	photo := *msg.Photo
+	if limit <= 0 || photo.FileSize > int64(limit) {
+		return chatInput{}, 0, fmt.Errorf("photo exceeds remaining %d-byte limit", limit)
 	}
 
-	logger.Debugf("Bot: photo from user=%d chat=%d size=%dx%d", userID, chatID, photo.Width, photo.Height)
-
-	// Check file size
-	if photo.FileSize > maxMediaSize {
-		return c.Send("⚠️ Photo is too large to process (max 10MB).")
-	}
-
-	// Download photo
 	reader, err := b.api.File(&photo.File)
 	if err != nil {
-		log.Printf("Failed to get photo file: %v", err)
-		return c.Send("❌ Failed to download photo.")
+		return chatInput{}, 0, fmt.Errorf("download photo: %w", err)
 	}
 	defer reader.Close()
 
-	data, err := io.ReadAll(reader)
+	data, err := io.ReadAll(io.LimitReader(reader, int64(limit)+1))
 	if err != nil {
-		log.Printf("Failed to read photo: %v", err)
-		return c.Send("❌ Failed to read photo.")
+		return chatInput{}, 0, fmt.Errorf("read photo: %w", err)
+	}
+	if len(data) == 0 || len(data) > limit {
+		return chatInput{}, 0, fmt.Errorf("invalid photo payload size (%d bytes, limit %d)", len(data), limit)
 	}
 
 	caption := forwardedText(msg, msg.Caption)
@@ -270,34 +312,27 @@ func (b *Bot) handlePhotoMessage(ctx context.Context, c telebot.Context) error {
 		caption = "User sent a photo."
 	}
 
-	// Process as a text message with photo description
 	content := untrusted.Wrap("Telegram attachment", fmt.Sprintf("[Photo attached: %dx%d, %d bytes]", photo.Width, photo.Height, len(data))) + "\n" + caption
-
-	logger.Debugf("Bot: processing photo message len=%d caption=%q", len(data), caption)
-
-	// Save and process through normal pipeline
-	if err := b.store.SaveMessage(chatID, int64(msg.ID), userID, msg.Sender.Username, content); err != nil {
+	if err := b.store.SaveMessage(msg.Chat.ID, int64(msg.ID), msg.Sender.ID, msg.Sender.Username, content); err != nil {
 		log.Printf("Failed to save message: %v", err)
 	}
+	return chatInput{text: content, blocks: buildVisionImageContent(data, "image/jpeg", caption), lastMessageID: msg.ID}, len(data), nil
+}
 
-	delivery := newTelegramDelivery(c)
-	sessionKey := sessionKeyForChat(msg.Chat)
-	b.sendImmediateAck(delivery.Chat, msg.ID)
-	b.debouncer.Debounce(chatID, content, func(combined string) {
-		session, err := b.store.GetSession(chatID)
-		if err != nil {
-			log.Printf("Failed to get session: %v", err)
-		}
-		visionText := caption
-		if combined != content {
-			visionText = combined
-		}
-		visionContent := buildVisionImageContent(data, "image/jpeg", visionText)
-		b.runViaHubAsync(ctx, delivery, sessionKey, combined, visionContent, session, nil,
-			"❌ Sorry, I encountered an error processing your photo.", "")
-	})
-
-	return nil
+func (b *Bot) routePhotoTurn(ctx context.Context, delivery telegramDelivery, input chatInput, debounce bool) {
+	chatID := delivery.Chat.ID
+	sessionKey := sessionKeyForChat(delivery.Chat)
+	if b.queueManager.enqueue(chatID, input, true) || b.handleWithQueueMode(sessionKey, chatID, input) {
+		b.sendQueuedAck(delivery.Chat)
+		return
+	}
+	b.sendImmediateAck(delivery.Chat, delivery.Message.ID)
+	const errorText = "❌ Sorry, I encountered an error processing your photo."
+	if debounce {
+		b.debounceMediaTurn(ctx, delivery, sessionKey, input, errorText)
+	} else {
+		b.handleCombinedChatTurn(ctx, delivery, sessionKey, input, nil, errorText)
+	}
 }
 
 func buildVisionImageContent(data []byte, mediaType string, text string) []ai.ContentBlock {
@@ -426,14 +461,7 @@ func (b *Bot) handleVoiceMessage(ctx context.Context, c telebot.Context) error {
 	delivery := newTelegramDelivery(c)
 	sessionKey := sessionKeyForChat(msg.Chat)
 	b.sendImmediateAck(delivery.Chat, msg.ID)
-	b.debouncer.Debounce(chatID, text, func(combined string) {
-		session, err := b.store.GetSession(chatID)
-		if err != nil {
-			log.Printf("Failed to get session: %v", err)
-		}
-		b.runViaHubAsync(ctx, delivery, sessionKey, combined, nil, session, nil,
-			"❌ Sorry, I encountered an error processing your voice message.", "")
-	})
+	b.debounceMediaTurn(ctx, delivery, sessionKey, chatInput{text: text, lastMessageID: msg.ID}, "❌ Sorry, I encountered an error processing your voice message.")
 
 	return nil
 }
@@ -483,14 +511,7 @@ func (b *Bot) handleStickerMessage(ctx context.Context, c telebot.Context) error
 	delivery := newTelegramDelivery(c)
 	sessionKey := sessionKeyForChat(msg.Chat)
 	b.sendImmediateAck(delivery.Chat, msg.ID)
-	b.debouncer.Debounce(chatID, content, func(combined string) {
-		session, err := b.store.GetSession(chatID)
-		if err != nil {
-			log.Printf("Failed to get session: %v", err)
-		}
-		b.runViaHubAsync(ctx, delivery, sessionKey, combined, nil, session, nil,
-			"❌ Sorry, I encountered an error processing your sticker.", "")
-	})
+	b.debounceMediaTurn(ctx, delivery, sessionKey, chatInput{text: content, lastMessageID: msg.ID}, "❌ Sorry, I encountered an error processing your sticker.")
 
 	return nil
 }
@@ -558,16 +579,15 @@ func (b *Bot) handleDocumentMessage(ctx context.Context, c telebot.Context) erro
 	delivery := newTelegramDelivery(c)
 	sessionKey := sessionKeyForChat(msg.Chat)
 	b.sendImmediateAck(delivery.Chat, msg.ID)
-	b.debouncer.Debounce(chatID, content, func(combined string) {
-		session, err := b.store.GetSession(chatID)
-		if err != nil {
-			log.Printf("Failed to get session: %v", err)
-		}
-		b.runViaHubAsync(ctx, delivery, sessionKey, combined, nil, session, nil,
-			"❌ Sorry, I encountered an error processing your document.", "")
-	})
+	b.debounceMediaTurn(ctx, delivery, sessionKey, chatInput{text: content, lastMessageID: msg.ID}, "❌ Sorry, I encountered an error processing your document.")
 
 	return nil
+}
+
+func (b *Bot) debounceMediaTurn(ctx context.Context, delivery telegramDelivery, sessionKey agent.SessionKey, input chatInput, errorText string) {
+	b.debouncer.debounceInputs(delivery.Chat.ID, []chatInput{input}, func(combined chatInput) {
+		b.handleCombinedChatTurn(ctx, delivery, sessionKey, combined, nil, errorText)
+	})
 }
 
 func videoFileSize(m *telebot.Message) int64 {

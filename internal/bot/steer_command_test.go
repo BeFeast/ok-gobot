@@ -23,7 +23,7 @@ func TestHandleSteerCommandQueuesInputWithoutChangingQueueMode(t *testing.T) {
 	}
 
 	bot := &Bot{store: store, queueManager: NewQueueManager()}
-	runToken := bot.queueManager.StartRun(chatID)
+	runToken := bot.queueManager.StartRun(chatID, 0)
 	defer bot.queueManager.EndRun(chatID, runToken)
 
 	ctx := &fakeContext{msg: &telebot.Message{

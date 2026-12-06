@@ -191,7 +191,7 @@ func (a *ToolCallingAgent) ProcessRequestWithContent(
 	userContent []ai.ContentBlock,
 	session string,
 	history []ai.ChatMessage,
-) (*AgentResponse, error) {
+) (result *AgentResponse, err error) {
 	ctx = untrusted.WithRun(ctx)
 	logger.Debugf(
 		"ToolAgent: processing request, message len=%d, blocks=%d, history=%d",
@@ -221,8 +221,17 @@ func (a *ToolCallingAgent) ProcessRequestWithContent(
 	}
 
 	userMsg := ai.ChatMessage{Role: ai.RoleUser, Content: userMessage}
-	if len(userContent) > 0 && ai.SupportsVision(a.aiClient) {
-		userMsg.ContentBlocks = userContent
+	userMsg.ContentBlocks = userContent
+	for _, block := range userContent {
+		if block.Type == "image" || untrusted.Present(block.Text) {
+			untrusted.Mark(ctx)
+		}
+	}
+	if len(userContent) > 0 && !ai.SupportsVision(a.aiClient) {
+		var dropped int
+		userMsg.Content, dropped = textOnlyContent(userMsg)
+		userMsg.ContentBlocks = nil
+		defer func() { reportDroppedContent(result, dropped, "the selected model does not support image inputs") }()
 	}
 
 	messages := AssembleContext(a.contextMode, systemPrompt, hist, userMsg, a.model)
@@ -779,20 +788,63 @@ func (a *ToolCallingAgent) processWithStreamingClient(
 	}, nil
 }
 
-// processLegacyToolCall handles the old text-based tool calling format as fallback
-func (a *ToolCallingAgent) processLegacyToolCall(ctx context.Context, messages []ai.ChatMessage) (*AgentResponse, error) {
-	// Convert ChatMessage to legacy Message format
-	legacyMessages := make([]ai.Message, len(messages))
-	for i, msg := range messages {
-		legacyMessages[i] = ai.Message{
-			Role:    msg.Role,
-			Content: msg.Content,
+func textOnlyContent(message ai.ChatMessage) (string, int) {
+	if len(message.ContentBlocks) == 0 {
+		return message.Content, 0
+	}
+	original := "\n" + message.Content + "\n"
+	parts := []string{message.Content}
+	dropped := 0
+	for _, block := range message.ContentBlocks {
+		if block.Type != "text" {
+			dropped++
+		} else if block.Text != "" && !strings.Contains(original, "\n"+block.Text+"\n") {
+			parts = append(parts, block.Text)
 		}
 	}
+	if dropped > 0 {
+		parts = append(parts, fmt.Sprintf("[%s in text-only mode.]", droppedContent(dropped)))
+	}
+	return strings.TrimPrefix(strings.Join(parts, "\n"), "\n"), dropped
+}
+
+func droppedContent(count int) string {
+	if count == 1 {
+		return "1 image could not be processed"
+	}
+	return fmt.Sprintf("%d images could not be processed", count)
+}
+
+func reportDroppedContent(result *AgentResponse, dropped int, reason string) {
+	if result == nil || dropped == 0 {
+		return
+	}
+	notice := fmt.Sprintf("⚠️ %s: %s.", droppedContent(dropped), reason)
+	switch strings.TrimSpace(result.Message) {
+	case "", "SILENT_REPLY", "HEARTBEAT_OK":
+		result.Message = notice
+	default:
+		result.Message = notice + "\n\n" + result.Message
+	}
+}
+
+// processLegacyToolCall handles the old text-based tool calling format as fallback.
+func (a *ToolCallingAgent) processLegacyToolCall(ctx context.Context, messages []ai.ChatMessage) (result *AgentResponse, err error) {
+	legacyMessages := make([]ai.Message, len(messages))
+	dropped := 0
+	for i, msg := range messages {
+		text, count := textOnlyContent(msg)
+		legacyMessages[i] = ai.Message{Role: msg.Role, Content: text}
+		dropped += count
+	}
+	defer func() { reportDroppedContent(result, dropped, "the request fell back to text-only mode") }()
 
 	// Get initial response
 	response, err := a.aiClient.Complete(ctx, legacyMessages)
 	if err != nil {
+		if dropped > 0 && ctx.Err() == nil {
+			return &AgentResponse{Message: "The text-only retry also failed.", IsFallback: true}, nil
+		}
 		return nil, err
 	}
 

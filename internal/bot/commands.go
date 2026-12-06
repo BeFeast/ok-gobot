@@ -697,11 +697,10 @@ func (b *Bot) handleSteerCommand(c telebot.Context) error {
 		return c.Send("Usage: `/steer <guidance>`\n\nAdds steering input to the active run without changing `/queue` mode.",
 			&telebot.SendOptions{ParseMode: telebot.ModeMarkdown})
 	}
-	if b.queueManager == nil || !b.queueManager.IsRunning(chatID) {
+	if b.queueManager == nil || !b.queueManager.Enqueue(chatID, chatInput{text: payload, lastMessageID: c.Message().ID}) {
 		return c.Send("No active run to steer. Send a normal message to start work.")
 	}
 
-	b.queueManager.Enqueue(chatID, payload)
 	if b.controlHub != nil {
 		b.controlHub.Emit(control.EvtSessionQueued, control.SessionInfo{
 			ChatID: chatID,

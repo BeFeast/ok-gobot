@@ -724,8 +724,7 @@ func forwardedText(msg *telebot.Message, text string) string {
 
 // dispatchAgentTurn runs content as a chat turn: rate limit, queue mode,
 // immediate ack, fragment buffering, debounce, then the runtime hub.
-// overrides (optional) ride the closures into the combined turn; the
-// fragment and debounce buffers themselves only carry text.
+// overrides (optional) ride the closures into the combined turn.
 func (b *Bot) dispatchAgentTurn(ctx context.Context, c telebot.Context, content string, overrides *agent.RunOverrides) error {
 	msg := c.Message()
 	chatID := msg.Chat.ID
@@ -759,7 +758,7 @@ func (b *Bot) dispatchAgentTurn(ctx context.Context, c telebot.Context, content 
 
 		// Every non-command chat turn is an agent turn, so queue mode applies to
 		// all of them — if a run is active this may queue, steer, or interrupt.
-		if b.handleWithQueueMode(ctx, sessionKey, chatID, content) {
+		if b.handleWithQueueMode(sessionKey, chatID, chatInput{text: content, lastMessageID: msg.ID}) {
 			b.sendQueuedAck(delivery.Chat)
 			return nil
 		}
@@ -770,11 +769,8 @@ func (b *Bot) dispatchAgentTurn(ctx context.Context, c telebot.Context, content 
 
 		// Fragment buffering → debounce → async hub run.
 		b.fragmentBuffer.TryBuffer(chatID, userID, msg.ID, content, func(assembled string) {
-			b.debouncer.Debounce(chatID, assembled, func(combined string) {
-				if err := b.handleCombinedChatTurn(ctx, c, sessionKey, combined, overrides); err != nil {
-					log.Printf("Failed to handle agent request: %v", err)
-					c.Send("❌ Sorry, I encountered an error processing your request.") //nolint:errcheck
-				}
+			b.debouncer.debounceInputs(chatID, []chatInput{{text: assembled, lastMessageID: msg.ID}}, func(combined chatInput) {
+				b.handleCombinedChatTurn(ctx, delivery, sessionKey, combined, overrides, runFailureText)
 			})
 		})
 		return nil
