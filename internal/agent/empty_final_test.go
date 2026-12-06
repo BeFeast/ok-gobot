@@ -2,7 +2,11 @@ package agent
 
 import (
 	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"ok-gobot/internal/ai"
@@ -67,6 +71,74 @@ func emptyFinalTestAgent(t *testing.T, client ai.Client, toolOutput string) *Too
 		schema: map[string]interface{}{"type": "object", "properties": map[string]interface{}{}},
 	})
 	return NewToolCallingAgent(client, registry, &Personality{Files: map[string]string{"IDENTITY.md": "Test Bot"}})
+}
+
+func TestChatGPTCompletionReachesTheAgentReply(t *testing.T) {
+	const empty = `{"type":"response.completed","response":{"id":"resp_empty","status":"completed","output":[]}}`
+	for _, tt := range []struct {
+		name   string
+		event  string
+		legacy string
+		want   string
+		calls  int32
+	}{
+		{
+			name:  "refusal",
+			event: `{"type":"response.completed","response":{"id":"resp_refusal","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"refusal","refusal":"I can't provide that information."}]}]}}`,
+			want:  "I can't provide that information.",
+			calls: 1,
+		},
+		{
+			name:   "legacy recovers empty completion",
+			event:  empty,
+			legacy: `{"type":"response.completed","response":{"id":"resp_legacy","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Recovered answer."}]}]}}`,
+			want:   "Recovered answer.",
+			calls:  2,
+		},
+		{
+			name:   "empty legacy result reaches the delivery guard",
+			event:  empty,
+			legacy: empty,
+			calls:  2,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, mode := range []string{"streaming", "buffered"} {
+				t.Run(mode, func(t *testing.T) {
+					var calls atomic.Int32
+					server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+						event := tt.event
+						if calls.Add(1) > 1 {
+							event = tt.legacy
+						}
+						w.Header().Set("Content-Type", "text/event-stream")
+						_, _ = fmt.Fprintf(w, "data: %s\n\n", event)
+					}))
+					t.Cleanup(server.Close)
+					client := ai.NewChatGPTClient(ai.ProviderConfig{
+						Name:    "chatgpt",
+						BaseURL: server.URL,
+						Model:   "test-model",
+						APIKey:  "static-test-key",
+					})
+					agent := emptyFinalTestAgent(t, client, "")
+					if mode == "streaming" {
+						agent.SetDeltaCallback(func(string) {})
+					}
+					response, err := agent.ProcessRequest(context.Background(), "example", "")
+					if err != nil {
+						t.Fatalf("ProcessRequest: %v", err)
+					}
+					if response.Message != tt.want {
+						t.Fatalf("reply = %q, want %q", response.Message, tt.want)
+					}
+					if got := calls.Load(); got != tt.calls {
+						t.Fatalf("model requests = %d, want %d", got, tt.calls)
+					}
+				})
+			}
+		})
+	}
 }
 
 // An empty final turn on top of finished tool work used to end the run. Asking

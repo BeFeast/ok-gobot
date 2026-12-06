@@ -20,10 +20,6 @@ const (
 	chatGPTCodexPath      = "/codex/responses"
 )
 
-// Terminal stream conditions shared by the buffered and streaming parsers.
-// Both paths must report them the same way: a caller that receives neither
-// text nor tool calls has no way to tell a broken stream from a model that
-// legitimately chose to say nothing.
 var (
 	errChatGPTNoUsableOutput   = errors.New("ChatGPT API returned no usable text or tool calls")
 	errChatGPTStreamEndedEarly = fmt.Errorf("ChatGPT API stream ended without a completed response: %w", io.ErrUnexpectedEOF)
@@ -100,10 +96,9 @@ type chatGPTToolDef struct {
 	Parameters  json.RawMessage `json:"parameters"`
 }
 
-// chatGPTSSEEvent represents a parsed SSE event from the Codex API.
+// chatGPTSSEEvent identifies a parsed SSE event from the Codex API.
 type chatGPTSSEEvent struct {
-	Type string          `json:"type"`
-	Data json.RawMessage `json:"-"`
+	Type string `json:"type"`
 }
 
 // chatGPTResponseCompleted is the response.completed event payload.
@@ -122,8 +117,9 @@ type chatGPTResponseCompleted struct {
 			Name      string `json:"name"`
 			Arguments string `json:"arguments"`
 			Content   []struct {
-				Type string `json:"type"`
-				Text string `json:"text"`
+				Type    string `json:"type"`
+				Text    string `json:"text"`
+				Refusal string `json:"refusal"`
 			} `json:"content"`
 		} `json:"output"`
 		Usage *struct {
@@ -232,16 +228,120 @@ func chatGPTTerminalError(data []byte, eventType string) error {
 	}
 }
 
-func completedChatGPTText(event chatGPTResponseCompleted) string {
-	var text strings.Builder
+func parseChatGPTCompletion(data string) (chatGPTResponseCompleted, error) {
+	payload := []byte(data)
+	var completed chatGPTResponseCompleted
+	var warning string
+	if err := json.Unmarshal(payload, &completed); err != nil {
+		// Read the terminal metadata without decoding the output fields.
+		var metadata struct {
+			Response struct {
+				ID     string `json:"id"`
+				Status string `json:"status"`
+			} `json:"response"`
+		}
+		_ = json.Unmarshal(payload, &metadata)
+		completed.Response.ID = metadata.Response.ID
+		completed.Response.Status = metadata.Response.Status
+		completed.Response.Output = nil
+		warning = "could not decode completed response"
+	}
+	finishReason := "stop"
+	switch completed.Response.Status {
+	case "", "completed":
+	case "failed", "incomplete":
+		finishReason = completed.Response.Status
+	default:
+		completed.Response.Output = nil
+		if warning == "" {
+			warning = "completed response carried an unknown status"
+		}
+	}
+	if warning != "" {
+		logger.Warnf("ChatGPT %s: response_id=%q finish_reason=%q", warning, completed.Response.ID, finishReason)
+	}
+	if finishReason != "stop" {
+		return completed, chatGPTTerminalError(payload, "response."+finishReason)
+	}
+	return completed, nil
+}
+
+type chatGPTOutput struct {
+	hasText      bool
+	leadingSpace strings.Builder
+	refusal      strings.Builder
+}
+
+func (output *chatGPTOutput) appendDelta(eventType, data string) string {
+	var event struct {
+		Delta string `json:"delta"`
+	}
+	if err := json.Unmarshal([]byte(data), &event); err != nil {
+		return ""
+	}
+	if eventType == "response.refusal.delta" {
+		output.refusal.WriteString(event.Delta)
+		return ""
+	}
+	if output.hasText {
+		return event.Delta
+	}
+	// A whitespace-only delta must not count as a partial answer for failover.
+	if strings.TrimSpace(event.Delta) == "" {
+		output.leadingSpace.WriteString(event.Delta)
+		return ""
+	}
+	output.hasText = true
+	text := output.leadingSpace.String() + event.Delta
+	output.leadingSpace.Reset()
+	return text
+}
+
+// completionText returns only content that has not been streamed already.
+// Buffer refusals until completion so a refusal in the final response can be
+// shown once, as a separate paragraph even when ordinary text was streamed.
+func (output *chatGPTOutput) completionText(event chatGPTResponseCompleted) string {
+	var text, refusal strings.Builder
 	for _, item := range event.Response.Output {
 		for _, content := range item.Content {
-			if content.Type == "output_text" {
-				text.WriteString(content.Text)
+			switch content.Type {
+			case "output_text":
+				if !output.hasText {
+					text.WriteString(content.Text)
+				}
+			case "refusal":
+				if strings.TrimSpace(content.Refusal) != "" {
+					if refusal.Len() > 0 {
+						refusal.WriteString("\n\n")
+					}
+					refusal.WriteString(content.Refusal)
+				}
 			}
 		}
 	}
+	refusalText := refusal.String()
+	if refusalText == "" {
+		refusalText = output.refusal.String()
+	}
+	if strings.TrimSpace(refusalText) != "" {
+		if output.hasText || strings.TrimSpace(text.String()) != "" {
+			text.WriteString("\n\n")
+		}
+		text.WriteString(refusalText)
+	}
 	return text.String()
+}
+
+func (output *chatGPTOutput) complete(event chatGPTResponseCompleted, hasToolCalls bool) (string, string, error) {
+	text := output.completionText(event)
+	if hasToolCalls {
+		return text, "tool_calls", nil
+	}
+	if !output.hasText && strings.TrimSpace(text) == "" {
+		logger.Warnf("ChatGPT completed without usable output: response_id=%q finish_reason=%q", event.Response.ID, "stop")
+		return "", "stop", errChatGPTNoUsableOutput
+	}
+	return text, "stop", nil
 }
 
 func completedChatGPTToolCalls(event chatGPTResponseCompleted) []ToolCall {
@@ -276,14 +376,6 @@ func orderedChatGPTToolCalls(toolCallsMap map[int]*ToolCall) []ToolCall {
 		}
 	}
 	return toolCalls
-}
-
-// chatGPTTextDelta is the response.output_text.delta event payload.
-type chatGPTTextDelta struct {
-	Type         string `json:"type"`
-	ContentIndex int    `json:"content_index"`
-	Delta        string `json:"delta"`
-	OutputIndex  int    `json:"output_index"`
 }
 
 // buildRequest creates an HTTP request for the Codex Responses API.
@@ -463,9 +555,10 @@ func (c *ChatGPTClient) Complete(ctx context.Context, messages []Message) (strin
 		return "", &BackendHTTPError{Provider: "ChatGPT", StatusCode: resp.StatusCode}
 	}
 
-	// API returns SSE stream even for Complete — collect all text delta chunks
+	// The API returns SSE even for Complete.
+	var output chatGPTOutput
 	var text strings.Builder
-	var completedText string
+	var completedResponse chatGPTResponseCompleted
 	stream.start()
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
@@ -482,24 +575,32 @@ func (c *ChatGPTClient) Complete(ctx context.Context, messages []Message) (strin
 			completed = true
 			break
 		}
-		var evt map[string]interface{}
-		ok, err := stream.parse(data, &evt)
+		var event chatGPTSSEEvent
+		ok, err := stream.parse(data, &event)
 		if err != nil {
 			return "", err
 		}
 		if !ok {
 			continue
 		}
-		if evtType, _ := evt["type"].(string); evtType == "response.output_text.delta" {
-			if delta, ok := evt["delta"].(string); ok {
-				text.WriteString(delta)
+		switch event.Type {
+		case "response.output_text.delta", "response.refusal.delta":
+			text.WriteString(output.appendDelta(event.Type, data))
+		case "response.completed":
+			completedResponse, err = parseChatGPTCompletion(data)
+			if err != nil {
+				return "", err
 			}
-		} else if evtType == "response.completed" {
-			var completed chatGPTResponseCompleted
-			if err := json.Unmarshal([]byte(data), &completed); err == nil {
-				completedText = completedChatGPTText(completed)
-			}
-			return firstChatGPTText(text.String(), completedText), nil
+			completed = true
+		case "response.failed", "response.incomplete":
+			return "", chatGPTTerminalError([]byte(data), event.Type)
+		case "error":
+			return "", chatGPTStreamErrorEvent([]byte(data))
+		default:
+			continue
+		}
+		if completed {
+			break
 		}
 	}
 	if err := stream.readError(scanner.Err()); err != nil {
@@ -509,16 +610,11 @@ func (c *ChatGPTClient) Complete(ctx context.Context, messages []Message) (strin
 		return "", errChatGPTStreamEndedEarly
 	}
 
-	content := text.String()
+	// Legacy callers can pass an empty completion to the delivery guard.
+	tail, _, _ := output.complete(completedResponse, false)
+	content := text.String() + tail
 	logger.Debugf("ChatGPT Complete response: len=%d", len(content))
 	return content, nil
-}
-
-func firstChatGPTText(streamed, completed string) string {
-	if streamed != "" {
-		return streamed
-	}
-	return completed
 }
 
 // CompleteWithTools sends messages with tool definitions and returns the full response.
@@ -566,7 +662,9 @@ func (c *ChatGPTClient) CompleteWithTools(ctx context.Context, messages []ChatMe
 	}
 
 	// Parse SSE stream to collect the full response
-	var fullText strings.Builder
+	var output chatGPTOutput
+	var text strings.Builder
+	var completed chatGPTResponseCompleted
 	var toolCalls []ToolCall
 	toolCallsMap := make(map[int]*ToolCall)
 	var terminalErr error
@@ -590,9 +688,7 @@ func (c *ChatGPTClient) CompleteWithTools(ctx context.Context, messages []ChatMe
 			break
 		}
 
-		var event struct {
-			Type string `json:"type"`
-		}
+		var event chatGPTSSEEvent
 		ok, err := stream.parse(data, &event)
 		if err != nil {
 			return nil, err
@@ -602,11 +698,8 @@ func (c *ChatGPTClient) CompleteWithTools(ctx context.Context, messages []ChatMe
 		}
 
 		switch event.Type {
-		case "response.output_text.delta":
-			var delta chatGPTTextDelta
-			if err := json.Unmarshal([]byte(data), &delta); err == nil {
-				fullText.WriteString(delta.Delta)
-			}
+		case "response.output_text.delta", "response.refusal.delta":
+			text.WriteString(output.appendDelta(event.Type, data))
 		case "response.output_item.added":
 			var item struct {
 				OutputIndex int `json:"output_index"`
@@ -672,18 +765,12 @@ func (c *ChatGPTClient) CompleteWithTools(ctx context.Context, messages []ChatMe
 				}
 			}
 		case "response.completed":
-			var completed chatGPTResponseCompleted
-			if err := json.Unmarshal([]byte(data), &completed); err == nil {
-				completedResponse = true
-				if fullText.Len() == 0 {
-					fullText.WriteString(completedChatGPTText(completed))
-				}
-				if completedToolCalls := completedChatGPTToolCalls(completed); len(completedToolCalls) > 0 {
-					toolCalls = completedToolCalls
-				} else {
-					toolCalls = orderedChatGPTToolCalls(toolCallsMap)
-				}
+			completed, err = parseChatGPTCompletion(data)
+			if err != nil {
+				return nil, err
 			}
+			completedResponse = true
+			toolCalls = completedChatGPTToolCalls(completed)
 		case "response.failed", "response.incomplete":
 			terminalErr = chatGPTTerminalError([]byte(data), event.Type)
 		}
@@ -704,9 +791,11 @@ func (c *ChatGPTClient) CompleteWithTools(ctx context.Context, messages []ChatMe
 	if len(toolCalls) == 0 {
 		toolCalls = orderedChatGPTToolCalls(toolCallsMap)
 	}
-	if strings.TrimSpace(fullText.String()) == "" && len(toolCalls) == 0 {
-		return nil, errChatGPTNoUsableOutput
+	tail, finishReason, err := output.complete(completed, len(toolCalls) > 0)
+	if err != nil {
+		return nil, err
 	}
+	content := text.String() + tail
 
 	// Build ChatCompletionResponse
 	result := &ChatCompletionResponse{
@@ -720,20 +809,15 @@ func (c *ChatGPTClient) CompleteWithTools(ctx context.Context, messages []ChatMe
 				Index: 0,
 				Message: ChatMessage{
 					Role:      "assistant",
-					Content:   fullText.String(),
+					Content:   content,
 					ToolCalls: toolCalls,
 				},
-				FinishReason: func() string {
-					if len(toolCalls) > 0 {
-						return "tool_calls"
-					}
-					return "stop"
-				}(),
+				FinishReason: finishReason,
 			},
 		},
 	}
 
-	logger.Debugf("ChatGPT CompleteWithTools response: content_len=%d tool_calls=%d", fullText.Len(), len(toolCalls))
+	logger.Debugf("ChatGPT CompleteWithTools response: content_len=%d tool_calls=%d", len(content), len(toolCalls))
 	return result, nil
 }
 
@@ -778,7 +862,7 @@ func (c *ChatGPTClient) CompleteStream(ctx context.Context, messages []Message) 
 		scanner := bufio.NewScanner(resp.Body)
 		buf := make([]byte, 0, 64*1024)
 		scanner.Buffer(buf, 1024*1024)
-		streamedText := false
+		var output chatGPTOutput
 		var terminalErr error
 
 		stream.start()
@@ -798,9 +882,7 @@ func (c *ChatGPTClient) CompleteStream(ctx context.Context, messages []Message) 
 				break
 			}
 
-			var event struct {
-				Type string `json:"type"`
-			}
+			var event chatGPTSSEEvent
 			ok, err := stream.parse(data, &event)
 			if err != nil {
 				ch <- StreamChunk{Error: err, Done: true}
@@ -811,35 +893,26 @@ func (c *ChatGPTClient) CompleteStream(ctx context.Context, messages []Message) 
 			}
 
 			switch event.Type {
-			case "response.output_text.delta":
-				var delta chatGPTTextDelta
-				if err := json.Unmarshal([]byte(data), &delta); err == nil {
-					if delta.Delta != "" {
-						streamedText = true
-					}
-					ch <- StreamChunk{
-						Content: delta.Delta,
-						Done:    false,
-					}
+			case "response.output_text.delta", "response.refusal.delta":
+				if delta := output.appendDelta(event.Type, data); delta != "" {
+					ch <- StreamChunk{Content: delta}
 				}
 			case "response.failed", "response.incomplete":
 				terminalErr = chatGPTTerminalError([]byte(data), event.Type)
 			case "error":
 				terminalErr = chatGPTStreamErrorEvent([]byte(data))
 			case "response.completed":
-				var completed chatGPTResponseCompleted
-				fallbackText := ""
-				if !streamedText && json.Unmarshal([]byte(data), &completed) == nil {
-					fallbackText = completedChatGPTText(completed)
+				completed, err := parseChatGPTCompletion(data)
+				if err != nil {
+					terminalErr = err
+					break
 				}
-				if !streamedText && strings.TrimSpace(fallbackText) == "" {
-					ch <- StreamChunk{Error: errChatGPTNoUsableOutput}
-					return
-				}
+				tail, finishReason, err := output.complete(completed, false)
 				ch <- StreamChunk{
-					Content:      fallbackText,
+					Content:      tail,
 					Done:         true,
-					FinishReason: "stop",
+					FinishReason: finishReason,
+					Error:        err,
 				}
 				return
 			}
@@ -855,7 +928,7 @@ func (c *ChatGPTClient) CompleteStream(ctx context.Context, messages []Message) 
 		}
 
 		// Same rule as the tool-calling stream: never close the channel silently.
-		if streamedText {
+		if output.hasText {
 			reason := "stream ended before completion"
 			if terminalErr != nil {
 				reason = terminalErr.Error()
@@ -928,7 +1001,7 @@ func (c *ChatGPTClient) CompleteStreamWithTools(ctx context.Context, messages []
 		scanner := bufio.NewScanner(resp.Body)
 		buf := make([]byte, 0, 64*1024)
 		scanner.Buffer(buf, 1024*1024)
-		streamedText := false
+		var output chatGPTOutput
 		var terminalErr error
 		// Counted so a silent stream can say what it did see. Without this the
 		// three ways to end up with no answer leave byte-identical traces.
@@ -953,9 +1026,7 @@ func (c *ChatGPTClient) CompleteStreamWithTools(ctx context.Context, messages []
 				break
 			}
 
-			var event struct {
-				Type string `json:"type"`
-			}
+			var event chatGPTSSEEvent
 			ok, err := stream.parse(data, &event)
 			if err != nil {
 				ch <- StreamChunk{Error: err, Done: true}
@@ -968,16 +1039,9 @@ func (c *ChatGPTClient) CompleteStreamWithTools(ctx context.Context, messages []
 			lastEventType = event.Type
 
 			switch event.Type {
-			case "response.output_text.delta":
-				var delta chatGPTTextDelta
-				if err := json.Unmarshal([]byte(data), &delta); err == nil {
-					if delta.Delta != "" {
-						streamedText = true
-					}
-					ch <- StreamChunk{
-						Content: delta.Delta,
-						Done:    false,
-					}
+			case "response.output_text.delta", "response.refusal.delta":
+				if delta := output.appendDelta(event.Type, data); delta != "" {
+					ch <- StreamChunk{Content: delta}
 				}
 			case "response.function_call_arguments.delta":
 				// Function call argument streaming — accumulate
@@ -1054,37 +1118,25 @@ func (c *ChatGPTClient) CompleteStreamWithTools(ctx context.Context, messages []
 			case "error":
 				terminalErr = chatGPTStreamErrorEvent([]byte(data))
 			case "response.completed":
-				var completed chatGPTResponseCompleted
-				fallbackText := ""
-				toolCalls := orderedChatGPTToolCalls(toolCallsMap)
-				if json.Unmarshal([]byte(data), &completed) == nil {
-					if !streamedText {
-						fallbackText = completedChatGPTText(completed)
-					}
-					if completedToolCalls := completedChatGPTToolCalls(completed); len(completedToolCalls) > 0 {
-						toolCalls = completedToolCalls
-					}
+				completed, err := parseChatGPTCompletion(data)
+				if err != nil {
+					terminalErr = err
+					break
 				}
-
+				toolCalls := completedChatGPTToolCalls(completed)
+				if len(toolCalls) == 0 {
+					toolCalls = orderedChatGPTToolCalls(toolCallsMap)
+				}
+				tail, finishReason, err := output.complete(completed, len(toolCalls) > 0)
 				if len(toolCalls) > 0 {
 					toolCallsJSON, _ := json.Marshal(toolCalls)
-					ch <- StreamChunk{
-						Content: fallbackText + "\n__TOOL_CALLS__:" + string(toolCallsJSON),
-						Done:    true,
-					}
-					return
-				}
-				if !streamedText && strings.TrimSpace(fallbackText) == "" {
-					// A completed turn carrying neither text nor a tool call
-					// (reasoning-only output). Report it rather than handing the
-					// caller an empty answer it cannot tell apart from a real one.
-					ch <- StreamChunk{Error: errChatGPTNoUsableOutput}
-					return
+					tail += "\n__TOOL_CALLS__:" + string(toolCallsJSON)
 				}
 				ch <- StreamChunk{
-					Content:      fallbackText,
+					Content:      tail,
 					Done:         true,
-					FinishReason: "stop",
+					FinishReason: finishReason,
+					Error:        err,
 				}
 				return
 			default:
@@ -1105,7 +1157,7 @@ func (c *ChatGPTClient) CompleteStreamWithTools(ctx context.Context, messages []
 		// channel here would look identical to a successful empty answer, so every
 		// remaining path emits something, and says what it saw.
 		trace := fmt.Sprintf("events=%d unhandled=%d last=%q", eventsSeen, unhandledEvents, lastEventType)
-		if streamedText {
+		if output.hasText {
 			// Text already reached the user; keep it rather than replacing a partial
 			// answer with an error, but do not pretend the turn finished cleanly.
 			reason := "ended before completion"
