@@ -42,6 +42,7 @@ type ProbeResult struct {
 	Model           string
 	BaseURL         string
 	Status          ProbeStatus
+	HTTPStatus      int
 	FailureKind     BackendFailureKind
 	Latency         time.Duration
 	AvailableModels []string // populated on ModelNotFound when discoverable
@@ -112,6 +113,7 @@ func probeOpenAICompat(ctx context.Context, res ProbeResult, cfg ProviderConfig)
 	}
 	defer resp.Body.Close()
 	res.Latency = latency
+	res.HTTPStatus = resp.StatusCode
 
 	body, _ := io.ReadAll(resp.Body)
 
@@ -228,6 +230,7 @@ func probeAnthropic(ctx context.Context, res ProbeResult, cfg ProviderConfig) Pr
 	}
 	defer resp.Body.Close()
 	res.Latency = latency
+	res.HTTPStatus = resp.StatusCode
 
 	body, _ := io.ReadAll(resp.Body)
 
@@ -309,6 +312,7 @@ func probeChatGPT(ctx context.Context, res ProbeResult, cfg ProviderConfig) Prob
 	}
 	defer resp.Body.Close()
 	res.Latency = latency
+	res.HTTPStatus = resp.StatusCode
 
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 		res.Status = ProbeAuthFailed

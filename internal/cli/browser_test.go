@@ -6,6 +6,7 @@ import (
 	"errors"
 	"reflect"
 	"strings"
+	"syscall"
 	"testing"
 
 	"ok-gobot/internal/browser"
@@ -156,7 +157,7 @@ func TestDoctorRemoteBrowserCheckIsRequiredAndStageAware(t *testing.T) {
 			if !failed.required || failed.passed || failed.warning {
 				t.Fatalf("failed remote doctor result = %+v, want required failure", failed)
 			}
-			if !strings.Contains(failed.message, string(stage)+" stage failed: forced failure") {
+			if !strings.Contains(failed.message, string(stage)+" stage failed") || strings.Contains(failed.message, "forced failure") {
 				t.Fatalf("failed remote doctor message = %q", failed.message)
 			}
 		})
@@ -215,7 +216,7 @@ func TestBrowserStatusAndDoctorReportEveryProfile(t *testing.T) {
 		if profile.Name == "personal" {
 			return browser.RemoteCheckResult{Endpoint: profile.DebugURL}, &browser.RemoteCheckError{
 				Stage: browser.RemoteCheckDiscovery,
-				Err:   errors.New("connection refused"),
+				Err:   syscall.ECONNREFUSED,
 			}
 		}
 		return healthyRemoteCheckResult(profile.DebugURL), nil
