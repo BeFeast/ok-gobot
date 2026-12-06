@@ -68,6 +68,33 @@ func TestDoctorStorageMissingDatabaseWarns(t *testing.T) {
 	}
 }
 
+func TestDoctorStorageMissingDatabaseFailsWhenRequired(t *testing.T) {
+	t.Setenv(requireStorageEnv, "1")
+	path := filepath.Join(t.TempDir(), "bot.db")
+	result := checkStorage(context.Background(), &config.Config{StoragePath: path})
+	if result.passed || result.warning {
+		t.Fatalf("missing database with %s=1: passed=%t warning=%t, want a failure", requireStorageEnv, result.passed, result.warning)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("doctor created the database: stat error = %v", err)
+	}
+}
+
+func TestDoctorStorageMissingDatabaseUnderReadOnlyParentFails(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can write to any directory")
+	}
+	parent := filepath.Join(t.TempDir(), "locked")
+	if err := os.Mkdir(parent, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(parent, 0o700) })
+	result := checkStorage(context.Background(), &config.Config{StoragePath: filepath.Join(parent, "sub", "bot.db")})
+	if result.passed || result.warning {
+		t.Fatalf("uncreatable database: passed=%t warning=%t, want a failure", result.passed, result.warning)
+	}
+}
+
 func TestDoctorStorageDoesNotMigrateLegacySchema(t *testing.T) {
 	cfg, db := openDoctorTestDB(t)
 	if _, err := db.Exec("CREATE TABLE sessions (id INTEGER PRIMARY KEY, chat_id INTEGER UNIQUE, state TEXT, updated_at DATETIME)"); err != nil {

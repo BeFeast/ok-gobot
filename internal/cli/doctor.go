@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -268,8 +269,18 @@ func checkStorage(ctx context.Context, cfg *config.Config) checkResult {
 
 	// A fresh install has no database until the first start creates it.
 	// Report that as a warning so the documented doctor-then-start flow works,
-	// and leave the path untouched.
+	// and leave the path untouched. Deploy gates set requireStorageEnv: there a
+	// missing database means doctor is looking at a different path than the
+	// running service, which must fail.
 	if _, err := os.Stat(cfg.StoragePath); errors.Is(err, os.ErrNotExist) {
+		if os.Getenv(requireStorageEnv) == "1" {
+			result.message = fmt.Sprintf("Database does not exist: %s", cfg.StoragePath)
+			return result
+		}
+		if dir := nearestExistingDir(filepath.Dir(cfg.StoragePath)); dir == "" || syscall.Access(dir, accessWriteOK) != nil {
+			result.message = fmt.Sprintf("Database does not exist and cannot be created (no writable parent directory): %s", cfg.StoragePath)
+			return result
+		}
 		result.warning = true
 		result.message = fmt.Sprintf("Not created yet (the first start creates it): %s", cfg.StoragePath)
 		return result
@@ -293,6 +304,35 @@ func checkStorage(ctx context.Context, cfg *config.Config) checkResult {
 	result.passed = true
 	result.message = fmt.Sprintf("Readable: %s", cfg.StoragePath)
 	return result
+}
+
+// requireStorageEnv makes a missing database a failure instead of a warning.
+// The production installer sets it; older binaries ignore it.
+const requireStorageEnv = "OKGOBOT_DOCTOR_REQUIRE_STORAGE"
+
+// accessWriteOK is W_OK for access(2).
+const accessWriteOK = 0x2
+
+// nearestExistingDir returns dir or its closest existing ancestor when that is
+// a directory, and "" otherwise.
+func nearestExistingDir(dir string) string {
+	for {
+		info, err := os.Stat(dir)
+		if err == nil {
+			if info.IsDir() {
+				return dir
+			}
+			return ""
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return ""
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return ""
+		}
+		dir = parent
+	}
 }
 
 func doctorEndpoint(rawURL string) string {
