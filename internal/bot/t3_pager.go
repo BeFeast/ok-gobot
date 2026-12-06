@@ -49,16 +49,16 @@ func (m t3PagerMessenger) Send(chatID int64, text string, rows [][]t3pager.Butto
 	if m.b.api == nil {
 		return 0, errors.New("telegram is not connected")
 	}
-	opts := &telebot.SendOptions{ParseMode: telebot.ModeHTML, DisableWebPagePreview: true}
+	opts := telebot.SendOptions{DisableWebPagePreview: true}
 	if len(rows) > 0 {
 		opts.ReplyMarkup = pagerMarkup(rows)
 	}
 	chat := &telebot.Chat{ID: chatID}
-	msg, err := m.b.api.Send(chat, text, opts)
+	msg, err := sendHTMLWithPlainFallback(m.b.api, chat, text, opts)
 	var flood telebot.FloodError
 	if errors.As(err, &flood) {
 		time.Sleep(time.Duration(flood.RetryAfter+1) * time.Second)
-		msg, err = m.b.api.Send(chat, text, opts)
+		msg, err = sendHTMLWithPlainFallback(m.b.api, chat, text, opts)
 	}
 	if err != nil {
 		return 0, err

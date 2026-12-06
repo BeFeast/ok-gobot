@@ -510,6 +510,10 @@ func (b *Bot) processViaHubWithContent(
 	if deliverDM != nil {
 		// The answer and its history are ready. Telegram delivery can take
 		// longer than a new turn, so release the active run before any send.
+		// Count the delivery first: once the queue is released nothing else
+		// shows that this reply is still being written.
+		b.replyDeliveries.Add(1)
+		defer b.replyDeliveries.Add(-1)
 		if onReplyReady != nil {
 			onReplyReady()
 		}

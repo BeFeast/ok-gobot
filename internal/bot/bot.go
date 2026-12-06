@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"gopkg.in/telebot.v4"
@@ -32,13 +33,16 @@ import (
 // Telegram currently still uses the legacy agent.RuntimeHub compatibility path.
 // New architecture work should target the chat/jobs mailbox runtime in internal/runtime.
 type Bot struct {
-	tessera               *tessera.Coordinator
-	ctx                   context.Context // bot lifetime context, set during Start
-	api                   *telebot.Bot
-	store                 *storage.Store
-	jobService            *runtime.JobService
-	outboxDirectMu        sync.Mutex
-	outboxDirect          map[int64]struct{}
+	tessera        *tessera.Coordinator
+	ctx            context.Context // bot lifetime context, set during Start
+	api            *telebot.Bot
+	store          *storage.Store
+	jobService     *runtime.JobService
+	outboxDirectMu sync.Mutex
+	outboxDirect   map[int64]struct{}
+	// replyDeliveries counts interactive replies still being sent after their
+	// run released the chat queue, so shutdown and tests can wait for them.
+	replyDeliveries       atomic.Int64
 	ai                    ai.Client
 	streamingAI           ai.StreamingClient
 	aiConfig              AIConfig
@@ -1152,7 +1156,7 @@ func (b *Bot) GetStatus() map[string]interface{} {
 // SendMessage sends a text message to a specific chat
 func (b *Bot) SendMessage(chatID int64, text string) error {
 	chat := &telebot.Chat{ID: chatID}
-	_, err := b.api.Send(chat, text, &telebot.SendOptions{ParseMode: telebot.ModeMarkdown})
+	_, err := sendLegacyMarkdownWithPlainFallback(b.api, chat, text)
 	return err
 }
 

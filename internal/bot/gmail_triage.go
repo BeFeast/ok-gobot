@@ -183,17 +183,14 @@ func escapeTriageHTML(s string) string {
 	return strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;").Replace(s)
 }
 
-// sendTriage sends HTML and retries once on flood control.
+// sendTriage sends HTML with a plain-text fallback and retries once on flood control.
 func (b *Bot) sendTriage(chat *telebot.Chat, text string, markup *telebot.ReplyMarkup) (*telebot.Message, error) {
-	opts := &telebot.SendOptions{ParseMode: telebot.ModeHTML, DisableWebPagePreview: true}
-	if markup != nil {
-		opts.ReplyMarkup = markup
-	}
-	msg, err := b.api.Send(chat, text, opts)
+	opts := telebot.SendOptions{DisableWebPagePreview: true, ReplyMarkup: markup}
+	msg, err := sendHTMLWithPlainFallback(b.api, chat, text, opts)
 	var flood telebot.FloodError
 	if errors.As(err, &flood) {
 		time.Sleep(time.Duration(flood.RetryAfter+1) * time.Second)
-		msg, err = b.api.Send(chat, text, opts)
+		msg, err = sendHTMLWithPlainFallback(b.api, chat, text, opts)
 	}
 	if err != nil {
 		log.Printf("[gmail_triage] send to chat %d failed: %v", chat.ID, err)
