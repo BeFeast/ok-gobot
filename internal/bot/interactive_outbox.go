@@ -36,8 +36,10 @@ func (b *Bot) prepareInteractiveReply(chat *telebot.Chat, text string, replyToID
 		return b.store.EnqueueOutboxSendingWithMetadata(chat.ID, text, interactiveReplyOutboxOrigin, encoded)
 	})
 	if err != nil {
-		log.Printf("[outbox] could not persist interactive reply for chat=%d: %v", chat.ID, err)
-		return func() { b.reportReplyDeliveryFailure(chat, ack) }
+		// Without a durable row, still try the direct send the bot used before
+		// the outbox: losing durability must not also lose the answer.
+		log.Printf("[outbox] could not persist interactive reply for chat=%d, sending directly: %v", chat.ID, err)
+		return func() { b.deliverHubReply(chat, text, replyToID, ack, fallback) }
 	}
 	return func() {
 		defer release()
