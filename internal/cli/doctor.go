@@ -52,27 +52,24 @@ func newDoctorCommand(cfg *config.Config) *cobra.Command {
 			fmt.Fprintln(out, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
 			fmt.Fprintln(out)
 
-			var results []checkResult
 			var hasFailures bool
-
-			// Run all checks
-			results = append(results, checkConfigFile(cfg))
-			results = append(results, checkTelegramToken(cfg))
-			results = append(results, checkProvider(cfg)...)
-			results = append(results, checkStorage(cmd.Context(), cfg))
-			results = append(results, checkSecuritySettings(cfg)...)
-			results = append(results, checkPDFToText())
-			results = append(results, checkWhisper())
-			results = append(results, checkFFmpeg())
-			results = append(results, checkBrowser(cmd.Context(), cfg, runRemoteBrowserCheck)...)
-
-			// Print results
-			for _, result := range results {
-				printResult(out, result)
-				if result.required && !result.passed && !result.warning {
-					hasFailures = true
+			report := func(results ...checkResult) {
+				for _, result := range results {
+					printResult(out, result)
+					if result.required && !result.passed && !result.warning {
+						hasFailures = true
+					}
 				}
 			}
+			report(checkConfigFile(cfg))
+			report(checkTelegramToken(cfg))
+			report(checkProvider(cfg)...)
+			report(checkStorage(cmd.Context(), cfg))
+			report(checkSecuritySettings(cfg)...)
+			report(checkPDFToText())
+			report(checkWhisper())
+			report(checkFFmpeg())
+			report(checkBrowser(cmd.Context(), cfg, runRemoteBrowserCheck)...)
 
 			fmt.Fprintln(out)
 			fmt.Fprintln(out, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")

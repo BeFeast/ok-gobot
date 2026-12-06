@@ -29,10 +29,13 @@ func main() {
 }
 
 func run(args []string) error {
+	// Resolve the command with Cobra before loading configuration or storage.
+	// A config-free lookup also handles invocations with flags before doctor.
+	requested, _, _ := cli.NewRootCommand(&config.Config{}, nil).Find(args)
 	var cmd *cobra.Command
 	// Doctor checks the primary config and opens storage as part of its own
 	// diagnostics. The usual bootstrap can fall back or migrate the database.
-	if len(args) > 0 && args[0] == "doctor" {
+	if requested.Name() == "doctor" {
 		cfg, err := config.Load()
 		if err != nil {
 			// Decoder errors can include values from the configuration file.
