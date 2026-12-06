@@ -312,7 +312,11 @@ func checkStorage(ctx context.Context, cfg *config.Config) checkResult {
 	return result
 }
 
-var yamlLinePattern = regexp.MustCompile(`\bline (\d+)\b`)
+// yamlLinePattern matches only the line prefix of a YAML diagnostic: a syntax
+// error ("yaml: line N: ...") or the first entry of an unmarshal error list
+// ("yaml: unmarshal errors:\n  line N: ..."). Text elsewhere in an error can
+// come from the file, so it is never searched.
+var yamlLinePattern = regexp.MustCompile(`yaml: (?:unmarshal errors:\n\s*)?line (\d+):`)
 
 // SafeConfigError describes a configuration load or parse error without
 // echoing values from the file: YAML and decoder errors can quote them, so
@@ -327,11 +331,13 @@ func SafeConfigError(err error) string {
 		return "file not found"
 	}
 	text := err.Error()
-	if m := yamlLinePattern.FindStringSubmatch(text); m != nil {
-		return "YAML error at line " + m[1] + " (syntax, or a value of the wrong kind)"
-	}
+	// Decoder errors name fields and values from the file; classify them
+	// before looking for a YAML line number.
 	if strings.Contains(text, "decoding") || strings.Contains(text, "cannot parse") {
 		return "a field has the wrong type"
+	}
+	if m := yamlLinePattern.FindStringSubmatch(text); m != nil {
+		return "YAML error at line " + m[1] + " (syntax, or a value of the wrong kind)"
 	}
 	return "unreadable or invalid (check readability, syntax and field types)"
 }
@@ -339,7 +345,25 @@ func SafeConfigError(err error) string {
 // sqliteFilePath returns the filesystem path of a storage_path that may be
 // written as a SQLite DSN.
 func sqliteFilePath(path string) string {
-	path = strings.TrimPrefix(path, "file:")
+	if rest, ok := strings.CutPrefix(path, "file:"); ok {
+		// SQLite URI: drop query and fragment, an empty or localhost
+		// authority, and decode %XX escapes the way SQLite does.
+		if i := strings.IndexAny(rest, "?#"); i >= 0 {
+			rest = rest[:i]
+		}
+		if after, ok := strings.CutPrefix(rest, "//"); ok {
+			if i := strings.IndexByte(after, '/'); i >= 0 {
+				rest = after[i:]
+			} else {
+				rest = ""
+			}
+		}
+		if decoded, err := url.PathUnescape(rest); err == nil {
+			rest = decoded
+		}
+		return rest
+	}
+	// Plain path: the driver strips ?params and uses the rest literally.
 	if i := strings.IndexByte(path, '?'); i >= 0 {
 		path = path[:i]
 	}

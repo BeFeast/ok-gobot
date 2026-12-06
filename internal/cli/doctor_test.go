@@ -111,6 +111,14 @@ func TestSafeConfigErrorKeepsOnlyClassAndLine(t *testing.T) {
 	if got := SafeConfigError(err); strings.Contains(got, "example-credential") || !strings.Contains(got, "wrong type") {
 		t.Fatalf("SafeConfigError(decode) = %q", got)
 	}
+	err = fmt.Errorf("1 error(s) decoding:\n\n* 'contacts[line 123456789]' expected a map, got 'string'")
+	if got := SafeConfigError(err); strings.Contains(got, "123456789") {
+		t.Fatalf("SafeConfigError(decode with line-like key) = %q", got)
+	}
+	err = fmt.Errorf("While parsing config: yaml: unmarshal errors:\n  line 7: cannot unmarshal !!str `line 99:` into int")
+	if got := SafeConfigError(err); !strings.Contains(got, "line 7 ") || strings.Contains(got, "99") {
+		t.Fatalf("SafeConfigError(unmarshal) = %q", got)
+	}
 	if got := SafeConfigError(fmt.Errorf("open config: %w", os.ErrPermission)); got != "permission denied" {
 		t.Fatalf("SafeConfigError(permission) = %q", got)
 	}
@@ -125,6 +133,22 @@ func TestDoctorStorageAcceptsDSNStoragePath(t *testing.T) {
 	t.Setenv(requireStorageEnv, "1")
 	if result := checkStorage(context.Background(), cfg); !result.passed {
 		t.Fatalf("DSN storage path: %s", result.message)
+	}
+}
+
+func TestSQLiteFilePath(t *testing.T) {
+	for in, want := range map[string]string{
+		"/srv/app/bot.db":                             "/srv/app/bot.db",
+		"/srv/app/bot.db?_busy_timeout=5000":          "/srv/app/bot.db",
+		"file:/srv/app/bot.db?mode=rwc":               "/srv/app/bot.db",
+		"file:/srv/app/bot%20data.db?_busy_timeout=5": "/srv/app/bot data.db",
+		"file:///srv/app/bot.db":                      "/srv/app/bot.db",
+		"file://localhost/srv/app/bot.db#frag":        "/srv/app/bot.db",
+		"file:bot.db":                                 "bot.db",
+	} {
+		if got := sqliteFilePath(in); got != want {
+			t.Errorf("sqliteFilePath(%q) = %q, want %q", in, got, want)
+		}
 	}
 }
 
