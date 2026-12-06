@@ -513,7 +513,7 @@ func (b *Bot) processViaHubWithContent(
 		// Count the delivery first: once the queue is released nothing else
 		// shows that this reply is still being written.
 		b.replyDeliveries.Add(1)
-		defer b.replyDeliveries.Done()
+		defer b.replyDeliveries.Add(-1)
 		if onReplyReady != nil {
 			onReplyReady()
 		}

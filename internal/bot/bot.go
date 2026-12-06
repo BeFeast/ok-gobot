@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"gopkg.in/telebot.v4"
@@ -41,7 +42,7 @@ type Bot struct {
 	outboxDirect   map[int64]struct{}
 	// replyDeliveries counts interactive replies still being sent after their
 	// run released the chat queue, so shutdown and tests can wait for them.
-	replyDeliveries       sync.WaitGroup
+	replyDeliveries       atomic.Int64
 	ai                    ai.Client
 	streamingAI           ai.StreamingClient
 	aiConfig              AIConfig

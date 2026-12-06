@@ -104,15 +104,13 @@ func TestHandleMessage_InterruptDefaultRespondsDuringLongToolCall(t *testing.T) 
 
 func waitForReplyDeliveries(t *testing.T, b *Bot) {
 	t.Helper()
-	done := make(chan struct{})
-	go func() {
-		b.replyDeliveries.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(botIntegrationWait):
-		t.Error("interactive reply delivery did not finish before cleanup")
+	deadline := time.Now().Add(botIntegrationWait)
+	for b.replyDeliveries.Load() > 0 {
+		if time.Now().After(deadline) {
+			t.Error("interactive reply delivery did not finish before cleanup")
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 
