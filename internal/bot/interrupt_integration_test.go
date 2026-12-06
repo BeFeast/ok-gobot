@@ -80,21 +80,24 @@ func TestHandleMessage_InterruptDefaultRespondsDuringLongToolCall(t *testing.T) 
 		t.Fatal("interrupt-mode scenario should not send queued placeholder")
 	}
 
+	// The timing requirement is the immediate second answer above. The waits
+	// below only observe cleanup, so they use the shared integration bound
+	// rather than a wall-clock window that a loaded runner can miss.
 	select {
 	case <-slow.canceled:
-	case <-time.After(2 * time.Second):
+	case <-time.After(botIntegrationWait):
 		t.Fatal("slow tool was not cancelled after interrupt")
 	}
-	waitForInterruptBotIdle(t, testBot, chatID, 3*time.Second)
-	tg.waitForRequest(t, "first turn stopped", 2*time.Second, func(req telegramRequest) bool {
+	waitForInterruptBotIdle(t, testBot, chatID, botIntegrationWait)
+	tg.waitForRequest(t, "first turn stopped", botIntegrationWait, func(req telegramRequest) bool {
 		return req.Method == "editMessageText" && req.MessageID == firstAck.MessageID &&
 			strings.HasPrefix(req.Text, telegramStatusPhrase(jobStatusCancelled))
 	})
-	secondAck := tg.waitForRequest(t, "second turn placeholder", 2*time.Second, func(req telegramRequest) bool {
+	secondAck := tg.waitForRequest(t, "second turn placeholder", botIntegrationWait, func(req telegramRequest) bool {
 		return req.Method == "sendMessage" && req.MessageID != firstAck.MessageID &&
 			req.Text == telegramStatusPhrase(jobStatusAccepted)
 	})
-	tg.waitForRequest(t, "second turn placeholder deleted", 2*time.Second, func(req telegramRequest) bool {
+	tg.waitForRequest(t, "second turn placeholder deleted", botIntegrationWait, func(req telegramRequest) bool {
 		return req.Method == "deleteMessage" && req.MessageID == secondAck.MessageID
 	})
 }
