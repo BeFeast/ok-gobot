@@ -1152,7 +1152,7 @@ func (b *Bot) GetStatus() map[string]interface{} {
 // SendMessage sends a text message to a specific chat
 func (b *Bot) SendMessage(chatID int64, text string) error {
 	chat := &telebot.Chat{ID: chatID}
-	_, err := b.api.Send(chat, text, &telebot.SendOptions{ParseMode: telebot.ModeMarkdown})
+	_, err := sendLegacyMarkdownWithPlainFallback(b.api, chat, text)
 	return err
 }
 
