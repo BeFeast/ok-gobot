@@ -26,7 +26,7 @@ func TestVoiceCallTool_ExecuteJSON(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	tool := NewVoiceCallTool(srv.URL, "tok-abc", "shtrudel", 1001)
+	tool := NewVoiceCallTool(srv.URL, "tok-abc", "testbot", 1001)
 	out, err := tool.ExecuteJSON(context.Background(), map[string]string{
 		"to":           "redmi",
 		"text":         "Wake up, press 1",
@@ -38,7 +38,7 @@ func TestVoiceCallTool_ExecuteJSON(t *testing.T) {
 	if gotAuth != "Bearer tok-abc" {
 		t.Fatalf("unexpected auth header: %q", gotAuth)
 	}
-	if gotBody["target"] != "redmi" || gotBody["source_bot"] != "shtrudel" {
+	if gotBody["target"] != "redmi" || gotBody["source_bot"] != "testbot" {
 		t.Fatalf("unexpected body: %#v", gotBody)
 	}
 	if !strings.Contains(out, `"id":"c123"`) {

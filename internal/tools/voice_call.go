@@ -37,7 +37,7 @@ func (t *VoiceCallTool) Name() string {
 }
 
 func (t *VoiceCallTool) Description() string {
-	return "Place an outbound phone call reminder using Oleg's cloned ElevenLabs voice via Twilio, with DTMF confirmation and automatic retries."
+	return "Place an outbound phone call reminder using a cloned ElevenLabs voice via Twilio, with DTMF confirmation and automatic retries."
 }
 
 // GetSchema returns the JSON schema for structured tool calling.
@@ -47,7 +47,7 @@ func (t *VoiceCallTool) GetSchema() map[string]interface{} {
 		"properties": map[string]interface{}{
 			"to": map[string]interface{}{
 				"type":        "string",
-				"description": "Target alias from allowlist (e.g. 'anton', 'jenya', 'katya', 'redmi', 'oleg') or E.164 phone number",
+				"description": "Target alias from allowlist (e.g. 'home', 'backup') or E.164 phone number",
 			},
 			"text": map[string]interface{}{
 				"type":        "string",
