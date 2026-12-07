@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/spf13/cobra"
@@ -60,12 +61,40 @@ Supports Telegram bot integration with personality and memory.`,
 	return root
 }
 
+// releaseProvenance compares embedded metadata with published Releases.
+// Tests replace it so they never reach the network.
+var releaseProvenance = func(ctx context.Context) version.Provenance {
+	return version.DefaultReleaseLookup().CheckRunning(ctx)
+}
+
 func newVersionCommand() *cobra.Command {
-	return &cobra.Command{
+	var checkRelease bool
+	cmd := &cobra.Command{
 		Use:   "version",
 		Short: "Print version information",
-		Run: func(cmd *cobra.Command, args []string) {
-			fmt.Printf("ok-gobot %s\n", version.String())
+		Long: `Print version information.
+
+With --check-release, compare the embedded version and commit with a published
+Forgejo Release and its tag. This checks metadata only. The command exits
+non-zero if there is no matching release or the lookup cannot answer.`,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			out := cmd.OutOrStdout()
+			fmt.Fprintf(out, "ok-gobot %s\n", version.String())
+			if !checkRelease {
+				return nil
+			}
+			p := releaseProvenance(cmd.Context())
+			fmt.Fprintf(out, "release: %s: %s\n", p.Status, p.Detail)
+			switch p.Status {
+			case version.ReleasePublished:
+				return nil
+			case version.ReleaseUnpublished:
+				return fmt.Errorf("embedded version and commit do not match a published release")
+			default:
+				return fmt.Errorf("release lookup unavailable; metadata match unknown")
+			}
 		},
 	}
+	cmd.Flags().BoolVar(&checkRelease, "check-release", false, "compare embedded metadata with a published Forgejo Release (network)")
+	return cmd
 }
