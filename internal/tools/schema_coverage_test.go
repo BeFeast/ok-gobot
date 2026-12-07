@@ -26,6 +26,7 @@ func TestAllRegisteredToolsSpeakJSON(t *testing.T) {
 		&RecommendRolesTool{},
 		&SearchFileTool{},
 		&GmailTriageTool{},
+		&VoiceCallTool{},
 	}
 	for _, tool := range tools {
 		if _, ok := tool.(interface{ GetSchema() map[string]interface{} }); !ok {

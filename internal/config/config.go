@@ -272,6 +272,7 @@ type Config struct {
 	Groups         GroupsConfig         `mapstructure:"groups"`
 	TTS            TTSConfig            `mapstructure:"tts"`
 	STT            STTConfig            `mapstructure:"stt"`
+	VoiceCall      VoiceCallConfig      `mapstructure:"voice_call"`
 	Memory         MemoryConfig         `mapstructure:"memory"`
 	Worktree       WorktreeConfig       `mapstructure:"worktree"`
 	Maestro        MaestroConfig        `mapstructure:"maestro"`
@@ -442,6 +443,15 @@ type GroupsConfig struct {
 type TTSConfig struct {
 	Provider     string `mapstructure:"provider"`      // "openai" or "edge"
 	DefaultVoice string `mapstructure:"default_voice"` // Provider-specific default voice
+}
+
+// VoiceCallConfig holds native voice_call tool settings for the voice-call-reminder service.
+type VoiceCallConfig struct {
+	Enabled        bool   `mapstructure:"enabled"`
+	BaseURL        string `mapstructure:"base_url"`
+	APIToken       string `mapstructure:"api_token"`
+	SourceBot      string `mapstructure:"source_bot"`
+	TelegramUserID int64  `mapstructure:"telegram_user_id"`
 }
 
 // STTConfig holds speech-to-text (voice transcription) configuration
@@ -1122,6 +1132,15 @@ func (c *Config) Validate() error {
 		validTTSProviders := map[string]bool{"openai": true, "edge": true}
 		if !validTTSProviders[c.TTS.Provider] {
 			return fmt.Errorf("invalid tts.provider: %s (must be 'openai' or 'edge')", c.TTS.Provider)
+		}
+	}
+
+	if c.VoiceCall.Enabled {
+		if strings.TrimSpace(c.VoiceCall.BaseURL) == "" {
+			return fmt.Errorf("voice_call.base_url is required when voice_call.enabled is true")
+		}
+		if strings.TrimSpace(c.VoiceCall.APIToken) == "" {
+			return fmt.Errorf("voice_call.api_token is required when voice_call.enabled is true")
 		}
 	}
 
