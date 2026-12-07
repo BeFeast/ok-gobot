@@ -822,7 +822,8 @@ func TestToolCallingAgent_ProcessRequestWithContentVisionDisabledFallsBackToText
 		Files: map[string]string{"IDENTITY.md": "Test Bot"},
 	})
 
-	_, err := agent.ProcessRequestWithContent(context.Background(), "[Photo attached: fallback]", []ai.ContentBlock{
+	result, err := agent.ProcessRequestWithContent(context.Background(), "[Photo attached: fallback]", []ai.ContentBlock{
+		{Type: "image"},
 		{Type: "text", Text: "caption"},
 	}, "", nil)
 	if err != nil {
@@ -830,11 +831,47 @@ func TestToolCallingAgent_ProcessRequestWithContentVisionDisabledFallsBackToText
 	}
 
 	user := client.lastMessages[len(client.lastMessages)-1]
-	if user.Content != "[Photo attached: fallback]" {
-		t.Fatalf("expected fallback text content, got %q", user.Content)
+	if !strings.Contains(user.Content, "caption") {
+		t.Errorf("non-vision path lost caption: %q", user.Content)
+	}
+	if !strings.Contains(result.Message, "1 image could not be processed") {
+		t.Errorf("non-vision path silently dropped image: %q", result.Message)
 	}
 	if len(user.ContentBlocks) != 0 {
 		t.Fatalf("expected no multimodal blocks for non-vision client, got %d", len(user.ContentBlocks))
+	}
+}
+
+type legacyPhotoClient struct {
+	legacyMessages []ai.Message
+}
+
+func (*legacyPhotoClient) SupportsVision() bool { return true }
+
+func (*legacyPhotoClient) CompleteWithTools(context.Context, []ai.ChatMessage, []ai.ToolDefinition) (*ai.ChatCompletionResponse, error) {
+	return nil, errors.New("tool API unavailable")
+}
+
+func (client *legacyPhotoClient) Complete(_ context.Context, messages []ai.Message) (string, error) {
+	client.legacyMessages = messages
+	return "legacy reply", nil
+}
+
+func TestToolCallingAgent_LegacyFallbackReportsDroppedImages(t *testing.T) {
+	client := &legacyPhotoClient{}
+	agent := NewToolCallingAgent(client, tools.NewRegistry(), &Personality{Files: map[string]string{"IDENTITY.md": "Test Bot"}})
+	result, err := agent.ProcessRequestWithContent(context.Background(), "[photos attached]", []ai.ContentBlock{
+		{Type: "image"}, {Type: "text", Text: "first caption"}, {Type: "image"}, {Type: "text", Text: "second caption"},
+	}, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	user := client.legacyMessages[len(client.legacyMessages)-1]
+	if !strings.Contains(user.Content, "first caption") || !strings.Contains(user.Content, "second caption") {
+		t.Errorf("legacy fallback lost captions: %q", user.Content)
+	}
+	if !strings.Contains(result.Message, "2 images could not be processed") || !strings.Contains(result.Message, "legacy reply") {
+		t.Errorf("legacy fallback silently dropped images: %q", result.Message)
 	}
 }
 

@@ -34,30 +34,29 @@ var taskCommandNotifications = taskNotificationStyle{
 // the /task command.
 func (b *Bot) handleCombinedChatTurn(
 	ctx context.Context,
-	c telebot.Context,
+	delivery telegramDelivery,
 	sessionKey agent.SessionKey,
-	content string,
+	input chatInput,
 	overrides *agent.RunOverrides,
-) error {
-	chatID := c.Chat().ID
+	errorText string,
+) {
+	chatID := delivery.Chat.ID
 
 	session, err := b.store.GetSession(chatID)
 	if err != nil {
 		log.Printf("Failed to get session: %v", err)
 	}
 
-	runToken := b.queueManager.StartRun(chatID)
+	runToken := b.queueManager.StartRun(chatID, input.lastMessageID)
 	// Chat turns carry no RunOverrides unless a deep-think trigger phrase
 	// promoted this one turn: they resolve to the session/profile/default
 	// model, exactly like the media and /steer paths. The interaction fast
 	// lane used to be flagged here for turns the router had classified as
 	// light; with the classifier gone there is nothing left to justify
 	// pinning a cheaper model to a request the model has not read yet.
-	delivery := b.newTesseraDelivery(c)
-	b.alignTesseraTurnWithDeepThink(&delivery, content, overrides)
-	b.runViaHubAsync(ctx, delivery, sessionKey, content, nil, session,
-		overrides, runFailureText, runToken)
-	return nil
+	b.alignTesseraTurnWithDeepThink(&delivery, input.text, overrides)
+	b.runViaHubAsync(ctx, delivery, sessionKey, input.text, input.blocks, session,
+		overrides, errorText, runToken)
 }
 
 // resolveJobTier resolves an explicit tier request for a delegated chat job.

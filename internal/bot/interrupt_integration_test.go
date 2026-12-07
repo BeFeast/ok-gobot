@@ -164,6 +164,10 @@ func newFakeTelegramAPI(t *testing.T) *fakeTelegramAPI {
 }
 
 func (f *fakeTelegramAPI) handle(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/file/botTEST/") {
+		_, _ = w.Write(testPhoto(path.Base(r.URL.Path)))
+		return
+	}
 	var rawPayload map[string]any
 	if err := json.NewDecoder(r.Body).Decode(&rawPayload); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
@@ -253,6 +257,8 @@ func (f *fakeTelegramAPI) handle(w http.ResponseWriter, r *http.Request) {
 	}
 
 	switch req.Method {
+	case "getFile":
+		writeTelegramOK(w, map[string]string{"file_path": payload["file_id"]})
 	case "sendMessage", "sendRichMessage", "editMessageText":
 		writeTelegramOK(w, map[string]any{
 			"message_id": req.MessageID,

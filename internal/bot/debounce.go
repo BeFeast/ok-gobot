@@ -4,16 +4,52 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"ok-gobot/internal/ai"
 )
 
-// Debouncer accumulates messages from the same chat within a time window
-// and fires a callback with all accumulated text when the window expires
+type chatInput struct {
+	text          string
+	blocks        []ai.ContentBlock
+	lastMessageID int
+}
+
+func combineChatInputs(inputs []chatInput) chatInput {
+	if len(inputs) == 1 {
+		return inputs[0]
+	}
+	texts := make([]string, 0, len(inputs))
+	multimodal := false
+	var combined chatInput
+	for _, input := range inputs {
+		texts = append(texts, input.text)
+		multimodal = multimodal || len(input.blocks) > 0
+		combined.lastMessageID = max(combined.lastMessageID, input.lastMessageID)
+	}
+	combined.text = strings.Join(texts, "\n")
+	if multimodal {
+		for _, input := range inputs {
+			if len(input.blocks) > 0 {
+				combined.blocks = append(combined.blocks, input.blocks...)
+			} else if input.text != "" {
+				combined.blocks = append(combined.blocks, ai.ContentBlock{Type: "text", Text: input.text})
+			}
+		}
+	}
+	return combined
+}
+
+// Debouncer accumulates chat inputs, including attachments, within a time window.
 type Debouncer struct {
 	window  time.Duration
 	mu      sync.Mutex
-	timers  map[int64]*time.Timer
-	buffers map[int64][]string
+	pending map[int64]*debounceEntry
 	stopped bool
+}
+
+type debounceEntry struct {
+	inputs []chatInput
+	timer  *time.Timer
 }
 
 // NewDebouncer creates a new debouncer with the specified window duration
@@ -23,14 +59,17 @@ func NewDebouncer(window time.Duration) *Debouncer {
 	}
 	return &Debouncer{
 		window:  window,
-		timers:  make(map[int64]*time.Timer),
-		buffers: make(map[int64][]string),
+		pending: make(map[int64]*debounceEntry),
 	}
 }
 
 // Debounce accumulates a message for the given chat ID and schedules callback execution
 // If multiple messages arrive within the window, they are combined with newlines
 func (d *Debouncer) Debounce(chatID int64, text string, callback func(combined string)) {
+	d.debounceInputs(chatID, []chatInput{{text: text}}, func(combined chatInput) { callback(combined.text) })
+}
+
+func (d *Debouncer) debounceInputs(chatID int64, inputs []chatInput, callback func(chatInput)) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
@@ -38,40 +77,23 @@ func (d *Debouncer) Debounce(chatID int64, text string, callback func(combined s
 		return
 	}
 
-	// Add text to buffer
-	d.buffers[chatID] = append(d.buffers[chatID], text)
-
-	// Cancel existing timer if any
-	if timer, exists := d.timers[chatID]; exists {
-		timer.Stop()
+	entry := &debounceEntry{}
+	if previous := d.pending[chatID]; previous != nil {
+		previous.timer.Stop()
+		entry.inputs = previous.inputs
 	}
+	entry.inputs = append(entry.inputs, inputs...)
+	d.pending[chatID] = entry
 
-	// Create new timer
-	d.timers[chatID] = time.AfterFunc(d.window, func() {
+	entry.timer = time.AfterFunc(d.window, func() {
 		d.mu.Lock()
-		defer d.mu.Unlock()
-
-		if d.stopped {
+		if d.pending[chatID] != entry {
+			d.mu.Unlock()
 			return
 		}
-
-		// Get accumulated messages
-		buffer := d.buffers[chatID]
-		if len(buffer) == 0 {
-			return
-		}
-
-		// Combine messages with newlines
-		combined := strings.Join(buffer, "\n")
-
-		// Clear buffer and timer
-		delete(d.buffers, chatID)
-		delete(d.timers, chatID)
-
-		// Unlock before callback to avoid deadlock
+		delete(d.pending, chatID)
 		d.mu.Unlock()
-		callback(combined)
-		d.mu.Lock()
+		callback(combineChatInputs(entry.inputs))
 	})
 }
 
@@ -83,13 +105,12 @@ func (d *Debouncer) Stop() {
 	d.stopped = true
 
 	// Stop all active timers
-	for _, timer := range d.timers {
-		timer.Stop()
+	for _, entry := range d.pending {
+		entry.timer.Stop()
 	}
 
 	// Clear state
-	d.timers = make(map[int64]*time.Timer)
-	d.buffers = make(map[int64][]string)
+	clear(d.pending)
 }
 
 // GetDelay returns the current debounce window duration
@@ -110,5 +131,5 @@ func (d *Debouncer) SetDelay(chatID int64, ms int) {
 func (d *Debouncer) GetPendingCount() int {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return len(d.buffers)
+	return len(d.pending)
 }

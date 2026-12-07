@@ -1,7 +1,6 @@
 package bot
 
 import (
-	"context"
 	"fmt"
 	"log"
 	"sync"
@@ -26,16 +25,21 @@ const (
 // QueueManager manages per-chat message queuing with different modes
 type QueueManager struct {
 	mu         sync.Mutex
-	activeRuns map[int64]string
-	queued     map[int64][]string
+	activeRuns map[int64]queuedRun
+	queued     map[int64][]chatInput
 	nextRunID  uint64
+}
+
+type queuedRun struct {
+	token         string
+	lastMessageID int
 }
 
 // NewQueueManager creates a new queue manager
 func NewQueueManager() *QueueManager {
 	return &QueueManager{
-		activeRuns: make(map[int64]string),
-		queued:     make(map[int64][]string),
+		activeRuns: make(map[int64]queuedRun),
+		queued:     make(map[int64][]chatInput),
 	}
 }
 
@@ -48,20 +52,20 @@ func (qm *QueueManager) IsRunning(chatID int64) bool {
 }
 
 // StartRun marks a chat as having an active run
-func (qm *QueueManager) StartRun(chatID int64) string {
+func (qm *QueueManager) StartRun(chatID int64, lastMessageID int) string {
 	qm.mu.Lock()
 	defer qm.mu.Unlock()
 	qm.nextRunID++
 	token := fmt.Sprintf("run-%d", qm.nextRunID)
-	qm.activeRuns[chatID] = token
+	qm.activeRuns[chatID] = queuedRun{token: token, lastMessageID: lastMessageID}
 	return token
 }
 
 // EndRun marks a chat's run as complete and returns any queued messages
-func (qm *QueueManager) EndRun(chatID int64, token string) []string {
+func (qm *QueueManager) EndRun(chatID int64, token string) []chatInput {
 	qm.mu.Lock()
 	defer qm.mu.Unlock()
-	if current, ok := qm.activeRuns[chatID]; !ok || current != token {
+	if current, ok := qm.activeRuns[chatID]; !ok || current.token != token {
 		return nil
 	}
 	delete(qm.activeRuns, chatID)
@@ -71,10 +75,18 @@ func (qm *QueueManager) EndRun(chatID int64, token string) []string {
 }
 
 // Enqueue adds a message to the chat's queue
-func (qm *QueueManager) Enqueue(chatID int64, msg string) {
+func (qm *QueueManager) Enqueue(chatID int64, input chatInput) bool {
+	return qm.enqueue(chatID, input, false)
+}
+
+func (qm *QueueManager) enqueue(chatID int64, input chatInput, onlyAfterNewerRun bool) bool {
 	qm.mu.Lock()
 	defer qm.mu.Unlock()
-	qm.queued[chatID] = append(qm.queued[chatID], msg)
+	if run, running := qm.activeRuns[chatID]; !running || (onlyAfterNewerRun && run.lastMessageID <= input.lastMessageID) {
+		return false
+	}
+	qm.queued[chatID] = append(qm.queued[chatID], input)
+	return true
 }
 
 // GetQueueDepth returns the number of queued messages for a chat
@@ -86,7 +98,7 @@ func (qm *QueueManager) GetQueueDepth(chatID int64) int {
 
 // handleWithQueueMode processes a message according to the queue mode.
 // Returns true if the message was handled (queued/steered), false if it should proceed normally.
-func (b *Bot) handleWithQueueMode(ctx context.Context, sessionKey agent.SessionKey, chatID int64, content string) bool {
+func (b *Bot) handleWithQueueMode(sessionKey agent.SessionKey, chatID int64, input chatInput) bool {
 	if !b.queueManager.IsRunning(chatID) {
 		return false // No active run, proceed normally
 	}
@@ -98,10 +110,11 @@ func (b *Bot) handleWithQueueMode(ctx context.Context, sessionKey agent.SessionK
 	logger.Debugf("Bot: queue mode=%s for chat=%d (run active)", mode, chatID)
 
 	switch mode {
-	case QueueSteer:
-		// Steer: add to queue, the active run will pick it up
-		b.queueManager.Enqueue(chatID, content)
-		logger.Debugf("Bot: steered message to active run, queue depth=%d", b.queueManager.GetQueueDepth(chatID))
+	case QueueSteer, QueueCollect:
+		if !b.queueManager.Enqueue(chatID, input) {
+			return false
+		}
+		logger.Debugf("Bot: queued message in mode %s, queue depth=%d", mode, b.queueManager.GetQueueDepth(chatID))
 		if b.controlHub != nil {
 			b.controlHub.Emit(control.EvtSessionQueued, control.SessionInfo{
 				ChatID: chatID,
@@ -118,18 +131,6 @@ func (b *Bot) handleWithQueueMode(ctx context.Context, sessionKey agent.SessionK
 		}
 		log.Printf("[bot] interrupted active run for session %s", sessionKey)
 		return false // Let the message proceed normally after interrupt
-
-	case QueueCollect:
-		// Collect: buffer the message silently
-		b.queueManager.Enqueue(chatID, content)
-		logger.Debugf("Bot: collected message, queue depth=%d", b.queueManager.GetQueueDepth(chatID))
-		if b.controlHub != nil {
-			b.controlHub.Emit(control.EvtSessionQueued, control.SessionInfo{
-				ChatID: chatID,
-				State:  "queued",
-			})
-		}
-		return true
 
 	default:
 		return false

@@ -62,21 +62,12 @@ func (b *Bot) runViaHubAsync(
 			}
 
 			logger.Debugf("Bot: processing %d queued messages for chat=%d", len(queued), chatID)
-			for _, qMsg := range queued {
-				b.debouncer.Debounce(chatID, qMsg, func(qCombined string) {
-					session, err := b.store.GetSession(chatID)
-					if err != nil {
-						log.Printf("Failed to get session for queued message: %v", err)
-					}
-
-					b.sendImmediateAck(delivery.Chat, 0)
-					nextToken := b.queueManager.StartRun(chatID)
-					// Queued drains are ordinary agent turns, like the live path,
-					// including the deep-think trigger check on the queued text.
-					qContent, qOverrides := b.deepThinkTurn(chatID, qCombined)
-					b.runViaHubAsync(ctx, telegramDelivery{Chat: delivery.Chat}, sessionKey, qContent, nil, session, qOverrides, errorText, nextToken)
-				})
-			}
+			b.debouncer.debounceInputs(chatID, queued, func(combined chatInput) {
+				b.sendImmediateAck(delivery.Chat, 0)
+				var overrides *agent.RunOverrides
+				combined.text, overrides = b.deepThinkTurn(chatID, combined.text)
+				b.handleCombinedChatTurn(ctx, telegramDelivery{Chat: delivery.Chat}, sessionKey, combined, overrides, errorText)
+			})
 		}
 		defer finishRun()
 
