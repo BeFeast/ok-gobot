@@ -75,6 +75,10 @@ func (b *Bot) registerExtraHandlers() {
 		return b.handleTTSCommand(c)
 	}))
 
+	b.api.Handle("/call", b.guardUnauthorizedDM(false, func(c telebot.Context) error {
+		return b.handleCallCommand(c)
+	}))
+
 	b.api.Handle("/restart", b.guardUnauthorizedDM(false, func(c telebot.Context) error {
 		return b.handleRestartCommand(c)
 	}))

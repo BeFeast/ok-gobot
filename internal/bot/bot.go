@@ -92,6 +92,7 @@ type Bot struct {
 	gmailTriage           *gmailtriage.Service    // optional: Gmail digest (SetGmailTriage)
 	gmailTriageEdits      *gmailTriageEdits       // pending draft edits of digest cards
 	t3Pager               *t3pager.Service        // optional: T3 pager buttons and replies (SetT3Pager)
+	voiceCall             *tools.VoiceCallTool    // optional: direct /call handler (SetVoiceCall)
 }
 
 // SetWorkerSelector wires cost-tier resolution for delegated jobs (background
