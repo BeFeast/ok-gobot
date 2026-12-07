@@ -20,7 +20,7 @@ const (
 	ReleaseRepository = "BeFeast/ok-gobot"
 )
 
-// ReleaseStatus says whether the running binary belongs to a published Release.
+// ReleaseStatus describes how embedded metadata matches a published Release.
 type ReleaseStatus int
 
 const (
@@ -30,7 +30,7 @@ const (
 	// ReleasePublished means a non-draft, non-prerelease Release exists for the
 	// embedded version and its tag points at the embedded commit.
 	ReleasePublished
-	// ReleaseUnpublished means the build is not in any published Release.
+	// ReleaseUnpublished means the metadata does not match a published Release.
 	ReleaseUnpublished
 )
 
@@ -82,7 +82,7 @@ func (l ReleaseLookup) CheckRunning(ctx context.Context) Provenance {
 	return l.Check(ctx, Version, Commit)
 }
 
-// Check reports whether version/commit belong to a published Release.
+// Check reports whether version and commit match a published Release.
 func (l ReleaseLookup) Check(ctx context.Context, ver, commit string) Provenance {
 	p := Provenance{Version: ver, Commit: commit}
 	unpublished := func(format string, args ...any) Provenance {
@@ -97,11 +97,11 @@ func (l ReleaseLookup) Check(ctx context.Context, ver, commit string) Provenance
 	}
 
 	if !stableTag.MatchString(ver) {
-		return unpublished("version %q is not a release tag; this build is not in any published release", ver)
+		return unpublished("embedded version %q is not a stable release tag", ver)
 	}
 	commit = strings.ToLower(strings.TrimSpace(commit))
 	if commit == "" {
-		return unpublished("no commit is embedded in this build; it was not produced by the release workflow")
+		return unpublished("no commit is embedded in this build")
 	}
 	if len(commit) < 7 || strings.Trim(commit, "0123456789abcdef") != "" {
 		return unpublished("embedded commit %q is not a git commit id", p.Commit)
@@ -119,8 +119,8 @@ func (l ReleaseLookup) Check(ctx context.Context, ver, commit string) Provenance
 
 	var release struct {
 		TagName    string `json:"tag_name"`
-		Draft      bool   `json:"draft"`
-		Prerelease bool   `json:"prerelease"`
+		Draft      *bool  `json:"draft"`
+		Prerelease *bool  `json:"prerelease"`
 	}
 	switch err := l.getJSON(ctx, base+"/releases/tags/"+url.PathEscape(ver), &release); {
 	case errors.Is(err, errNotFound):
@@ -131,10 +131,13 @@ func (l ReleaseLookup) Check(ctx context.Context, ver, commit string) Provenance
 	if release.TagName != ver {
 		return unknown("release lookup returned tag %q for %q", release.TagName, ver)
 	}
-	if release.Draft {
+	if release.Draft == nil || release.Prerelease == nil {
+		return unknown("release lookup omitted draft or prerelease status for %s", ver)
+	}
+	if *release.Draft {
 		return unpublished("the %s Release is a draft, not published", ver)
 	}
-	if release.Prerelease {
+	if *release.Prerelease {
 		return unpublished("the %s Release is a prerelease, not a published release", ver)
 	}
 
@@ -155,11 +158,11 @@ func (l ReleaseLookup) Check(ctx context.Context, ver, commit string) Provenance
 		return unknown("tag lookup returned malformed data for %s", ver)
 	}
 	if !strings.HasPrefix(tagCommit, commit) {
-		return unpublished("tag %s points at %.12s, but this binary was built from %s; it is not the published %s build", ver, tagCommit, commit, ver)
+		return unpublished("tag %s points at %.12s, which differs from embedded commit %s", ver, tagCommit, commit)
 	}
 
 	p.Status = ReleasePublished
-	p.Detail = fmt.Sprintf("%s (%s) is a published Release of %s", ver, commit, repo)
+	p.Detail = fmt.Sprintf("embedded version %s and commit %s match a published Release of %s", ver, commit, repo)
 	return p
 }
 

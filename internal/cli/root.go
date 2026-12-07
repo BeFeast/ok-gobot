@@ -61,7 +61,7 @@ Supports Telegram bot integration with personality and memory.`,
 	return root
 }
 
-// releaseProvenance checks the running binary against published Releases.
+// releaseProvenance compares embedded metadata with published Releases.
 // Tests replace it so they never reach the network.
 var releaseProvenance = func(ctx context.Context) version.Provenance {
 	return version.DefaultReleaseLookup().CheckRunning(ctx)
@@ -74,10 +74,9 @@ func newVersionCommand() *cobra.Command {
 		Short: "Print version information",
 		Long: `Print version information.
 
-With --check-release, also ask the canonical Forgejo repository whether this
-exact version and commit are a published Release. The command then exits
-non-zero when the build is not in a published Release or the lookup cannot
-answer, and says which of the two it is.`,
+With --check-release, compare the embedded version and commit with a published
+Forgejo Release and its tag. This checks metadata only. The command exits
+non-zero if there is no matching release or the lookup cannot answer.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			out := cmd.OutOrStdout()
 			fmt.Fprintf(out, "ok-gobot %s\n", version.String())
@@ -90,12 +89,12 @@ answer, and says which of the two it is.`,
 			case version.ReleasePublished:
 				return nil
 			case version.ReleaseUnpublished:
-				return fmt.Errorf("this build is not in any published release")
+				return fmt.Errorf("embedded version and commit do not match a published release")
 			default:
-				return fmt.Errorf("release lookup unavailable; provenance not verified")
+				return fmt.Errorf("release lookup unavailable; metadata match unknown")
 			}
 		},
 	}
-	cmd.Flags().BoolVar(&checkRelease, "check-release", false, "verify that this build is a published Forgejo Release (network)")
+	cmd.Flags().BoolVar(&checkRelease, "check-release", false, "compare embedded metadata with a published Forgejo Release (network)")
 	return cmd
 }

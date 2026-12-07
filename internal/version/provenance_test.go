@@ -59,16 +59,20 @@ func TestReleaseProvenanceScenarios(t *testing.T) {
 		want    ReleaseStatus
 		detail  string
 	}{
-		{"published release build", fakeForge{release: publishedRelease, tag: matchingTag}, "v1.2.3", "0123456789ab", ReleasePublished, "is a published Release"},
+		{"published release build", fakeForge{release: publishedRelease, tag: matchingTag}, "v1.2.3", "0123456789ab", ReleasePublished, "match a published Release"},
 		{"full commit id also matches", fakeForge{release: publishedRelease, tag: matchingTag}, "v1.2.3", testTagCommit, ReleasePublished, "published"},
 		{"no release for tag", fakeForge{tag: matchingTag}, "v1.2.3", "0123456789ab", ReleaseUnpublished, "has no published Release"},
-		{"draft release", fakeForge{release: `{"tag_name":"v1.2.3","draft":true}`, tag: matchingTag}, "v1.2.3", "0123456789ab", ReleaseUnpublished, "draft"},
-		{"prerelease", fakeForge{release: `{"tag_name":"v1.2.3","prerelease":true}`, tag: matchingTag}, "v1.2.3", "0123456789ab", ReleaseUnpublished, "prerelease"},
-		{"hotfix built from another commit", fakeForge{release: publishedRelease, tag: matchingTag}, "v1.2.3", "fedcba987654", ReleaseUnpublished, "built from fedcba987654"},
+		{"draft release", fakeForge{release: `{"tag_name":"v1.2.3","draft":true,"prerelease":false}`, tag: matchingTag}, "v1.2.3", "0123456789ab", ReleaseUnpublished, "draft"},
+		{"prerelease", fakeForge{release: `{"tag_name":"v1.2.3","draft":false,"prerelease":true}`, tag: matchingTag}, "v1.2.3", "0123456789ab", ReleaseUnpublished, "prerelease"},
+		{"hotfix built from another commit", fakeForge{release: publishedRelease, tag: matchingTag}, "v1.2.3", "fedcba987654", ReleaseUnpublished, "embedded commit fedcba987654"},
 		{"release without tag", fakeForge{release: publishedRelease}, "v1.2.3", "0123456789ab", ReleaseUnpublished, "tag is missing"},
 		{"server error", fakeForge{status: http.StatusBadGateway}, "v1.2.3", "0123456789ab", ReleaseUnknown, "HTTP 502"},
 		{"rate limited", fakeForge{status: http.StatusTooManyRequests}, "v1.2.3", "0123456789ab", ReleaseUnknown, "unavailable"},
 		{"malformed release reply", fakeForge{release: `{"tag_name":`, tag: matchingTag}, "v1.2.3", "0123456789ab", ReleaseUnknown, "malformed"},
+		{"missing draft status", fakeForge{release: `{"tag_name":"v1.2.3","prerelease":false}`, tag: matchingTag}, "v1.2.3", "0123456789ab", ReleaseUnknown, "omitted draft or prerelease status"},
+		{"missing prerelease status", fakeForge{release: `{"tag_name":"v1.2.3","draft":false}`, tag: matchingTag}, "v1.2.3", "0123456789ab", ReleaseUnknown, "omitted draft or prerelease status"},
+		{"null draft status", fakeForge{release: `{"tag_name":"v1.2.3","draft":null,"prerelease":false}`, tag: matchingTag}, "v1.2.3", "0123456789ab", ReleaseUnknown, "omitted draft or prerelease status"},
+		{"null prerelease status", fakeForge{release: `{"tag_name":"v1.2.3","draft":false,"prerelease":null}`, tag: matchingTag}, "v1.2.3", "0123456789ab", ReleaseUnknown, "omitted draft or prerelease status"},
 		{"malformed tag reply", fakeForge{release: publishedRelease, tag: `{"name":"v1.2.3","commit":{"sha":"xyz"}}`}, "v1.2.3", "0123456789ab", ReleaseUnknown, "malformed"},
 	}
 	for _, tc := range cases {

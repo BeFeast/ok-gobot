@@ -48,14 +48,13 @@ ok-gobot version
 The Release also includes `checksums.txt`. Build from source on macOS; the
 Forgejo release workflow currently publishes only `linux_amd64`.
 
-To confirm that an installed binary is a published Release, run
-`ok-gobot version --check-release`. It asks Forgejo for the Release and tag of
-the embedded version and compares the tag commit with the embedded commit. It
-prints `release: published`, `release: unpublished` (local or `git describe`
-build, missing, draft or prerelease Release, or a binary built from another
-commit) or `release: unknown` (Forgejo unreachable), and exits non-zero unless
-the build is published. `ok-gobot doctor` runs the same lookup as the optional
-`Release provenance` check; it warns but never fails doctor.
+Run `ok-gobot version --check-release` to compare the embedded version and
+commit with a published stable Forgejo Release and its tag. The command
+reports `published` when the metadata matches, `unpublished` when it has no
+match, or `unknown` when Forgejo cannot provide a definitive answer. It exits
+non-zero for `unpublished` and `unknown`. A local build of the same tag can
+also match. To verify the binary itself, compare its SHA-256 with the
+published checksum, as the production installer does.
 
 ### From Source
 

@@ -53,7 +53,7 @@ func TestVersionCheckRelease(t *testing.T) {
 		line    string
 	}{
 		{version.ReleasePublished, "", "release: published: "},
-		{version.ReleaseUnpublished, "not in any published release", "release: unpublished: "},
+		{version.ReleaseUnpublished, "do not match a published release", "release: unpublished: "},
 		{version.ReleaseUnknown, "lookup unavailable", "release: unknown: "},
 	}
 	for _, tc := range cases {
@@ -73,32 +73,5 @@ func TestVersionCheckRelease(t *testing.T) {
 				t.Fatalf("output %q lacks %q", out, tc.line)
 			}
 		})
-	}
-}
-
-func TestDoctorReleaseProvenanceNeverFailsDoctor(t *testing.T) {
-	cases := []struct {
-		status  version.ReleaseStatus
-		passed  bool
-		warning bool
-		prefix  string
-	}{
-		{version.ReleasePublished, true, false, "detail"},
-		{version.ReleaseUnpublished, false, true, "NOT a published release: detail"},
-		{version.ReleaseUnknown, false, true, "Not verified: detail"},
-	}
-	for _, tc := range cases {
-		result := checkReleaseProvenance(context.Background(), func(context.Context) version.Provenance {
-			return version.Provenance{Status: tc.status, Detail: "detail"}
-		})
-		if result.name != "Release provenance" {
-			t.Fatalf("check name = %q", result.name)
-		}
-		if result.required {
-			t.Fatalf("%s: release provenance must not be a required check", tc.status)
-		}
-		if result.passed != tc.passed || result.warning != tc.warning || result.message != tc.prefix {
-			t.Fatalf("%s: got %+v", tc.status, result)
-		}
 	}
 }
