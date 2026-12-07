@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/spf13/cobra"
@@ -60,12 +61,41 @@ Supports Telegram bot integration with personality and memory.`,
 	return root
 }
 
+// releaseProvenance checks the running binary against published Releases.
+// Tests replace it so they never reach the network.
+var releaseProvenance = func(ctx context.Context) version.Provenance {
+	return version.DefaultReleaseLookup().CheckRunning(ctx)
+}
+
 func newVersionCommand() *cobra.Command {
-	return &cobra.Command{
+	var checkRelease bool
+	cmd := &cobra.Command{
 		Use:   "version",
 		Short: "Print version information",
-		Run: func(cmd *cobra.Command, args []string) {
-			fmt.Printf("ok-gobot %s\n", version.String())
+		Long: `Print version information.
+
+With --check-release, also ask the canonical Forgejo repository whether this
+exact version and commit are a published Release. The command then exits
+non-zero when the build is not in a published Release or the lookup cannot
+answer, and says which of the two it is.`,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			out := cmd.OutOrStdout()
+			fmt.Fprintf(out, "ok-gobot %s\n", version.String())
+			if !checkRelease {
+				return nil
+			}
+			p := releaseProvenance(cmd.Context())
+			fmt.Fprintf(out, "release: %s: %s\n", p.Status, p.Detail)
+			switch p.Status {
+			case version.ReleasePublished:
+				return nil
+			case version.ReleaseUnpublished:
+				return fmt.Errorf("this build is not in any published release")
+			default:
+				return fmt.Errorf("release lookup unavailable; provenance not verified")
+			}
 		},
 	}
+	cmd.Flags().BoolVar(&checkRelease, "check-release", false, "verify that this build is a published Forgejo Release (network)")
+	return cmd
 }

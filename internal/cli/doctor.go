@@ -25,6 +25,7 @@ import (
 	"ok-gobot/internal/config"
 	"ok-gobot/internal/control"
 	"ok-gobot/internal/storage"
+	"ok-gobot/internal/version"
 )
 
 // ANSI color codes
@@ -73,6 +74,7 @@ func newDoctorCommand(cfg *config.Config) *cobra.Command {
 			report(checkWhisper())
 			report(checkFFmpeg())
 			report(checkBrowser(cmd.Context(), cfg, runRemoteBrowserCheck)...)
+			report(checkReleaseProvenance(cmd.Context(), releaseProvenance))
 
 			fmt.Fprintln(out)
 			fmt.Fprintln(out, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
@@ -86,6 +88,30 @@ func newDoctorCommand(cfg *config.Config) *cobra.Command {
 			return nil
 		},
 	}
+}
+
+// checkReleaseProvenance reports whether the running binary is a published
+// Release. It never fails doctor: an unpublished build or an unavailable
+// lookup is a warning, so hotfix and offline installs keep a passing doctor
+// while saying plainly what they are.
+func checkReleaseProvenance(ctx context.Context, lookup func(context.Context) version.Provenance) checkResult {
+	result := checkResult{name: "Release provenance"}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	p := lookup(ctx)
+	switch p.Status {
+	case version.ReleasePublished:
+		result.passed = true
+		result.message = p.Detail
+	case version.ReleaseUnpublished:
+		result.warning = true
+		result.message = "NOT a published release: " + p.Detail
+	default:
+		result.warning = true
+		result.message = "Not verified: " + p.Detail
+	}
+	return result
 }
 
 func printResult(out io.Writer, result checkResult) {
