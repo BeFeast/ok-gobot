@@ -32,18 +32,23 @@ func (b *Bot) handleCallCommand(c telebot.Context) error {
 	if b.voiceCall == nil {
 		return c.Send("⚠️ Voice call is not enabled in config.")
 	}
-	to, text, ok := parseCallCommandArgs(c.Message().Payload)
+	to, text, noConfirm, ok := parseCallCommandArgs(c.Message().Payload)
 	if !ok {
-		return c.Send("Usage: `/call <target> <text>`\nExample: `/call redmi Wake up and press 1`", telebot.ModeMarkdown)
+		return c.Send("Usage: `/call [--no-confirm] <target> <text>`\nExample: `/call redmi Wake up and press 1`", telebot.ModeMarkdown)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
 
-	raw, err := b.voiceCall.ExecuteJSON(ctx, map[string]string{
+	params := map[string]string{
 		"to":   to,
 		"text": text,
-	})
+	}
+	if noConfirm {
+		params["require_confirm"] = "false"
+	}
+
+	raw, err := b.voiceCall.ExecuteJSON(ctx, params)
 	if err != nil {
 		return c.Send(fmt.Sprintf("❌ Voice call failed: %v", err))
 	}
@@ -59,20 +64,28 @@ func (b *Bot) handleCallCommand(c telebot.Context) error {
 	return c.Send(fmt.Sprintf("📞 Call queued: %s", raw))
 }
 
-func parseCallCommandArgs(payload string) (to, text string, ok bool) {
+func parseCallCommandArgs(payload string) (to, text string, noConfirm, ok bool) {
 	trimmed := strings.TrimSpace(payload)
 	if trimmed == "" {
-		return "", "", false
+		return "", "", false, false
+	}
+	if strings.HasPrefix(trimmed, "--no-confirm ") || trimmed == "--no-confirm" {
+		noConfirm = true
+		trimmed = strings.TrimSpace(strings.TrimPrefix(trimmed, "--no-confirm"))
 	}
 	fields := strings.Fields(trimmed)
 	if len(fields) < 2 {
-		return "", "", false
+		return "", "", false, false
 	}
 	to = fields[0]
 	idx := strings.Index(trimmed, to)
 	rest := strings.TrimSpace(trimmed[idx+len(to):])
-	if rest == "" {
-		return "", "", false
+	if !noConfirm && (strings.HasPrefix(rest, "--no-confirm ") || rest == "--no-confirm") {
+		noConfirm = true
+		rest = strings.TrimSpace(strings.TrimPrefix(rest, "--no-confirm"))
 	}
-	return to, rest, true
+	if rest == "" {
+		return "", "", false, false
+	}
+	return to, rest, noConfirm, true
 }

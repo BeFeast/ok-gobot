@@ -69,6 +69,10 @@ func (t *VoiceCallTool) GetSchema() map[string]interface{} {
 				"type":        "string",
 				"description": "Optional DTMF digit required to confirm (default '1')",
 			},
+			"require_confirm": map[string]interface{}{
+				"type":        "string",
+				"description": "Set to 'false' to play message and hang up without waiting for DTMF confirmation (default 'true')",
+			},
 		},
 		"required": []string{"to", "text"},
 	}
@@ -121,6 +125,13 @@ func (t *VoiceCallTool) ExecuteJSON(ctx context.Context, params map[string]strin
 	}
 	if cd := strings.TrimSpace(params["confirm_digit"]); cd != "" {
 		payload["confirm_digit"] = cd
+	}
+	if rc := strings.TrimSpace(params["require_confirm"]); rc != "" {
+		b, err := strconv.ParseBool(rc)
+		if err != nil {
+			return "", fmt.Errorf("invalid require_confirm %q", rc)
+		}
+		payload["require_confirm"] = b
 	}
 
 	raw, err := json.Marshal(payload)
