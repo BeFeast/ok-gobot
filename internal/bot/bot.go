@@ -423,6 +423,9 @@ func (b *Bot) builtinCommands() []telebot.Command {
 	if b.gmailTriage != nil {
 		commands = append(commands, telebot.Command{Text: "triage", Description: "Check email now and send the digest"})
 	}
+	if b.voiceCall != nil {
+		commands = append(commands, telebot.Command{Text: "call", Description: "Place a voice reminder call"})
+	}
 	return commands
 }
 

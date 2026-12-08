@@ -23,6 +23,7 @@ var hiddenBuiltinCommandNames = []string{
 	"job",
 	"job_cancel",
 	"skill_suggest",
+	"call",
 }
 
 // reservedCommandNames returns every built-in command name (menu + hidden).

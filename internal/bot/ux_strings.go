@@ -90,6 +90,7 @@ var toolStatusPhrases = map[string]string{
 	"frontend_verify": "🖼️ verifying the UI",
 	"recommend_roles": "🧭 thinking about roles",
 	"gmail_triage":    "📬 sorting email",
+	"voice_call":      "📞 placing a call",
 }
 
 func toolStatusPhrase(name string) string {
