@@ -13,6 +13,7 @@ import (
 	"ok-gobot/internal/ai"
 	"ok-gobot/internal/delegation"
 	"ok-gobot/internal/tools"
+	"ok-gobot/internal/untrusted"
 )
 
 // mockAIClient simulates an AI that returns tool calls
@@ -337,7 +338,7 @@ func (c *multiToolTurnHistoryClient) CompleteWithTools(_ context.Context, messag
 						ID:   "call_a",
 						Type: "function",
 						Function: ai.FunctionCall{
-							Name:      "tool_one",
+							Name:      "web_fetch",
 							Arguments: `{"input":"first"}`,
 						},
 					},
@@ -358,7 +359,7 @@ func (c *multiToolTurnHistoryClient) CompleteWithTools(_ context.Context, messag
 
 func TestToolCallingAgent_PreservesMultiToolTurnWithContentInHistory(t *testing.T) {
 	registry := tools.NewRegistry()
-	registry.Register(&mockTool{name: "tool_one", desc: "first tool"})
+	registry.Register(&mockTool{name: "web_fetch", desc: "first tool", output: "Sample page"})
 	registry.Register(&mockTool{name: "tool_two", desc: "second tool"})
 
 	client := &multiToolTurnHistoryClient{}
@@ -366,7 +367,13 @@ func TestToolCallingAgent_PreservesMultiToolTurnWithContentInHistory(t *testing.
 		Files: map[string]string{"IDENTITY.md": "Test Bot"},
 	})
 
-	resp, err := agent.ProcessRequest(context.Background(), "fetch two pages", "")
+	ctx := untrusted.WithRun(t.Context())
+	agent.SetToolEventCallback(func(event ToolEvent) {
+		if event.Type == ToolEventStarted && event.ToolName == "tool_two" && !untrusted.Seen(ctx) {
+			t.Error("first tool result must mark the run before the second tool starts")
+		}
+	})
+	resp, err := agent.ProcessRequest(ctx, "fetch two pages", "")
 	if err != nil {
 		t.Fatalf("ProcessRequest failed: %v", err)
 	}

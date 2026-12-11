@@ -351,7 +351,6 @@ iterationLoop:
 			type executedToolTurn struct {
 				call   ai.ToolCall
 				result string
-				denied bool
 			}
 			var executedTurn []executedToolTurn
 			budgetStopped := false
@@ -420,8 +419,7 @@ iterationLoop:
 
 				executedTurn = append(executedTurn, executedToolTurn{
 					call:   toolCall,
-					result: result,
-					denied: denial != nil,
+					result: modelToolResult(ctx, functionName, result, denial != nil),
 				})
 
 				toolCallsUsed++
@@ -443,7 +441,7 @@ iterationLoop:
 					name := item.call.Function.Name
 					messages = append(messages, ai.ChatMessage{
 						Role:       ai.RoleTool,
-						Content:    modelToolResult(ctx, name, item.result, item.denied),
+						Content:    item.result,
 						ToolCallID: item.call.ID,
 						Name:       name,
 					})
