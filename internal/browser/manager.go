@@ -864,7 +864,7 @@ func (m *Manager) launchProfile(ctx context.Context, cfg profileConfig, userData
 	}
 
 	allocCtx, allocCancel := chromedp.NewExecAllocator(context.Background(), opts...)
-	browserCtx, browserCancel := chromedp.NewContext(allocCtx)
+	browserCtx, browserCancel := chromedp.NewContext(allocCtx, chromedpContextOpts())
 
 	launchCtx, cancel := context.WithTimeout(browserCtx, startupHealthTimeout)
 	defer cancel()
@@ -1115,7 +1115,7 @@ func (m *Manager) connectRemoteTransport(ctx context.Context, webSocketURL strin
 		webSocketURL,
 		chromedp.NoModifyURL,
 	)
-	browserCtx, browserCancel := chromedp.NewContext(allocCtx)
+	browserCtx, browserCancel := chromedp.NewContext(allocCtx, chromedpContextOpts())
 	transportCtx, transportCancel := context.WithCancel(browserCtx)
 	inst := &profileInstance{
 		allocCtx:        allocCtx,
@@ -1142,7 +1142,10 @@ func (m *Manager) connectRemoteTransport(ctx context.Context, webSocketURL strin
 	}
 
 	validator := &remoteRuntimeHandshakeValidator{}
-	browserOpts := []chromedp.BrowserOption{chromedp.WithBrowserDebugf(validator.debugf)}
+	browserOpts := []chromedp.BrowserOption{
+		chromedpBrowserErrorOpt(),
+		chromedp.WithBrowserDebugf(validator.debugf),
+	}
 	if deadline, ok := ctx.Deadline(); ok {
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
