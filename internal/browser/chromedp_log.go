@@ -28,6 +28,8 @@ func chromedpErrorf(format string, args ...any) {
 }
 
 func benignChromedpErrorf(format string, args ...any) bool {
+	// This format comes from chromedp/target.go. If it changes, keep logging
+	// the event as an error until the new format has been checked.
 	if format != "unhandled node event %T" || len(args) != 1 {
 		return false
 	}
