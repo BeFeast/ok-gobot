@@ -27,6 +27,7 @@ type StreamChunk struct {
 	Done         bool
 	FinishReason string
 	Error        error
+	Usage        *TokenUsage // nil when the provider did not report usage
 	// ToolCalls contains the assembled calls on the terminal chunk.
 	ToolCalls []ToolCall
 	// Images the model returned inside the message itself rather than through a
@@ -163,10 +164,25 @@ const (
 
 // chatCompletionRequest represents the API request body (legacy)
 type chatCompletionRequest struct {
-	Model           string    `json:"model"`
-	Messages        []Message `json:"messages"`
-	Stream          bool      `json:"stream"`
-	ReasoningEffort string    `json:"reasoning_effort,omitempty"`
+	Model           string         `json:"model"`
+	Messages        []Message      `json:"messages"`
+	Stream          bool           `json:"stream"`
+	StreamOptions   *streamOptions `json:"stream_options,omitempty"`
+	ReasoningEffort string         `json:"reasoning_effort,omitempty"`
+}
+
+type streamOptions struct {
+	IncludeUsage bool `json:"include_usage"`
+}
+
+func (c *OpenAICompatibleClient) streamOptions() *streamOptions {
+	// Other compatible providers may reject this optional request field.
+	switch c.config.Name {
+	case "openai", "openrouter":
+		return &streamOptions{IncludeUsage: true}
+	default:
+		return nil
+	}
 }
 
 // reasoningEffort maps the configured think level onto the chat-completions
@@ -350,6 +366,7 @@ type streamChunkResponse struct {
 		} `json:"delta"`
 		FinishReason string `json:"finish_reason"`
 	} `json:"choices"`
+	Usage *TokenUsage `json:"usage,omitempty"`
 }
 
 // CompleteStream sends messages and returns a channel of streamed chunks
@@ -365,6 +382,7 @@ func (c *OpenAICompatibleClient) CompleteStream(ctx context.Context, messages []
 			Model:           c.config.Model,
 			Messages:        messages,
 			Stream:          true,
+			StreamOptions:   c.streamOptions(),
 			ReasoningEffort: c.reasoningEffort(),
 		}
 
@@ -414,6 +432,7 @@ func (c *OpenAICompatibleClient) CompleteStream(ctx context.Context, messages []
 
 		scanner := bufio.NewScanner(resp.Body)
 		scanner.Buffer(make([]byte, 0, sseInitialBufferBytes), sseMaxLineBytes)
+		terminal := StreamChunk{Done: true}
 		for scanner.Scan() {
 			select {
 			case <-stream.ctx.Done():
@@ -428,7 +447,7 @@ func (c *OpenAICompatibleClient) CompleteStream(ctx context.Context, messages []
 			}
 
 			if data == "[DONE]" {
-				ch <- StreamChunk{Done: true}
+				ch <- terminal
 				return
 			}
 
@@ -442,24 +461,32 @@ func (c *OpenAICompatibleClient) CompleteStream(ctx context.Context, messages []
 				continue
 			}
 
-			if len(chunk.Choices) > 0 {
+			if chunk.Usage != nil {
+				terminal.Usage = chunk.Usage
+			}
+
+			if terminal.FinishReason == "" && len(chunk.Choices) > 0 {
 				choice := chunk.Choices[0]
-				ch <- StreamChunk{
-					Content:      choice.Delta.Content,
-					FinishReason: choice.FinishReason,
-					Done:         choice.FinishReason != "",
+				if choice.Delta.Content != "" {
+					ch <- StreamChunk{Content: choice.Delta.Content}
 				}
-				if choice.FinishReason != "" {
-					return
-				}
+				terminal.FinishReason = choice.FinishReason
+			}
+			if terminal.FinishReason != "" && chunk.Usage != nil {
+				break
 			}
 		}
 
+		if terminal.FinishReason != "" {
+			ch <- terminal
+			return
+		}
 		if err := stream.readError(scanner.Err()); err != nil {
 			ch <- StreamChunk{Error: fmt.Errorf("stream read error: %w", err), Done: true}
 			return
 		}
-		ch <- StreamChunk{Done: true, FinishReason: "incomplete"}
+		terminal.FinishReason = "incomplete"
+		ch <- terminal
 	}()
 
 	return ch
@@ -500,6 +527,7 @@ func (c *OpenAICompatibleClient) CompleteStreamWithTools(ctx context.Context, me
 			Messages:        messages,
 			Tools:           tools,
 			Stream:          true,
+			StreamOptions:   c.streamOptions(),
 			ReasoningEffort: c.reasoningEffort(),
 		}
 
@@ -553,6 +581,8 @@ func (c *OpenAICompatibleClient) CompleteStreamWithTools(ctx context.Context, me
 
 		scanner := bufio.NewScanner(resp.Body)
 		scanner.Buffer(make([]byte, 0, sseInitialBufferBytes), sseMaxLineBytes)
+		terminal := StreamChunk{Done: true}
+		sawDone := false
 		for scanner.Scan() {
 			select {
 			case <-stream.ctx.Done():
@@ -567,8 +597,8 @@ func (c *OpenAICompatibleClient) CompleteStreamWithTools(ctx context.Context, me
 			}
 
 			if data == "[DONE]" {
-				ch <- StreamChunk{ToolCalls: orderedToolCalls(toolCallsMap), Done: true}
-				return
+				sawDone = true
+				break
 			}
 
 			var chunk StreamChunkResponse
@@ -581,7 +611,11 @@ func (c *OpenAICompatibleClient) CompleteStreamWithTools(ctx context.Context, me
 				continue
 			}
 
-			if len(chunk.Choices) > 0 {
+			if chunk.Usage != nil {
+				terminal.Usage = chunk.Usage
+			}
+
+			if terminal.FinishReason == "" && len(chunk.Choices) > 0 {
 				choice := chunk.Choices[0]
 				delta := choice.Delta
 
@@ -647,24 +681,26 @@ func (c *OpenAICompatibleClient) CompleteStreamWithTools(ctx context.Context, me
 					}
 				}
 
-				// The consumer stops at the first Done chunk. Include any calls here
-				// because the gateway can send finish_reason before [DONE].
-				if choice.FinishReason != "" {
-					ch <- StreamChunk{
-						ToolCalls:    orderedToolCalls(toolCallsMap),
-						FinishReason: choice.FinishReason,
-						Done:         true,
-					}
-					return
-				}
+				terminal.FinishReason = choice.FinishReason
+			}
+			// OpenAI can send usage in a choices-free event after finish_reason.
+			if terminal.FinishReason != "" && chunk.Usage != nil {
+				break
 			}
 		}
 
-		if err := stream.readError(scanner.Err()); err != nil {
-			ch <- StreamChunk{Error: fmt.Errorf("stream read error: %w", err), Done: true}
-			return
+		terminal.ToolCalls = orderedToolCalls(toolCallsMap)
+		if terminal.FinishReason == "" {
+			if err := stream.readError(scanner.Err()); err != nil {
+				ch <- StreamChunk{Error: fmt.Errorf("stream read error: %w", err), Done: true}
+				return
+			}
+			if !sawDone {
+				terminal.FinishReason = "incomplete"
+				terminal.ToolCalls = nil
+			}
 		}
-		ch <- StreamChunk{Done: true, FinishReason: "incomplete"}
+		ch <- terminal
 	}()
 
 	return ch

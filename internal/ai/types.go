@@ -118,10 +118,11 @@ type FunctionCall struct {
 
 // ChatCompletionRequest represents the API request with tool support
 type ChatCompletionRequest struct {
-	Model    string           `json:"model"`
-	Messages []ChatMessage    `json:"messages"`
-	Tools    []ToolDefinition `json:"tools,omitempty"`
-	Stream   bool             `json:"stream"`
+	Model         string           `json:"model"`
+	Messages      []ChatMessage    `json:"messages"`
+	Tools         []ToolDefinition `json:"tools,omitempty"`
+	Stream        bool             `json:"stream"`
+	StreamOptions *streamOptions   `json:"stream_options,omitempty"`
 	// ReasoningEffort carries the configured think level to reasoning-capable
 	// models. Omitted when the level does not map onto the wire, which leaves
 	// the provider default in place.
@@ -163,6 +164,13 @@ func (i InlineImage) Decode() (string, []byte, error) {
 	return m[1], raw, nil
 }
 
+// TokenUsage contains the token counts reported for one completion.
+type TokenUsage struct {
+	PromptTokens     int `json:"prompt_tokens"`
+	CompletionTokens int `json:"completion_tokens"`
+	TotalTokens      int `json:"total_tokens"`
+}
+
 // ChatCompletionResponse represents the API response with tool calls
 type ChatCompletionResponse struct {
 	ID      string `json:"id"`
@@ -174,11 +182,7 @@ type ChatCompletionResponse struct {
 		Message      ChatMessage `json:"message"`
 		FinishReason string      `json:"finish_reason"`
 	} `json:"choices"`
-	Usage *struct {
-		PromptTokens     int `json:"prompt_tokens"`
-		CompletionTokens int `json:"completion_tokens"`
-		TotalTokens      int `json:"total_tokens"`
-	} `json:"usage,omitempty"`
+	Usage *TokenUsage `json:"usage,omitempty"`
 	Error *struct {
 		Message string          `json:"message"`
 		Type    string          `json:"type"`
@@ -202,6 +206,7 @@ type StreamChunkResponse struct {
 		} `json:"delta"`
 		FinishReason string `json:"finish_reason"`
 	} `json:"choices"`
+	Usage *TokenUsage `json:"usage,omitempty"`
 }
 
 // StreamResult contains the complete result of a streaming request
