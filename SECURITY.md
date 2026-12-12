@@ -119,7 +119,7 @@ Run `ok-gobot doctor` to check for risky configurations. The doctor command warn
 
 ## Automated Security Checks
 
-The CI workflow runs on Forgejo pull requests and pushes to `main`. Maintain a green build and both green security checks before merging. There is no branch protection enforcing this on `main` (tracked in #45).
+The CI workflow runs on Forgejo pull requests and pushes to `main`. Maintain a green build and both green security checks before merging. Forgejo branch protection is not currently enforced on `main`.
 
 - **gitleaks**: fails the secret scan if it detects secrets (`.forgejo/workflows/ci.yml`).
 - **govulncheck**: checks Go dependencies and the standard library for reachable known vulnerabilities.
