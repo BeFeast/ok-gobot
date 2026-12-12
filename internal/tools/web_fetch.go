@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
@@ -64,20 +65,43 @@ func (w *WebFetchTool) Execute(ctx context.Context, args ...string) (string, err
 	}
 
 	urlStr := args[0]
+	policy := NetworkPolicyFromContext(ctx)
 
-	if denial := checkNetworkTarget(ctx, "web_fetch", urlStr, NetworkPolicyFromContext(ctx)); denial != nil {
+	if denial := checkNetworkTarget(ctx, "web_fetch", urlStr, policy); denial != nil {
 		return "", denial
 	}
 
-	// Build per-request client so redirect checks can access the policy from ctx.
-	client := w.buildClient(ctx)
-
-	// Fetch the page
 	req, err := http.NewRequestWithContext(ctx, "GET", urlStr, nil)
 	if err != nil {
 		return "", fmt.Errorf("failed to create request: %w", err)
 	}
 
+	if cache, ok := ctx.Value(webFetchRunCacheKey{}).(*webFetchRunCache); ok {
+		key := webFetchCacheKey{url: normalizedWebFetchURL(*req.URL), policy: policy, userAgent: w.userAgent}
+		return cache.fetch(ctx, key, func() (string, error) {
+			return w.fetch(req, urlStr)
+		})
+	}
+	return w.fetch(req, urlStr)
+}
+
+func normalizedWebFetchURL(u url.URL) string {
+	u.Host = strings.ToLower(u.Host)
+	switch u.Scheme {
+	case "http":
+		u.Host = strings.TrimSuffix(u.Host, ":80")
+	case "https":
+		u.Host = strings.TrimSuffix(u.Host, ":443")
+	}
+	if u.Path == "" {
+		u.Path = "/"
+	}
+	u.Fragment, u.RawFragment = "", ""
+	return u.String()
+}
+
+func (w *WebFetchTool) fetch(req *http.Request, urlStr string) (string, error) {
+	client := w.buildClient(req.Context())
 	req.Header.Set("User-Agent", w.userAgent)
 	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
 

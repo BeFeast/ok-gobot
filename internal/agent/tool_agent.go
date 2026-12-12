@@ -193,6 +193,8 @@ func (a *ToolCallingAgent) ProcessRequestWithContent(
 	history []ai.ChatMessage,
 ) (result *AgentResponse, err error) {
 	ctx = untrusted.WithRun(ctx)
+	ctx, clearWebFetchCache := tools.WithWebFetchRunCache(ctx)
+	defer clearWebFetchCache()
 	logger.Debugf(
 		"ToolAgent: processing request, message len=%d, blocks=%d, history=%d",
 		len(userMessage),
