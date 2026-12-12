@@ -156,6 +156,10 @@ func missionSchedules(mp MissionProvider) http.HandlerFunc {
 
 		out := make([]entry, 0, len(jobs))
 		for _, j := range jobs {
+			nr, err := scheduler.GetNextRun(j.ID)
+			if err != nil || nr.IsZero() {
+				continue
+			}
 			e := entry{
 				ID:             j.ID,
 				Expression:     j.Expression,
@@ -163,10 +167,8 @@ func missionSchedules(mp MissionProvider) http.HandlerFunc {
 				Type:           j.Type,
 				ChatID:         j.ChatID,
 				TimeoutSeconds: j.TimeoutSeconds,
+				NextRun:        nr.Format(time.RFC3339),
 				CreatedAt:      j.CreatedAt,
-			}
-			if nr, err := scheduler.GetNextRun(j.ID); err == nil {
-				e.NextRun = nr.Format(time.RFC3339)
 			}
 			out = append(out, e)
 		}

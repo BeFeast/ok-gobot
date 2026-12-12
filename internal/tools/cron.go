@@ -204,13 +204,17 @@ func (c *CronTool) addJob(ctx context.Context, args []string) (string, error) {
 		return "", fmt.Errorf("failed to add job: %w", err)
 	}
 
-	nextRun, _ := c.scheduler.GetNextRun(jobID)
+	nextRun, err := c.scheduler.GetNextRun(jobID)
+	nextRunStr := "not scheduled"
+	if err == nil && !nextRun.IsZero() {
+		nextRunStr = nextRun.Format("2006-01-02 15:04:05")
+	}
 	typeLabel := "AI"
 	if jobType == "exec" {
 		typeLabel = "exec"
 	}
 	return fmt.Sprintf("Job #%d created (%s)\nTask: %s\nSchedule: %s\nNext run: %s",
-		jobID, typeLabel, task, expression, nextRun.Format("2006-01-02 15:04:05")), nil
+		jobID, typeLabel, task, expression, nextRunStr), nil
 }
 
 func (c *CronTool) listJobs() (string, error) {
@@ -240,15 +244,14 @@ func (c *CronTool) listJobs() (string, error) {
 
 	for _, job := range filtered {
 		status := "✅"
+		nextRun := "not scheduled"
 		if !job.Enabled {
 			status = "⏸️"
-		}
-
-		nextRun := "N/A"
-		if !job.Enabled {
 			nextRun = "paused"
-		} else if t, err := c.scheduler.GetNextRun(job.ID); err == nil {
+		} else if t, err := c.scheduler.GetNextRun(job.ID); err == nil && !t.IsZero() {
 			nextRun = t.Format("2006-01-02 15:04")
+		} else {
+			status = "⏸️"
 		}
 
 		typeTag := ""

@@ -1083,13 +1083,25 @@ func (s *Store) DeleteCronJob(id int64) error {
 	return err
 }
 
-// ToggleCronJob enables or disables a cron job
+// ToggleCronJob enables or disables a cron job. Disabling clears next_run so
+// paused or expired rows do not retain a stale scheduled timestamp.
 func (s *Store) ToggleCronJob(id int64, enabled bool) error {
-	enabledInt := 0
-	if enabled {
-		enabledInt = 1
+	if !enabled {
+		_, err := s.db.Exec("UPDATE cron_jobs SET enabled = 0, next_run = NULL WHERE id = ?", id)
+		return err
 	}
-	_, err := s.db.Exec("UPDATE cron_jobs SET enabled = ? WHERE id = ?", enabledInt, id)
+	_, err := s.db.Exec("UPDATE cron_jobs SET enabled = 1 WHERE id = ?", id)
+	return err
+}
+
+// UpdateCronJobNextRun updates the persisted next_run timestamp for a cron job.
+// An empty string clears next_run to NULL.
+func (s *Store) UpdateCronJobNextRun(id int64, nextRun string) error {
+	if strings.TrimSpace(nextRun) == "" {
+		_, err := s.db.Exec("UPDATE cron_jobs SET next_run = NULL WHERE id = ?", id)
+		return err
+	}
+	_, err := s.db.Exec("UPDATE cron_jobs SET next_run = ? WHERE id = ?", nextRun, id)
 	return err
 }
 
