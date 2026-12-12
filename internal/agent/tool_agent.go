@@ -69,6 +69,8 @@ type ToolCallingAgent struct {
 	hookRunner     *HookRunner // lifecycle hook executor (nil = no hooks)
 	reflector      *Reflector  // optional; when set, tool failures trigger async reflection
 
+	onToolCompleted func(name, output string)
+
 	memoryContextBuilder *memory.ContextPackBuilder
 	memoryContextScope   memory.ContextPackScope
 	memoryContextBudget  memory.ContextPackBudget
@@ -286,14 +288,17 @@ func (a *ToolCallingAgent) ProcessRequestWithContent(
 
 iterationLoop:
 	for iteration := 0; iteration < maxIterations; iteration++ {
+		if ctx.Err() != nil {
+			return nil, context.Cause(ctx)
+		}
 		logger.Debugf("ToolAgent: iteration %d/%d", iteration+1, maxIterations)
 		response, err := a.completeWithTools(ctx, streamClient, messages, toolDefinitions)
 
+		if ctx.Err() != nil {
+			return nil, context.Cause(ctx)
+		}
 		if err != nil {
 			logger.Warnf("ToolAgent: CompleteWithTools failed on iteration %d: %v", iteration+1, err)
-			if ctx.Err() != nil && len(toolResults) == 0 {
-				return nil, ctx.Err()
-			}
 			// If we already executed tools, return collected results instead of fallback
 			if len(toolResults) > 0 {
 				summary := strings.Join(toolResults, "\n\n")
@@ -1051,6 +1056,9 @@ func (a *ToolCallingAgent) executeToolWithTimeout(ctx context.Context, toolName,
 	ch := make(chan toolResult, 1)
 	go func() {
 		output, toolErr := a.executeToolFromJSON(toolCtx, toolName, argsJSON)
+		if toolErr == nil && a.onToolCompleted != nil {
+			a.onToolCompleted(toolName, output)
+		}
 		a.hookRunner.RunPostToolUse(toolCtx, toolName, argsJSON, output, toolErr)
 		// The run may have returned on cancellation or handed off the tool.
 		logToolCall(toolName, start, len(output), toolErr)

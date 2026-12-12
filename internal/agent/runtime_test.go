@@ -626,3 +626,104 @@ func (m *toolCallingAIMock) CompleteWithTools(ctx context.Context, messages []ai
 		Usage: &ai.TokenUsage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15},
 	}, nil
 }
+
+func TestRuntimeHub_InterruptedToolResults(t *testing.T) {
+	for _, mode := range []string{"replacement submit", "interrupt before submit", "stop", "stop after interrupt"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			client := &interruptedToolClient{
+				started: make(chan struct{}),
+				release: make(chan struct{}),
+			}
+			defer close(client.release)
+			resolver := newTestResolver("")
+			resolver.AIConfig.DefaultClient = client
+			resolver.ToolRegistry.Register(&mockToolForHub{name: "test_tool"})
+			hub := NewRuntimeHub(resolver)
+			key := NewDMSessionKey(42)
+			submit := func(content string) <-chan RunEvent {
+				return hub.Submit(RunRequest{Context: ctx, SessionKey: key, ChatID: 42, Content: content})
+			}
+
+			previous := submit("first message")
+			select {
+			case <-client.started:
+			case <-ctx.Done():
+				t.Fatal("first run did not reach the model with the tool result")
+			}
+
+			wantCarry := mode == "replacement submit" || mode == "interrupt before submit"
+			if mode == "interrupt before submit" || mode == "stop after interrupt" {
+				hub.CancelActiveRun(key)
+			}
+			if !wantCarry {
+				hub.CancelChat(key, 42)
+			}
+
+			next := submit("next message")
+			select {
+			case event := <-next:
+				want := "fresh turn"
+				if wantCarry {
+					want = "found prior result"
+				}
+				if event.Type != RunEventDone || event.Result == nil || event.Result.Message != want {
+					t.Fatalf("next turn = %+v, want %q", event, want)
+				}
+			case <-ctx.Done():
+				t.Fatal("next turn waited for the previous model call")
+			}
+
+			// The first model call stays blocked until the replacement has answered.
+			client.release <- struct{}{}
+			wantErr := context.Canceled
+			if mode != "stop" {
+				wantErr = ErrRunSuperseded
+			}
+			select {
+			case event := <-previous:
+				if event.Type != RunEventError || !errors.Is(event.Err, wantErr) || event.Result != nil {
+					t.Fatalf("interrupted turn = %+v, want %v without a reply", event, wantErr)
+				}
+			case <-ctx.Done():
+				t.Fatal("interrupted turn did not exit")
+			}
+
+			event := <-submit("another message")
+			if event.Type != RunEventDone || event.Result == nil || event.Result.Message != "fresh turn" {
+				t.Fatalf("tool result leaked into a later turn: %+v", event)
+			}
+		})
+	}
+}
+
+type interruptedToolClient struct {
+	stubAIClient
+	started chan struct{}
+	release chan struct{}
+}
+
+func (c *interruptedToolClient) CompleteWithTools(ctx context.Context, messages []ai.ChatMessage, _ []ai.ToolDefinition) (*ai.ChatCompletionResponse, error) {
+	last := messages[len(messages)-1]
+	switch {
+	case last.Content == "first message":
+		return timeoutAIToolCallResponse("test_tool", `{"input":"example"}`), nil
+	case last.Role == ai.RoleTool:
+		close(c.started)
+		select {
+		case <-c.release:
+		case <-ctx.Done():
+			// Simulate a provider that takes longer to acknowledge cancellation.
+			<-c.release
+		}
+		return nil, ctx.Err()
+	default:
+		for _, message := range messages {
+			if untrusted.Present(message.Content) && strings.Contains(message.Content, "OK: test_tool") {
+				return timeoutAITextResponse("found prior result"), nil
+			}
+		}
+		return timeoutAITextResponse("fresh turn"), nil
+	}
+}
