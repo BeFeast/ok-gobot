@@ -70,7 +70,7 @@ func TestWatchdogPagesProseAskOnce(t *testing.T) {
 	}
 	page := h.tg.sent[0]
 	if !strings.Contains(page.Text, "Нужен ты") || !strings.Contains(page.Text, "Сыграй на пресетах") ||
-		!strings.Contains(page.Text, "https://t3.test/env/mcp:asgard") || len(page.Rows) != 1 || len(page.Rows[0]) != 1 || page.Rows[0][0].Text != "Готово" {
+		!strings.Contains(page.Text, "https://t3.test/env/mcp%3Aasgard") || len(page.Rows) != 1 || len(page.Rows[0]) != 1 || page.Rows[0][0].Text != "Готово" {
 		t.Fatalf("page: %q rows=%d", page.Text, len(page.Rows))
 	}
 	if !strings.Contains(v.prompts[0], "Что от тебя: играй") {

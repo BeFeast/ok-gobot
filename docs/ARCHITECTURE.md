@@ -1353,7 +1353,7 @@ single source of truth for configuration keys, types, defaults, and descriptions
         "thread_link": {
           "type": "string",
           "default": "",
-          "description": "https URL template of a thread link in watchdog pages; {thread} is replaced by the escaped thread ID. Empty shows no link."
+          "description": "Optional HTTPS thread link template for pending request cards and pages without an explicit link. {thread} is replaced by the escaped thread ID."
         }
       }
     },

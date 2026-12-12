@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"net/url"
 	"regexp"
 	"strings"
 	"time"
@@ -258,7 +257,7 @@ func (s *Service) pageAsk(t, cur Thread, st Stop, prevAsk string, v Verdict, tex
 	}
 	page, dup, err := s.store.AddPage(Page{
 		ThreadID: t.ID, ThreadTitle: short(cur.Title, maxTitleText), Level: LevelAsk, Text: st.Ask,
-		Link: s.threadLink(t.ID), Actions: askActions(v), Key: "ask:" + st.RunID,
+		Actions: askActions(v), Key: "ask:" + st.RunID,
 		Status: PageQueued, ChatID: s.cfg.ChatID, CreatedAt: s.now(),
 	})
 	if err != nil {
@@ -369,7 +368,7 @@ func (s *Service) escalate(t Thread, st Stop, from, why string) {
 	}
 	page, dup, err := s.store.AddPage(Page{
 		ThreadID: t.ID, ThreadTitle: short(t.Title, maxTitleText), Level: LevelStall, Text: short(text, maxPageText),
-		Link: s.threadLink(t.ID), Actions: []string{"Пнуть ещё раз"}, Key: "stall:" + st.RunID,
+		Actions: []string{"Пнуть ещё раз"}, Key: "stall:" + st.RunID,
 		Status: PageQueued, ChatID: s.cfg.ChatID, CreatedAt: s.now(),
 	})
 	if err != nil {
@@ -414,13 +413,6 @@ func (s *Service) setStopFields(st Stop, from, to string) bool {
 		log.Printf("[t3_pager] watchdog state: %v", err)
 	}
 	return ok
-}
-
-func (s *Service) threadLink(threadID string) string {
-	if s.cfg.ThreadLink == "" {
-		return ""
-	}
-	return strings.ReplaceAll(s.cfg.ThreadLink, "{thread}", url.PathEscape(threadID))
 }
 
 // replyToPage relays a text reply to a sent page into the page's thread.

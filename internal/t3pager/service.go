@@ -542,7 +542,11 @@ func (s *Service) cardView(threadID string, c QuestionCard, total int, status st
 
 func (s *Service) renderCard(threadID string, c QuestionCard, total int, status string, descLimit, questionLimit int, cutOptions bool) (string, [][]Button) {
 	var b strings.Builder
-	b.WriteString("❓ <b>" + esc(s.threadLabel(threadID, "")) + "</b>\n")
+	b.WriteString("❓ <b>" + esc(s.threadLabel(threadID, "")) + "</b>")
+	if status == "" {
+		b.WriteString(s.threadLinkLine(threadID))
+	}
+	b.WriteByte('\n')
 	q := c.Question
 	if q.ID == "" { // notice card
 		b.WriteString(esc(q.Question))
@@ -1082,6 +1086,7 @@ func (s *Service) pageView(pages []Page) (string, [][]Button) {
 	p := pages[0]
 	var b strings.Builder
 	b.WriteString("<b>" + levelIcon[p.Level] + "</b> · " + esc(s.threadLabel(p.ThreadID, p.ThreadTitle)) + "\n")
+	needsThreadLink := false
 	for i, pg := range pages {
 		if i > 0 {
 			b.WriteString("\n")
@@ -1092,7 +1097,12 @@ func (s *Service) pageView(pages []Page) (string, [][]Button) {
 		b.WriteString(esc(pg.Text))
 		if pg.Link != "" {
 			b.WriteString("\n" + esc(pg.Link))
+		} else {
+			needsThreadLink = true
 		}
+	}
+	if needsThreadLink {
+		b.WriteString(s.threadLinkLine(p.ThreadID))
 	}
 	if len(pages) == 1 && (p.Level == LevelAsk || p.Level == LevelStall) {
 		b.WriteString("\n\n<i>Ответ на это сообщение уйдёт текстом в thread.</i>")
@@ -1346,6 +1356,37 @@ func (s *Service) limitProblems(now time.Time) []string {
 }
 
 func esc(s string) string { return html.EscapeString(s) }
+
+// threadLinkLine renders a compact link so its URL doesn't consume the
+// message's visible character budget. Omit oversized URLs to keep them intact.
+func (s *Service) threadLinkLine(threadID string) string {
+	if s.cfg.ThreadLink == "" || threadID == "" || len(threadID) > maxLinkText {
+		return ""
+	}
+	link := strings.ReplaceAll(s.cfg.ThreadLink, "{thread}", encodeThreadID(threadID))
+	if len(link) > maxLinkText {
+		return ""
+	}
+	return "\n" + `<a href="` + esc(link) + `">Открыть в T3</a>`
+}
+
+// encodeThreadID matches encodeURIComponent in T3's universal link builder.
+func encodeThreadID(id string) string {
+	const hex = "0123456789ABCDEF"
+	var b strings.Builder
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' ||
+			strings.ContainsRune("-_.!~*'()", rune(c)) {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte('%')
+			b.WriteByte(hex[c>>4])
+			b.WriteByte(hex[c&15])
+		}
+	}
+	return b.String()
+}
 
 // short cuts plain text (before HTML escaping) to n runes.
 func short(s string, n int) string {
