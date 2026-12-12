@@ -377,7 +377,7 @@ func (b *Bot) processViaHubWithContent(
 	}
 
 	// Record token usage.
-	if result.PromptTokens > 0 || result.CompletionTokens > 0 {
+	if result.UsageReported {
 		b.store.UpdateTokenUsage(chatID, result.PromptTokens, result.CompletionTokens, result.TotalTokens)
 	}
 

@@ -100,6 +100,7 @@ func (c *HermesClient) CompleteStreamWithTools(ctx context.Context, messages []C
 		inner := c.inner.CompleteStreamWithTools(ctx, messages, tools)
 
 		var contentBuf strings.Builder
+		var usage *TokenUsage
 
 		for chunk := range inner {
 			if chunk.Error != nil || len(chunk.ToolCalls) > 0 || (chunk.Done && chunk.FinishReason == "incomplete") {
@@ -115,6 +116,7 @@ func (c *HermesClient) CompleteStreamWithTools(ctx context.Context, messages []C
 			}
 
 			if chunk.Done {
+				usage = chunk.Usage
 				break
 			}
 		}
@@ -122,7 +124,7 @@ func (c *HermesClient) CompleteStreamWithTools(ctx context.Context, messages []C
 		_, toolCalls := ParseHermesToolCalls(contentBuf.String())
 
 		if len(toolCalls) == 0 {
-			ch <- StreamChunk{Done: true, FinishReason: "stop"}
+			ch <- StreamChunk{Done: true, FinishReason: "stop", Usage: usage}
 			return
 		}
 
@@ -131,7 +133,7 @@ func (c *HermesClient) CompleteStreamWithTools(ctx context.Context, messages []C
 		// The streaming text already forwarded the raw content (with <tool_call>
 		// blocks). Signal the tool-agent to discard accumulated text and use
 		// the extracted tool calls instead.
-		ch <- StreamChunk{ToolCalls: toolCalls, FinishReason: "tool_calls", Done: true}
+		ch <- StreamChunk{ToolCalls: toolCalls, FinishReason: "tool_calls", Usage: usage, Done: true}
 	}()
 
 	return ch
