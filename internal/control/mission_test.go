@@ -3,6 +3,7 @@ package control
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -252,5 +253,70 @@ func TestMissionHygieneReturnsReadOnlySummary(t *testing.T) {
 		if !strings.Contains(body, want) {
 			t.Fatalf("body missing %q: %s", want, body)
 		}
+	}
+}
+
+type missionSchedulesProvider struct {
+	missionEvidenceProvider
+	scheduler tools.CronScheduler
+}
+
+func (m missionSchedulesProvider) GetScheduler() tools.CronScheduler { return m.scheduler }
+
+type stubMissionScheduler struct {
+	jobs    []storage.CronJob
+	nextRun map[int64]time.Time
+	nextErr map[int64]error
+}
+
+func (s *stubMissionScheduler) AddJob(string, string, int64) (int64, error)          { return 0, nil }
+func (s *stubMissionScheduler) AddExecJob(string, string, int64, int) (int64, error) { return 0, nil }
+func (s *stubMissionScheduler) RemoveJob(int64) error                                { return nil }
+func (s *stubMissionScheduler) ToggleJob(int64, bool) error                          { return nil }
+func (s *stubMissionScheduler) ListJobs() ([]storage.CronJob, error)                 { return s.jobs, nil }
+func (s *stubMissionScheduler) ListAllJobs() ([]storage.CronJob, error)              { return s.jobs, nil }
+func (s *stubMissionScheduler) GetNextRun(jobID int64) (time.Time, error) {
+	if err, ok := s.nextErr[jobID]; ok {
+		return time.Time{}, err
+	}
+	return s.nextRun[jobID], nil
+}
+
+func TestMissionSchedulesOmitsJobsWithoutNextRun(t *testing.T) {
+	t.Parallel()
+
+	next := time.Date(2026, 12, 13, 9, 0, 0, 0, time.UTC)
+	sched := &stubMissionScheduler{
+		jobs: []storage.CronJob{
+			{ID: 1, Expression: "0 0 9 * * *", Task: "daily report", Type: "llm", ChatID: 42, Enabled: true},
+			{ID: 2, Expression: "0 0 0 30 2 *", Task: "zero next", Type: "llm", ChatID: 42, Enabled: true},
+			{ID: 3, Expression: "0 12 18 11 8 *", Task: "unscheduled", Type: "llm", ChatID: 42, Enabled: true},
+		},
+		nextRun: map[int64]time.Time{
+			1: next,
+			2: {},
+		},
+		nextErr: map[int64]error{
+			3: errors.New("job not found"),
+		},
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/mission/schedules", nil)
+	rec := httptest.NewRecorder()
+	missionSchedules(missionSchedulesProvider{scheduler: sched})(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	var got []struct {
+		ID      int64  `json:"id"`
+		NextRun string `json:"next_run"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if len(got) != 1 || got[0].ID != 1 || got[0].NextRun != next.Format(time.RFC3339) {
+		t.Fatalf("schedules = %+v, want only active job #1 with next_run=%s", got, next.Format(time.RFC3339))
 	}
 }

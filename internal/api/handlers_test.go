@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -17,6 +18,7 @@ import (
 	"ok-gobot/internal/runtime"
 	"ok-gobot/internal/storage"
 	"ok-gobot/internal/supervisor"
+	"ok-gobot/internal/tools"
 )
 
 // mockDataProvider implements DataProvider for testing.
@@ -660,5 +662,66 @@ func TestHandleMissionHygiene_WrongMethod(t *testing.T) {
 
 	if w.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("Expected 405, got %d", w.Code)
+	}
+}
+
+type stubAPICronScheduler struct {
+	jobs    []storage.CronJob
+	nextRun map[int64]time.Time
+	nextErr map[int64]error
+}
+
+var _ tools.CronScheduler = (*stubAPICronScheduler)(nil)
+
+func (s *stubAPICronScheduler) AddJob(string, string, int64) (int64, error)          { return 0, nil }
+func (s *stubAPICronScheduler) AddExecJob(string, string, int64, int) (int64, error) { return 0, nil }
+func (s *stubAPICronScheduler) RemoveJob(int64) error                                { return nil }
+func (s *stubAPICronScheduler) ToggleJob(int64, bool) error                          { return nil }
+func (s *stubAPICronScheduler) ListJobs() ([]storage.CronJob, error)                 { return s.jobs, nil }
+func (s *stubAPICronScheduler) ListAllJobs() ([]storage.CronJob, error)              { return s.jobs, nil }
+func (s *stubAPICronScheduler) GetNextRun(jobID int64) (time.Time, error) {
+	if err, ok := s.nextErr[jobID]; ok {
+		return time.Time{}, err
+	}
+	return s.nextRun[jobID], nil
+}
+
+func TestHandleMissionSchedulesOmitsJobsWithoutNextRun(t *testing.T) {
+	next := time.Date(2026, 12, 13, 9, 0, 0, 0, time.UTC)
+	b := &bot.Bot{}
+	b.SetScheduler(&stubAPICronScheduler{
+		jobs: []storage.CronJob{
+			{ID: 1, Expression: "0 0 9 * * *", Task: "daily report", Type: "llm", ChatID: 42, Enabled: true},
+			{ID: 2, Expression: "0 0 0 30 2 *", Task: "zero next", Type: "llm", ChatID: 42, Enabled: true},
+			{ID: 3, Expression: "0 12 18 11 8 *", Task: "unscheduled", Type: "llm", ChatID: 42, Enabled: true},
+		},
+		nextRun: map[int64]time.Time{
+			1: next,
+			2: {},
+		},
+		nextErr: map[int64]error{
+			3: errors.New("job not found"),
+		},
+	})
+	srv := NewAPIServer(config.APIConfig{Enabled: true, Port: 8080, APIKey: "test-key"}, b)
+
+	req := httptest.NewRequest(http.MethodGet, "/api/mission/schedules", nil)
+	w := httptest.NewRecorder()
+	srv.handleMissionSchedules(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("Expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+
+	var got []struct {
+		ID      int64  `json:"id"`
+		Enabled bool   `json:"enabled"`
+		NextRun string `json:"next_run"`
+	}
+	if err := json.NewDecoder(w.Body).Decode(&got); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(got) != 1 || got[0].ID != 1 || !got[0].Enabled || got[0].NextRun != next.Format(time.RFC3339) {
+		t.Fatalf("schedules = %+v, want only active job #1 with next_run=%s", got, next.Format(time.RFC3339))
 	}
 }

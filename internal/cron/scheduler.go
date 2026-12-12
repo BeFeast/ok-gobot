@@ -24,6 +24,9 @@ import (
 
 const defaultJobTimeout = 15 * time.Minute
 
+// ErrNoFutureRun is returned when a cron expression yields no future run time.
+var ErrNoFutureRun = errors.New("cron expression has no future run time")
+
 // JobExecutor is called when an LLM-type cron job fires.
 // budget is non-nil when the cron job originates from a role manifest with
 // budget fields; the executor should pass it through to the agent runtime.
@@ -60,6 +63,9 @@ type Scheduler struct {
 	// when it returns true. Nil denies. It is read without s.mu, so a job
 	// firing while Stop holds the lock cannot block on it.
 	execAllowedForChat atomic.Pointer[func(chatID int64) bool]
+	// scheduleParser and now are optional test hooks; nil uses nativeParser.Parse and time.Now.
+	scheduleParser func(string) (cron.Schedule, error)
+	now            func() time.Time
 }
 
 // NewScheduler creates a new cron scheduler.
@@ -76,6 +82,20 @@ func NewScheduler(store *storage.Store, executor JobExecutor) *Scheduler {
 // nativeParser matches the seconds-enabled parser used by cron.WithSeconds and
 // accepts a CRON_TZ= prefix.
 var nativeParser = cron.NewParser(cron.Second | cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow | cron.Descriptor)
+
+func (s *Scheduler) parseSchedule(expression string) (cron.Schedule, error) {
+	if s.scheduleParser != nil {
+		return s.scheduleParser(expression)
+	}
+	return nativeParser.Parse(expression)
+}
+
+func (s *Scheduler) nowTime() time.Time {
+	if s.now != nil {
+		return s.now()
+	}
+	return time.Now()
+}
 
 // ReplaceNativeJobs swaps every in-memory entry registered under group for one
 // entry per spec, all running fn. Native entries are not persisted: their
@@ -260,13 +280,25 @@ func (s *Scheduler) loadJobs() error {
 		return err
 	}
 
+	loaded := 0
+	disabled := 0
 	for _, job := range jobs {
 		if err := s.scheduleJob(job); err != nil {
+			if errors.Is(err, ErrNoFutureRun) {
+				disabled++
+				continue
+			}
 			log.Printf("Failed to schedule job %d: %v", job.ID, err)
+			continue
 		}
+		loaded++
 	}
 
-	log.Printf("Loaded %d cron jobs", len(jobs))
+	if disabled > 0 {
+		log.Printf("Loaded %d cron jobs (%d expired auto-disabled)", loaded, disabled)
+	} else {
+		log.Printf("Loaded %d cron jobs", loaded)
+	}
 	return nil
 }
 
@@ -285,6 +317,21 @@ func (s *Scheduler) scheduleJobLocked(job storage.CronJob) error {
 		delete(s.jobs, job.ID)
 	}
 
+	schedule, err := s.parseSchedule(job.Expression)
+	if err != nil {
+		return fmt.Errorf("invalid cron expression: %w", err)
+	}
+
+	next := schedule.Next(s.nowTime())
+	if next.IsZero() {
+		if err := s.store.ToggleCronJob(job.ID, false); err != nil {
+			log.Printf("cron job %d: failed to disable expired schedule: %v", job.ID, err)
+		} else {
+			log.Printf("cron job %d (%q) has no future run time; auto-disabled", job.ID, job.Expression)
+		}
+		return ErrNoFutureRun
+	}
+
 	// Create the cron function
 	jobCopy := job // Capture for closure
 	timeout := defaultJobTimeout
@@ -292,7 +339,8 @@ func (s *Scheduler) scheduleJobLocked(job storage.CronJob) error {
 		timeout = time.Duration(jobCopy.TimeoutSeconds) * time.Second
 	}
 
-	entryID, err := s.cron.AddFunc(job.Expression, func() {
+	var scheduledID cron.EntryID
+	scheduledID = s.cron.Schedule(schedule, cron.FuncJob(func() {
 		if s.estopBlocksFire() {
 			log.Printf("cron job %d skipped: estop active or unreadable", jobCopy.ID)
 			return
@@ -311,14 +359,49 @@ func (s *Scheduler) scheduleJobLocked(job storage.CronJob) error {
 		} else {
 			s.fireLegacy(jobCopy, timeout)
 		}
-	})
 
-	if err != nil {
-		return fmt.Errorf("invalid cron expression: %w", err)
+		s.afterJobFire(jobCopy.ID, &scheduledID, schedule)
+	}))
+
+	s.jobs[job.ID] = scheduledID
+	if err := s.store.UpdateCronJobNextRun(job.ID, next.UTC().Format(time.RFC3339)); err != nil {
+		log.Printf("cron job %d: failed to persist next_run: %v", job.ID, err)
+	}
+	return nil
+}
+
+// afterJobFire updates persisted next_run after a job fires, or auto-disables
+// the job when its schedule yields no future occurrence.
+func (s *Scheduler) afterJobFire(jobID int64, expectedEntry *cron.EntryID, schedule cron.Schedule) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	currentEntry, ok := s.jobs[jobID]
+	if !ok || currentEntry != *expectedEntry {
+		return
 	}
 
-	s.jobs[job.ID] = entryID
-	return nil
+	entry := s.cron.Entry(currentEntry)
+	next := entry.Next
+	if next.IsZero() && schedule != nil {
+		// When a job is invoked directly without s.cron running, entry.Next is
+		// unpopulated; consult the schedule directly before disabling.
+		next = schedule.Next(s.nowTime())
+	}
+	if next.IsZero() {
+		s.cron.Remove(currentEntry)
+		delete(s.jobs, jobID)
+		if err := s.store.ToggleCronJob(jobID, false); err != nil {
+			log.Printf("cron job %d: failed to auto-disable after final run: %v", jobID, err)
+		} else {
+			log.Printf("cron job %d: no future run time after firing; auto-disabled", jobID)
+		}
+		return
+	}
+
+	if err := s.store.UpdateCronJobNextRun(jobID, next.UTC().Format(time.RFC3339)); err != nil {
+		log.Printf("cron job %d: failed to update next_run: %v", jobID, err)
+	}
 }
 
 func (s *Scheduler) estopBlocksFire() bool {
@@ -701,9 +784,12 @@ func (s *Scheduler) executeExecJob(ctx context.Context, job storage.CronJob) {
 // AddJob creates and schedules a new job.
 func (s *Scheduler) AddJob(expression, task string, chatID int64) (int64, error) {
 	// Validate cron expression
-	parser := cron.NewParser(cron.Second | cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow)
-	if _, err := parser.Parse(expression); err != nil {
+	schedule, err := s.parseSchedule(expression)
+	if err != nil {
 		return 0, fmt.Errorf("invalid cron expression: %w", err)
+	}
+	if schedule.Next(s.nowTime()).IsZero() {
+		return 0, ErrNoFutureRun
 	}
 
 	// Save to database
@@ -732,9 +818,12 @@ func (s *Scheduler) AddJob(expression, task string, chatID int64) (int64, error)
 
 // AddExecJob creates and schedules a new exec-type job.
 func (s *Scheduler) AddExecJob(expression, task string, chatID int64, timeoutSeconds int) (int64, error) {
-	parser := cron.NewParser(cron.Second | cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow)
-	if _, err := parser.Parse(expression); err != nil {
+	schedule, err := s.parseSchedule(expression)
+	if err != nil {
 		return 0, fmt.Errorf("invalid cron expression: %w", err)
+	}
+	if schedule.Next(s.nowTime()).IsZero() {
+		return 0, ErrNoFutureRun
 	}
 
 	jobID, err := s.store.SaveCronJobFull(expression, task, chatID, "exec", timeoutSeconds)
@@ -804,8 +893,10 @@ func (s *Scheduler) ToggleJob(jobID int64, enabled bool) error {
 	if err := s.scheduleJobLocked(job); err != nil {
 		// The job has no cron entry now: store it as disabled so the row
 		// does not claim a schedule that does not exist.
-		if rbErr := s.store.ToggleCronJob(jobID, false); rbErr != nil {
-			log.Printf("cron: job %d: restore enabled=false after failed schedule: %v", jobID, rbErr)
+		if !errors.Is(err, ErrNoFutureRun) {
+			if rbErr := s.store.ToggleCronJob(jobID, false); rbErr != nil {
+				log.Printf("cron: job %d: restore enabled=false after failed schedule: %v", jobID, rbErr)
+			}
 		}
 		return err
 	}
@@ -847,6 +938,9 @@ func (s *Scheduler) GetNextRun(jobID int64) (time.Time, error) {
 	}
 
 	entry := s.cron.Entry(entryID)
+	if entry.Next.IsZero() {
+		return time.Time{}, ErrNoFutureRun
+	}
 	return entry.Next, nil
 }
 

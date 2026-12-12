@@ -98,6 +98,10 @@ func (s *APIServer) handleMissionSchedules(w http.ResponseWriter, r *http.Reques
 
 	result := make([]scheduleEntry, 0, len(jobs))
 	for _, job := range jobs {
+		nextRun, err := scheduler.GetNextRun(job.ID)
+		if err != nil || nextRun.IsZero() {
+			continue
+		}
 		entry := scheduleEntry{
 			ID:             job.ID,
 			Expression:     job.Expression,
@@ -106,10 +110,8 @@ func (s *APIServer) handleMissionSchedules(w http.ResponseWriter, r *http.Reques
 			ChatID:         job.ChatID,
 			Enabled:        job.Enabled,
 			TimeoutSeconds: job.TimeoutSeconds,
+			NextRun:        nextRun.Format(time.RFC3339),
 			CreatedAt:      job.CreatedAt,
-		}
-		if nextRun, err := scheduler.GetNextRun(job.ID); err == nil {
-			entry.NextRun = nextRun.Format(time.RFC3339)
 		}
 		result = append(result, entry)
 	}

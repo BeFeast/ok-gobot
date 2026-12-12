@@ -1059,6 +1059,9 @@ func (b *Bot) GetAgentRegistry() *agent.AgentRegistry { return b.agentRegistry }
 // GetScheduler returns the cron scheduler.
 func (b *Bot) GetScheduler() tools.CronScheduler { return b.scheduler }
 
+// SetScheduler sets the cron scheduler.
+func (b *Bot) SetScheduler(s tools.CronScheduler) { b.scheduler = s }
+
 // GetMemoryStatus returns current memory health diagnostics.
 func (b *Bot) GetMemoryStatus(ctx context.Context) (memory.IndexStatus, error) {
 	if b == nil || b.memoryStatus == nil {
