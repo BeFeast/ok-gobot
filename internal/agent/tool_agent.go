@@ -348,7 +348,16 @@ iterationLoop:
 
 		// Check if model wants to call tools
 		if len(message.ToolCalls) > 0 {
-			// Execute all tool calls (parallel execution)
+			type executedToolTurn struct {
+				call   ai.ToolCall
+				result string
+			}
+			var executedTurn []executedToolTurn
+			budgetStopped := false
+
+			// Tool calls from one model turn run sequentially; history records
+			// them as one assistant message (content + all tool_calls) followed
+			// by the matching tool result messages.
 			for _, toolCall := range message.ToolCalls {
 				if toolCall.Type != "function" {
 					continue
@@ -356,7 +365,8 @@ iterationLoop:
 				if maxToolCalls > 0 && toolCallsUsed >= maxToolCalls {
 					finalResponse = fmt.Sprintf("⚠️ Reached tool-call budget (%d/%d). Task not finished.\n\n%s", toolCallsUsed, maxToolCalls, truncateToolSummary(toolResults, maxInlinedToolSummary))
 					completed = false
-					break iterationLoop
+					budgetStopped = true
+					break
 				}
 
 				functionName := toolCall.Function.Name
@@ -407,23 +417,39 @@ iterationLoop:
 
 				logger.Tracef("ToolAgent: tool %s result (%d chars): %.500s", functionName, len(result), result)
 
-				// Add assistant message with tool call
-				messages = append(messages, ai.ChatMessage{
-					Role:      ai.RoleAssistant,
-					ToolCalls: []ai.ToolCall{toolCall},
-				})
-
-				// Add tool result
-				messages = append(messages, ai.ChatMessage{
-					Role:       ai.RoleTool,
-					Content:    modelToolResult(ctx, functionName, result, denial != nil),
-					ToolCallID: toolCall.ID,
-					Name:       functionName,
+				executedTurn = append(executedTurn, executedToolTurn{
+					call:   toolCall,
+					result: modelToolResult(ctx, functionName, result, denial != nil),
 				})
 
 				toolCallsUsed++
 				usedTools = append(usedTools, functionName)
 				toolResults = append(toolResults, result)
+			}
+
+			if len(executedTurn) > 0 {
+				toolCalls := make([]ai.ToolCall, len(executedTurn))
+				for i, item := range executedTurn {
+					toolCalls[i] = item.call
+				}
+				messages = append(messages, ai.ChatMessage{
+					Role:      ai.RoleAssistant,
+					Content:   message.Content,
+					ToolCalls: toolCalls,
+				})
+				for _, item := range executedTurn {
+					name := item.call.Function.Name
+					messages = append(messages, ai.ChatMessage{
+						Role:       ai.RoleTool,
+						Content:    item.result,
+						ToolCallID: item.call.ID,
+						Name:       name,
+					})
+				}
+			}
+
+			if budgetStopped {
+				break iterationLoop
 			}
 
 			// Continue the loop to get the final response

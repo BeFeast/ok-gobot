@@ -13,6 +13,7 @@ import (
 	"ok-gobot/internal/ai"
 	"ok-gobot/internal/delegation"
 	"ok-gobot/internal/tools"
+	"ok-gobot/internal/untrusted"
 )
 
 // mockAIClient simulates an AI that returns tool calls
@@ -295,6 +296,202 @@ func TestToolCallingAgent_BrowserClickBySnapshotRef(t *testing.T) {
 	want := []string{"click", "snap-123", "r7"}
 	if !reflect.DeepEqual(browserTool.allArgs, want) {
 		t.Fatalf("browser args = %v, want %v", browserTool.allArgs, want)
+	}
+}
+
+type multiToolTurnHistoryClient struct {
+	callCount    int
+	nextMessages []ai.ChatMessage
+}
+
+func (c *multiToolTurnHistoryClient) Complete(_ context.Context, _ []ai.Message) (string, error) {
+	return "", nil
+}
+
+func (c *multiToolTurnHistoryClient) CompleteWithTools(_ context.Context, messages []ai.ChatMessage, _ []ai.ToolDefinition) (*ai.ChatCompletionResponse, error) {
+	c.callCount++
+	if c.callCount > 1 {
+		c.nextMessages = append([]ai.ChatMessage(nil), messages...)
+		return &ai.ChatCompletionResponse{
+			Choices: []struct {
+				Index        int            `json:"index"`
+				Message      ai.ChatMessage `json:"message"`
+				FinishReason string         `json:"finish_reason"`
+			}{{
+				Message:      ai.ChatMessage{Role: ai.RoleAssistant, Content: "both fetches are summarized"},
+				FinishReason: "stop",
+			}},
+		}, nil
+	}
+
+	return &ai.ChatCompletionResponse{
+		Choices: []struct {
+			Index        int            `json:"index"`
+			Message      ai.ChatMessage `json:"message"`
+			FinishReason string         `json:"finish_reason"`
+		}{{
+			Message: ai.ChatMessage{
+				Role:    ai.RoleAssistant,
+				Content: "I'll fetch both URLs for you.",
+				ToolCalls: []ai.ToolCall{
+					{
+						ID:   "call_a",
+						Type: "function",
+						Function: ai.FunctionCall{
+							Name:      "web_fetch",
+							Arguments: `{"input":"first"}`,
+						},
+					},
+					{
+						ID:   "call_b",
+						Type: "function",
+						Function: ai.FunctionCall{
+							Name:      "tool_two",
+							Arguments: `{"input":"second"}`,
+						},
+					},
+				},
+			},
+			FinishReason: "tool_calls",
+		}},
+	}, nil
+}
+
+func TestToolCallingAgent_PreservesMultiToolTurnWithContentInHistory(t *testing.T) {
+	registry := tools.NewRegistry()
+	registry.Register(&mockTool{name: "web_fetch", desc: "first tool", output: "Sample page"})
+	registry.Register(&mockTool{name: "tool_two", desc: "second tool"})
+
+	client := &multiToolTurnHistoryClient{}
+	agent := NewToolCallingAgent(client, registry, &Personality{
+		Files: map[string]string{"IDENTITY.md": "Test Bot"},
+	})
+
+	ctx := untrusted.WithRun(t.Context())
+	agent.SetToolEventCallback(func(event ToolEvent) {
+		if event.Type == ToolEventStarted && event.ToolName == "tool_two" && !untrusted.Seen(ctx) {
+			t.Error("first tool result must mark the run before the second tool starts")
+		}
+	})
+	resp, err := agent.ProcessRequest(ctx, "fetch two pages", "")
+	if err != nil {
+		t.Fatalf("ProcessRequest failed: %v", err)
+	}
+	if resp.Message != "both fetches are summarized" {
+		t.Fatalf("unexpected final message: %q", resp.Message)
+	}
+
+	wantAssistantIdx := -1
+	for i, msg := range client.nextMessages {
+		if msg.Role == ai.RoleAssistant && len(msg.ToolCalls) == 2 {
+			wantAssistantIdx = i
+			if msg.Content != "I'll fetch both URLs for you." {
+				t.Fatalf("assistant content = %q, want preserved commentary", msg.Content)
+			}
+			if msg.ToolCalls[0].ID != "call_a" || msg.ToolCalls[1].ID != "call_b" {
+				t.Fatalf("unexpected tool call ids: %+v", msg.ToolCalls)
+			}
+			break
+		}
+	}
+	if wantAssistantIdx < 0 {
+		t.Fatalf("no single assistant message with two tool calls in follow-up history: %+v", client.nextMessages)
+	}
+
+	if wantAssistantIdx+2 >= len(client.nextMessages) {
+		t.Fatalf("expected tool results after assistant turn, got %d messages from index %d", len(client.nextMessages)-wantAssistantIdx, wantAssistantIdx)
+	}
+	if client.nextMessages[wantAssistantIdx+1].Role != ai.RoleTool || client.nextMessages[wantAssistantIdx+1].ToolCallID != "call_a" {
+		t.Fatalf("first tool result missing or mis-paired: %+v", client.nextMessages[wantAssistantIdx+1])
+	}
+	if client.nextMessages[wantAssistantIdx+2].Role != ai.RoleTool || client.nextMessages[wantAssistantIdx+2].ToolCallID != "call_b" {
+		t.Fatalf("second tool result missing or mis-paired: %+v", client.nextMessages[wantAssistantIdx+2])
+	}
+	assistantToolTurns := 0
+	for _, msg := range client.nextMessages {
+		if msg.Role == ai.RoleAssistant && len(msg.ToolCalls) > 0 {
+			assistantToolTurns++
+		}
+	}
+	if assistantToolTurns != 1 {
+		t.Fatalf("expected exactly one assistant tool-call turn in follow-up history, got %d", assistantToolTurns)
+	}
+}
+
+type multiToolTurnStreamingClient struct {
+	callCount    int
+	nextMessages []ai.ChatMessage
+}
+
+func (c *multiToolTurnStreamingClient) Complete(_ context.Context, _ []ai.Message) (string, error) {
+	return "", nil
+}
+
+func (c *multiToolTurnStreamingClient) CompleteWithTools(context.Context, []ai.ChatMessage, []ai.ToolDefinition) (*ai.ChatCompletionResponse, error) {
+	return nil, errors.New("streaming client should not use buffered CompleteWithTools")
+}
+
+func (c *multiToolTurnStreamingClient) CompleteStream(context.Context, []ai.Message) <-chan ai.StreamChunk {
+	ch := make(chan ai.StreamChunk)
+	close(ch)
+	return ch
+}
+
+func (c *multiToolTurnStreamingClient) CompleteStreamWithTools(_ context.Context, messages []ai.ChatMessage, _ []ai.ToolDefinition) <-chan ai.StreamChunk {
+	c.callCount++
+	ch := make(chan ai.StreamChunk, 4)
+	if c.callCount > 1 {
+		c.nextMessages = append([]ai.ChatMessage(nil), messages...)
+		ch <- ai.StreamChunk{Content: "both fetches are summarized"}
+		ch <- ai.StreamChunk{Done: true}
+		close(ch)
+		return ch
+	}
+
+	toolCalls := []ai.ToolCall{
+		{ID: "call_a", Type: "function", Function: ai.FunctionCall{Name: "tool_one", Arguments: `{"input":"first"}`}},
+		{ID: "call_b", Type: "function", Function: ai.FunctionCall{Name: "tool_two", Arguments: `{"input":"second"}`}},
+	}
+	ch <- ai.StreamChunk{Content: "I'll fetch both URLs for you."}
+	ch <- ai.StreamChunk{ToolCalls: toolCalls, Done: true}
+	close(ch)
+	return ch
+}
+
+func TestToolCallingAgent_PreservesMultiToolTurnWithContentInStreamingHistory(t *testing.T) {
+	registry := tools.NewRegistry()
+	registry.Register(&mockTool{name: "tool_one", desc: "first tool"})
+	registry.Register(&mockTool{name: "tool_two", desc: "second tool"})
+
+	client := &multiToolTurnStreamingClient{}
+	agent := NewToolCallingAgent(client, registry, &Personality{
+		Files: map[string]string{"IDENTITY.md": "Test Bot"},
+	})
+	agent.SetDeltaCallback(func(string) {})
+
+	resp, err := agent.ProcessRequest(context.Background(), "fetch two pages", "")
+	if err != nil {
+		t.Fatalf("ProcessRequest failed: %v", err)
+	}
+	if resp.Message != "both fetches are summarized" {
+		t.Fatalf("unexpected final message: %q", resp.Message)
+	}
+
+	wantAssistantIdx := -1
+	for i, msg := range client.nextMessages {
+		if msg.Role == ai.RoleAssistant && len(msg.ToolCalls) == 2 {
+			wantAssistantIdx = i
+			if msg.Content != "I'll fetch both URLs for you." {
+				t.Fatalf("assistant content = %q, want preserved commentary", msg.Content)
+			}
+			break
+		}
+	}
+	if wantAssistantIdx < 0 {
+		t.Fatalf("no single assistant message with two tool calls in streaming follow-up history: %+v", client.nextMessages)
+	}
+	if client.nextMessages[wantAssistantIdx+1].ToolCallID != "call_a" || client.nextMessages[wantAssistantIdx+2].ToolCallID != "call_b" {
+		t.Fatalf("tool results mis-paired after streaming turn: %+v", client.nextMessages[wantAssistantIdx:])
 	}
 }
 
