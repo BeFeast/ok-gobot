@@ -2,6 +2,7 @@ package tools
 
 import (
 	"context"
+	"errors"
 	"sync"
 
 	"ok-gobot/internal/logger"
@@ -70,7 +71,9 @@ func (c *webFetchRunCache) fetch(ctx context.Context, key webFetchCacheKey, fetc
 		c.mu.Unlock()
 
 		entry.result, entry.err = fetch()
-		entry.interrupted = entry.err != nil && ctx.Err() != nil
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			entry.interrupted = errors.Is(entry.err, ctxErr)
+		}
 
 		c.mu.Lock()
 		if entry.err != nil {
