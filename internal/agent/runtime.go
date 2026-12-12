@@ -17,6 +17,7 @@ import (
 	"ok-gobot/internal/delegation"
 	"ok-gobot/internal/memory"
 	"ok-gobot/internal/tools"
+	"ok-gobot/internal/untrusted"
 )
 
 // SessionKey is the canonical identifier for a chat session.
@@ -124,12 +125,17 @@ type runUntrustedApproval struct {
 	confirm func(context.Context, string) (bool, error)
 }
 
+// ErrRunSuperseded identifies a run interrupted by a newer turn.
+var ErrRunSuperseded = fmt.Errorf("run superseded by a newer turn: %w", context.Canceled)
+
 // runSlot holds the state of a single active run.
 // Using a pointer allows safe identity comparison when cleaning up.
 type runSlot struct {
-	cancel   context.CancelFunc
-	chatID   int64
-	detached bool
+	cancel    context.CancelFunc
+	supersede context.CancelFunc
+	toolNotes []string // guarded by RuntimeHub.mu
+	chatID    int64
+	detached  bool
 }
 
 // RuntimeHub manages concurrent agent runs keyed by canonical session.
@@ -147,7 +153,7 @@ type TaskObserver interface {
 type RuntimeHub struct {
 	mu          sync.Mutex
 	active      map[SessionKey]*runSlot
-	resolving   map[*runSlot]struct{}
+	interrupted map[SessionKey][]string
 	background  map[SessionKey]map[*runSlot]struct{}
 	resolver    *RunResolver
 	observer    TaskObserver // optional: called after each run completes
@@ -168,7 +174,7 @@ func NewRuntimeHubWithTimeout(resolver *RunResolver, turnTimeout time.Duration) 
 	}
 	return &RuntimeHub{
 		active:      make(map[SessionKey]*runSlot),
-		resolving:   make(map[*runSlot]struct{}),
+		interrupted: make(map[SessionKey][]string),
 		background:  make(map[SessionKey]map[*runSlot]struct{}),
 		resolver:    resolver,
 		turnTimeout: turnTimeout,
@@ -206,7 +212,12 @@ func (h *RuntimeHub) Submit(req RunRequest) <-chan RunEvent {
 	if job != nil {
 		timeout = job.MaxDuration
 	}
-	ctx, cancel := context.WithTimeout(req.Context, timeout)
+	runCtx, cancelRun := context.WithCancelCause(req.Context)
+	ctx, cancelTimeout := context.WithTimeout(runCtx, timeout)
+	cancel := func() {
+		cancelRun(nil)
+		cancelTimeout()
+	}
 	ctx = WithExecAllowed(ctx, req.ExecAllowed)
 	ctx = tools.WithUntrustedApprovalMode(ctx, h.resolver.DisableUntrustedApproval)
 	if newApproval := h.resolver.NewUntrustedApproval; newApproval != nil && !h.resolver.DisableUntrustedApproval {
@@ -226,13 +237,16 @@ func (h *RuntimeHub) Submit(req RunRequest) <-chan RunEvent {
 			return approved, err
 		})
 	}
-	slot := &runSlot{cancel: cancel, chatID: req.ChatID, detached: req.Detached}
-	if req.Detached {
-		h.register(ctx, req.SessionKey, slot)
-	} else {
-		h.mu.Lock()
-		h.resolving[slot] = struct{}{}
-		h.mu.Unlock()
+	slot := &runSlot{
+		cancel: cancel, chatID: req.ChatID, detached: req.Detached,
+		supersede: func() { cancelRun(ErrRunSuperseded) },
+	}
+	carry, err := h.register(ctx, req.SessionKey, slot)
+	if err != nil {
+		cancel()
+		events <- RunEvent{Type: RunEventError, Err: err}
+		close(events)
+		return events
 	}
 
 	overrides := req.Overrides
@@ -263,11 +277,10 @@ func (h *RuntimeHub) Submit(req RunRequest) <-chan RunEvent {
 		recallCtx = &memoryScope
 	}
 	components, err := h.resolver.resolve(ctx, req.ChatID, overrides, job, recallCtx, req.ExecAllowed, req.IsSubagent)
-	if ctx.Err() != nil {
-		err = ctx.Err()
-	}
-	if err != nil {
-		h.finish(req.SessionKey, slot)
+	if err != nil || ctx.Err() != nil {
+		if cause := h.finish(ctx, req.SessionKey, slot); cause != nil {
+			err = cause
+		}
 		events <- RunEvent{Type: RunEventError, Err: err}
 		close(events)
 		return events
@@ -313,12 +326,9 @@ func (h *RuntimeHub) Submit(req RunRequest) <-chan RunEvent {
 		content = job.ContractPrompt(req.Content)
 	}
 
-	if !req.Detached {
-		if err := h.register(ctx, req.SessionKey, slot); err != nil {
-			h.finish(req.SessionKey, slot)
-			events <- RunEvent{Type: RunEventError, Err: err}
-			close(events)
-			return events
+	if !req.Detached && !req.IsSubagent && job == nil {
+		components.Agent.onToolCompleted = func(name, output string) {
+			h.recordCompletedTool(ctx, slot, name, output)
 		}
 	}
 
@@ -335,25 +345,25 @@ func (h *RuntimeHub) Submit(req RunRequest) <-chan RunEvent {
 
 	go func() {
 		startTime := time.Now()
-		defer func() {
-			h.finish(req.SessionKey, slot)
-			close(events)
-		}()
+		defer close(events)
 
 		// Inject pre-user system notes (e.g. Active Memory recall block) at the
 		// tail of history. Trimming protects the recent-tail window so these
 		// stay visible to the model alongside the user message.
 		history := req.History
-		if len(req.PreUserSystemNotes) > 0 {
-			extended := make([]ai.ChatMessage, 0, len(req.History)+len(req.PreUserSystemNotes))
-			extended = append(extended, req.History...)
-			for _, note := range req.PreUserSystemNotes {
-				if note == "" {
-					continue
-				}
-				extended = append(extended, ai.ChatMessage{Role: ai.RoleSystem, Content: note})
+		if len(req.PreUserSystemNotes) > 0 || carry != "" {
+			history = append([]ai.ChatMessage(nil), req.History...)
+			if len(history) == 0 && req.Session != "" {
+				history = append(history, ai.ChatMessage{Role: ai.RoleAssistant, Content: req.Session})
 			}
-			history = extended
+			for _, note := range req.PreUserSystemNotes {
+				if note != "" {
+					history = append(history, ai.ChatMessage{Role: ai.RoleSystem, Content: note})
+				}
+			}
+			if carry != "" {
+				history = append(history, ai.ChatMessage{Role: ai.RoleUser, Content: carry})
+			}
 		}
 
 		if components.BackendHealth.Identity.Model != "" {
@@ -362,8 +372,11 @@ func (h *RuntimeHub) Submit(req RunRequest) <-chan RunEvent {
 			log.Printf("[hub] starting run for session %s (agent: %s)", req.SessionKey, profileName)
 		}
 		result, err := components.Agent.ProcessRequestWithContent(ctx, content, req.UserContent, req.Session, history)
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			err = ctx.Err()
+		if cause := h.finish(ctx, req.SessionKey, slot); cause != nil {
+			err = cause
+			if errors.Is(cause, context.Canceled) {
+				result = nil
+			}
 		}
 
 		// Notify the task observer (evolution metrics collection).
@@ -383,7 +396,7 @@ func (h *RuntimeHub) Submit(req RunRequest) <-chan RunEvent {
 		}
 
 		if err != nil {
-			if ctx.Err() != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				log.Printf("[hub] run for session %s was cancelled", req.SessionKey)
 			} else {
 				log.Printf("[hub] run for session %s failed: %v", req.SessionKey, err)
@@ -399,29 +412,49 @@ func (h *RuntimeHub) Submit(req RunRequest) <-chan RunEvent {
 	return events
 }
 
-func (h *RuntimeHub) register(ctx context.Context, key SessionKey, slot *runSlot) error {
+func (h *RuntimeHub) register(ctx context.Context, key SessionKey, slot *runSlot) (string, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	delete(h.resolving, slot)
-	if err := ctx.Err(); err != nil {
-		return err
+	if err := context.Cause(ctx); err != nil {
+		return "", err
 	}
-	if existing := h.active[key]; existing != nil {
-		log.Printf("[hub] cancelling existing run for session %s", key)
-		existing.cancel()
-	}
+	h.interruptLocked(key)
 	h.active[key] = slot
-	return nil
+	if slot.detached {
+		return "", nil
+	}
+	slot.toolNotes = h.interrupted[key]
+	delete(h.interrupted, key)
+	if len(slot.toolNotes) == 0 {
+		return "", nil
+	}
+	return untrusted.Wrap("completed tool calls from the interrupted turn", strings.Join(slot.toolNotes, "\n\n")), nil
 }
 
-func (h *RuntimeHub) finish(key SessionKey, slot *runSlot) {
+func (h *RuntimeHub) finish(ctx context.Context, key SessionKey, slot *runSlot) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	delete(h.resolving, slot)
 	if h.active[key] == slot {
 		delete(h.active, key)
 	}
+	cause := context.Cause(ctx)
 	slot.cancel()
+	return cause
+}
+
+func (h *RuntimeHub) recordCompletedTool(ctx context.Context, slot *runSlot, name, output string) {
+	note := name + ": " + truncateToolSummary([]string{output}, 1000)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if ctx.Err() != nil {
+		return
+	}
+	const maxNotes = 8
+	if len(slot.toolNotes) == maxNotes {
+		copy(slot.toolNotes, slot.toolNotes[1:])
+		slot.toolNotes = slot.toolNotes[:maxNotes-1]
+	}
+	slot.toolNotes = append(slot.toolNotes, note)
 }
 
 func (h *RuntimeHub) runStartInfo(req RunRequest, components *RunComponents, profileName string) RunStartInfo {
@@ -513,17 +546,22 @@ func (h *RuntimeHub) trackBackgroundTool(runCtx context.Context, req RunRequest,
 	return true
 }
 
-// CancelActiveRun interrupts the foreground run and leaves handed-off tools running.
+// CancelActiveRun interrupts the foreground run for a newer turn and preserves
+// completed tool results for that turn. Handed-off tools continue separately.
 func (h *RuntimeHub) CancelActiveRun(key SessionKey) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.cancelActiveRunLocked(key)
+	h.interruptLocked(key)
 }
 
-func (h *RuntimeHub) cancelActiveRunLocked(key SessionKey) {
-	if slot, ok := h.active[key]; ok {
-		log.Printf("[hub] cancelling run for session %s", key)
-		slot.cancel()
+func (h *RuntimeHub) interruptLocked(key SessionKey) {
+	if slot := h.active[key]; slot != nil {
+		log.Printf("[hub] superseding run for session %s", key)
+		slot.supersede()
+		if len(slot.toolNotes) > 0 {
+			h.interrupted[key] = slot.toolNotes
+			slot.toolNotes = nil
+		}
 	}
 }
 
@@ -531,7 +569,11 @@ func (h *RuntimeHub) cancelActiveRunLocked(key SessionKey) {
 func (h *RuntimeHub) Cancel(key SessionKey) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.cancelActiveRunLocked(key)
+	delete(h.interrupted, key)
+	if slot := h.active[key]; slot != nil {
+		slot.toolNotes = nil
+		slot.cancel()
+	}
 	for slot := range h.background[key] {
 		slot.cancel()
 	}
@@ -541,11 +583,9 @@ func (h *RuntimeHub) Cancel(key SessionKey) {
 func (h *RuntimeHub) CancelAll() (runs, backgroundTools int) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	for key := range h.active {
-		h.cancelActiveRunLocked(key)
-		runs++
-	}
-	for slot := range h.resolving {
+	clear(h.interrupted)
+	for _, slot := range h.active {
+		slot.toolNotes = nil
 		slot.cancel()
 		runs++
 	}
@@ -563,9 +603,11 @@ func (h *RuntimeHub) CancelChat(key SessionKey, chatID int64) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	stopped := false
+	delete(h.interrupted, key)
 	for activeKey, slot := range h.active {
 		if activeKey == key || (slot.detached && slot.chatID == chatID) {
 			log.Printf("[hub] cancelling run for session %s", activeKey)
+			slot.toolNotes = nil
 			slot.cancel()
 			stopped = true
 		}

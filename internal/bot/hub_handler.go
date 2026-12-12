@@ -322,7 +322,11 @@ func (b *Bot) processViaHubWithContent(
 			timedOut := errors.Is(ev.Err, context.DeadlineExceeded)
 			if !timedOut && (ctx.Err() != nil || errors.Is(ev.Err, context.Canceled)) {
 				if ackHandle != nil {
-					b.updateAckStatus(ackHandle, jobStatusCancelled, stoppedBeforeDoneDetail)
+					detail := stoppedBeforeDoneDetail
+					if errors.Is(ev.Err, agent.ErrRunSuperseded) {
+						detail = interruptedDetail
+					}
+					b.updateAckStatus(ackHandle, jobStatusCancelled, detail)
 				}
 				if b.controlHub != nil {
 					b.controlHub.Emit(control.EvtRunFailed, control.RunEventPayload{
