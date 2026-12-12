@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -105,10 +106,6 @@ func TestObsidianExecuteJSON(t *testing.T) {
 		t.Fatalf("search via aliases: %v", err)
 	}
 
-	// missing operation → actionable error, not usage soup
-	if _, err := o.ExecuteJSON(ctx, map[string]string{"path": "x.md"}); err == nil {
-		t.Error("expected error without operation")
-	}
 }
 
 func TestObsidianWriteRefusesNewTopLevelFolderInFixedLayoutVault(t *testing.T) {
@@ -178,5 +175,160 @@ func TestObsidianReadOnlyRefusesWrites(t *testing.T) {
 	}
 	if !strings.Contains(o.Description(), "read-only") {
 		t.Errorf("description does not say read-only: %q", o.Description())
+	}
+}
+
+func TestObsidianSchema(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		readOnly bool
+		ops      []string
+	}{
+		{name: "read-write", ops: []string{"read", "write", "list", "search"}},
+		{name: "read-only", readOnly: true, ops: []string{"read", "list", "search"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			tool := &ObsidianTool{ReadOnly: tt.readOnly}
+			schema := tool.GetSchema()
+			if schema["type"] != "object" {
+				t.Fatalf("schema type = %v, want object", schema["type"])
+			}
+			if required := schema["required"].([]string); !slices.Equal(required, []string{"operation"}) {
+				t.Errorf("required = %v, want [operation]", required)
+			}
+			props := schema["properties"].(map[string]interface{})
+			op := props["operation"].(map[string]interface{})
+			if enum := op["enum"].([]string); op["type"] != "string" || !slices.Equal(enum, tt.ops) {
+				t.Errorf("operation = %v, want string enum %v", op, tt.ops)
+			}
+
+			path := props["path"].(map[string]interface{})
+			desc := path["description"].(string)
+			if path["type"] != "string" || !strings.Contains(desc, "required for read") ||
+				!strings.Contains(desc, "Optional directory path for list") || !strings.Contains(desc, "lists the vault root") ||
+				strings.Contains(desc, "and write") == tt.readOnly {
+				t.Errorf("path = %v, want note requirements and list root default", path)
+			}
+
+			if tt.readOnly {
+				if _, ok := props["content"]; ok {
+					t.Errorf("read-only schema offers content: %v", props["content"])
+				}
+			} else {
+				content := props["content"].(map[string]interface{})
+				if content["type"] != "string" || !strings.Contains(content["description"].(string), "required for write") {
+					t.Errorf("content = %v, want string required for write", content)
+				}
+			}
+
+			term := props["term"].(map[string]interface{})
+			if term["type"] != "string" || !strings.Contains(term["description"].(string), "required for search") {
+				t.Errorf("term = %v, want string required for search", term)
+			}
+			limit := props["limit"].(map[string]interface{})
+			if limit["type"] != "integer" || limit["minimum"] != 1 || limit["default"] != DefaultVaultSearchLimit ||
+				!strings.Contains(limit["description"].(string), "Optional") {
+				t.Errorf("limit = %v, want an optional positive integer with a default", limit)
+			}
+		})
+	}
+}
+
+func TestObsidianListDefaultsToVaultRoot(t *testing.T) {
+	vault := t.TempDir()
+	tool := NewObsidianTool(vault)
+	for _, path := range []string{"root.md", "notes/nested.md", "settings.yaml"} {
+		if err := tool.WriteNote(path, "sample content"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ctx := context.Background()
+	const wantRoot = "Notes in vault root:\n\n📁 notes/\n📝 root\n"
+	for _, tt := range []struct {
+		name   string
+		args   []string
+		params map[string]string
+		want   string
+	}{
+		{"omitted path", []string{"list"}, map[string]string{"operation": "list"}, wantRoot},
+		{"empty path", []string{"list", ""}, map[string]string{"operation": "list", "path": ""}, wantRoot},
+		{"blank path", []string{"list", " \t"}, map[string]string{"operation": "list", "path": " \t"}, wantRoot},
+		{"explicit root", []string{"list", "."}, map[string]string{"operation": "list", "path": "."}, wantRoot},
+		{"subdirectory", []string{"list", "notes"}, map[string]string{"operation": "list", "path": "notes"}, "Notes in notes:\n\n📝 nested\n"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := tool.Execute(ctx, tt.args...)
+			if err != nil || got != tt.want {
+				t.Errorf("Execute = %q, %v, want %q", got, err, tt.want)
+			}
+			got, err = tool.ExecuteJSON(ctx, tt.params)
+			if err != nil || got != tt.want {
+				t.Errorf("ExecuteJSON = %q, %v, want %q", got, err, tt.want)
+			}
+		})
+	}
+}
+
+func TestObsidianArgumentErrors(t *testing.T) {
+	tool := NewObsidianTool(t.TempDir())
+	ctx := context.Background()
+
+	const (
+		operationRequired = "obsidian: 'operation' is required; choose read, write, list, search"
+		readPathRequired  = "obsidian read: 'path' is required; provide a vault-relative note path"
+		writePathRequired = "obsidian write: 'path' is required; provide a vault-relative note path"
+		contentRequired   = "obsidian write: 'content' is required; provide the full note text"
+		termRequired      = "obsidian search: 'term' is required; provide a non-empty search query"
+	)
+
+	for _, tt := range []struct {
+		name   string
+		args   []string
+		params map[string]string
+		want   string
+	}{
+		{"missing operation", nil, nil, operationRequired},
+		{"blank operation", []string{"  "}, map[string]string{"operation": "  "}, operationRequired},
+		{"unknown operation", []string{"delete"}, map[string]string{"command": "delete"}, `obsidian: unknown operation "delete"; choose read, write, list, search`},
+		{"missing read path", []string{"read"}, map[string]string{"operation": "read"}, readPathRequired},
+		{"empty read path", []string{"read", ""}, map[string]string{"operation": "read", "path": ""}, readPathRequired},
+		{"missing write path", []string{"write"}, map[string]string{"operation": "write"}, writePathRequired},
+		{"blank write path", []string{"write", " ", "text"}, map[string]string{"operation": "write", "path": " ", "content": "text"}, writePathRequired},
+		{"missing write content", []string{"write", "note.md"}, map[string]string{"operation": "write", "path": "note.md"}, contentRequired},
+		{"blank write content", []string{"write", "note.md", " \n"}, map[string]string{"operation": "write", "path": "note.md", "content": " \n"}, contentRequired},
+		{"missing search term", []string{"search"}, map[string]string{"operation": "search"}, termRequired},
+		{"blank search term", []string{"search", " \t"}, map[string]string{"operation": "search", "query": " \t"}, termRequired},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if _, err := tool.Execute(ctx, tt.args...); err == nil || err.Error() != tt.want {
+				t.Errorf("Execute error = %v, want %q", err, tt.want)
+			}
+			if _, err := tool.ExecuteJSON(ctx, tt.params); err == nil || err.Error() != tt.want {
+				t.Errorf("ExecuteJSON error = %v, want %q", err, tt.want)
+			}
+		})
+	}
+
+	if _, err := tool.Execute(ctx, "search", "one", "two"); err == nil || err.Error() != "obsidian search: pass 'term' as a single argument" {
+		t.Errorf("extra positional argument error = %v", err)
+	}
+	for _, limit := range []string{"many", "1.5", "0", "-1"} {
+		_, err := tool.ExecuteJSON(ctx, map[string]string{"operation": "search", "term": "example", "limit": limit})
+		if err == nil || !strings.Contains(err.Error(), "invalid 'limit'") || !strings.Contains(err.Error(), "positive integer") {
+			t.Errorf("limit %q error = %v, want positive integer guidance", limit, err)
+		}
+	}
+	if _, err := tool.ExecuteJSON(ctx, map[string]string{"operation": "list", "folder": "notes"}); err == nil ||
+		err.Error() != `obsidian list: unknown argument "folder"; use operation, path, term, limit, content` {
+		t.Errorf("unknown argument error = %v", err)
+	}
+
+	tool.ReadOnly = true
+	if _, err := tool.Execute(ctx, "delete"); err == nil || err.Error() != `obsidian: unknown operation "delete"; choose read, list, search` {
+		t.Errorf("read-only unknown operation error = %v", err)
+	}
+	if _, err := tool.Execute(ctx, "write"); !errors.Is(err, ErrObsidianReadOnly) {
+		t.Errorf("read-only incomplete write error = %v, want ErrObsidianReadOnly", err)
 	}
 }
