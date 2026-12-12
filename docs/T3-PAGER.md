@@ -42,7 +42,6 @@ owner's answers back.
     owner decides or physically does in plain words, never the agent's mechanical step (no
     commands, labels or approval tokens). A decision gets its real options as buttons, a
     physical step «Готово»; a press is relayed into the thread and the agent acts on it.
-    `thread_link` adds a link; leave it empty unless the link is known to open for the owner.
   - **Noise budget**: at most one ask or stall page per thread per hour and
     `watchdog_max_per_day` overall; the rest is held for the daily summary.
     `watchdog_only` limits the watchdog to listed threads for a test setup. A text reply to the page goes into the thread. The
@@ -92,7 +91,7 @@ curl -fsS -X POST "$PAGER_URL/t3pager/notify" \
 | `thread_id` | The agent's T3 thread (T3 exports it as `T3CODE_THREAD_ID`). |
 | `level` | `showstopper`, `milestone` or `artifact`. |
 | `text` | Message text (plain text; longer than 2500 characters is cut). The shown text is exactly what an action relays. |
-| `link` | Optional URL shown under the text. |
+| `link` | Optional URL shown under the text. When omitted, the pager uses the configured thread link. |
 | `actions` | Optional button labels (up to 4, 32 characters each). |
 | `key` | Optional idempotency key: a repeated key for the same thread is not sent again. |
 
@@ -113,3 +112,10 @@ The response is `{"id": N, "status": "sent" | "queued" | "held" | "duplicate"}`.
 See `t3_pager` in `config.example.yaml` and `docs/ARCHITECTURE.md`. The T3 token needs
 orchestration read access and permission to dispatch commands. State lives in the bot database
 (`t3pager_*` tables), so a restart neither loses nor repeats pages.
+
+Set `thread_link` to an HTTPS template such as
+`https://app.t3.codes/threads/<environment-id>/{thread}` to add a link to pending request cards
+(including user-only notices), watchdog pages, and external pages without an explicit URL.
+Use the owner's environment ID and leave `{thread}` as the placeholder for the percent-encoded
+thread ID. The empty default disables generated links. Generated URLs longer than 500 bytes
+are omitted.

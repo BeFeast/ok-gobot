@@ -114,6 +114,8 @@ func (f *fakeTG) Edit(_ int64, id int, text string, rows [][]Button) error {
 
 const owner = int64(4242)
 
+const threadLinkTemplate = "https://app.t3.codes/threads/example/{thread}"
+
 type harness struct {
 	svc   *Service
 	t3    *fakeT3
@@ -203,7 +205,8 @@ func TestQuestionPagedAfterDelayAndAnsweredByButton(t *testing.T) {
 		t.Fatalf("want one card, got %d", len(h.tg.sent))
 	}
 	card := h.tg.sent[0]
-	if !strings.Contains(card.Text, "Proj · Okilum manager") || !strings.Contains(card.Text, "Q Which??") || len(card.Rows) != 2 {
+	if !strings.Contains(card.Text, "Proj · Okilum manager") || !strings.Contains(card.Text, "Q Which??") ||
+		strings.Contains(card.Text, "<a ") || len(card.Rows) != 2 {
 		t.Fatalf("card: %q rows=%d", card.Text, len(card.Rows))
 	}
 	h.advance(time.Minute)
@@ -321,13 +324,19 @@ func TestShowstopperPageWatchesThread(t *testing.T) {
 
 func TestMultiSelectAndMultiQuestion(t *testing.T) {
 	h := newHarness(t)
+	h.svc.cfg.ThreadLink = threadLinkTemplate
+	const threadID = "mcp:rot:sample"
+	const link = `href="https://app.t3.codes/threads/example/mcp%3Arot%3Asample"`
 	h.t3.details["r1"] = live(question("first", true, "A", "B", "C"), question("second", false, "X", "Y"))
-	h.snapshot(thread("assistant", "Ассистент", pending("r1", h.now)))
+	h.snapshot(thread(threadID, "Example manager", pending("r1", h.now)))
 	h.advance(4 * time.Minute)
 	if len(h.tg.sent) != 2 {
 		t.Fatalf("want two cards, got %d", len(h.tg.sent))
 	}
 	first, second := h.tg.sent[0], h.tg.sent[1]
+	if !strings.Contains(first.Text, link) || !strings.Contains(second.Text, link) {
+		t.Fatalf("open cards lack thread links: %+v", h.tg.sent)
+	}
 	if len(first.Rows) != 4 || first.Rows[3][0].Text != "Готово" {
 		t.Fatalf("multi rows %+v", first.Rows)
 	}
@@ -336,7 +345,8 @@ func TestMultiSelectAndMultiQuestion(t *testing.T) {
 	}
 	h.press(first.Rows[2][0].Args)
 	h.press(first.Rows[0][0].Args)
-	if e := h.tg.edits[first.ID]; !strings.HasPrefix(e.Rows[0][0].Text, "☑️") || !strings.HasPrefix(e.Rows[1][0].Text, "⬜") {
+	if e := h.tg.edits[first.ID]; !strings.Contains(e.Text, link) ||
+		!strings.HasPrefix(e.Rows[0][0].Text, "☑️") || !strings.HasPrefix(e.Rows[1][0].Text, "⬜") {
 		t.Fatalf("toggle view %+v", e.Rows)
 	}
 	if msg := h.press(first.Rows[3][0].Args); !strings.Contains(msg, "Осталось вопросов: 1") {
@@ -352,6 +362,9 @@ func TestMultiSelectAndMultiQuestion(t *testing.T) {
 	want := map[string]any{"first": []string{"A", "C"}, "second": "своё"}
 	if !reflect.DeepEqual(h.t3.responds[0]["answers"], want) {
 		t.Fatalf("answers %#v", h.t3.responds[0]["answers"])
+	}
+	if strings.Contains(h.tg.edits[first.ID].Text, link) || strings.Contains(h.tg.edits[second.ID].Text, link) {
+		t.Fatal("closed cards still show open-request links")
 	}
 }
 
@@ -452,12 +465,18 @@ func TestCapabilities(t *testing.T) {
 
 func TestUserOnlyNotice(t *testing.T) {
 	h := newHarness(t)
+	h.svc.cfg.ThreadLink = threadLinkTemplate
+	h.t3.details["r2"] = live(question("private question", false, "private option"))
 	uo := pending("r2", h.now)
 	uo.UserOnly = true
-	h.snapshot(thread("m2", "Y manager", uo))
+	h.snapshot(thread("mcp:notice", "Y manager", uo))
 	h.advance(4 * time.Minute)
 	if len(h.tg.sent) != 1 || len(h.tg.sent[0].Rows) != 0 || !strings.Contains(h.tg.sent[0].Text, "только для тебя") {
 		t.Fatalf("notice %+v", h.tg.sent)
+	}
+	if text := h.tg.sent[0].Text; !strings.Contains(text, `href="https://app.t3.codes/threads/example/mcp%3Anotice"`) ||
+		strings.Contains(text, "private question") || strings.Contains(text, "private option") {
+		t.Fatalf("notice link or private content: %q", text)
 	}
 	if handled, msg := h.svc.HandleReply(context.Background(), owner, owner, h.tg.sent[0].ID, "x"); !handled || !strings.Contains(msg, "только в T3") {
 		t.Fatalf("reply to notice %v %q", handled, msg)
@@ -476,6 +495,7 @@ func TestStrangersCannotPressOrReply(t *testing.T) {
 
 func TestMilestoneIntervalMerges(t *testing.T) {
 	h := newHarness(t)
+	h.svc.cfg.ThreadLink = threadLinkTemplate
 	h.snapshot(thread("m1", "Okilum manager", nil))
 	r1, _ := h.svc.Notify(NotifyRequest{ThreadID: "m1", Level: "milestone", Text: "build 1 ready"})
 	r2, _ := h.svc.Notify(NotifyRequest{ThreadID: "m1", Level: "milestone", Text: "tests green"})
@@ -491,6 +511,9 @@ func TestMilestoneIntervalMerges(t *testing.T) {
 	h.advance(11 * time.Minute)
 	if len(h.tg.sent) != 2 || !strings.Contains(h.tg.sent[1].Text, "• tests green") || !strings.Contains(h.tg.sent[1].Text, "• page") {
 		t.Fatalf("merged %+v", h.tg.sent)
+	}
+	if strings.Count(h.tg.sent[1].Text, `href="https://app.t3.codes/threads/example/m1"`) != 1 {
+		t.Fatalf("merged message must have one shared thread link: %q", h.tg.sent[1].Text)
 	}
 	h.advance(11 * time.Minute)
 	if len(h.tg.sent) != 2 {
@@ -643,6 +666,7 @@ func TestRestartKeepsStateAndFullSnapshotReconciles(t *testing.T) {
 
 func TestNotifyHTTP(t *testing.T) {
 	h := newHarness(t)
+	h.svc.cfg.ThreadLink = threadLinkTemplate + "?a=1&b=2"
 	srv := httptest.NewServer(h.svc.Handler("secret"))
 	defer srv.Close()
 	post := func(auth, body string) (int, map[string]any) {
@@ -665,12 +689,22 @@ func TestNotifyHTTP(t *testing.T) {
 	if code, out := post("Bearer secret", `{"thread_id":"m1","level":"nope","text":"x"}`); code != http.StatusBadRequest || !strings.Contains(out["error"].(string), "level") {
 		t.Fatalf("validation: %d %v", code, out)
 	}
-	code, out := post("Bearer secret", `{"thread_id":"m1","level":"artifact","text":"page <b>x</b>","link":"https://example.test/p"}`)
+	code, out := post("Bearer secret", `{"thread_id":"m1","level":"artifact","text":"page <b>x</b>","link":"https://example.test/p?a=1&b=2"}`)
 	if code != http.StatusOK || out["status"] != PageSent {
 		t.Fatalf("ok: %d %v", code, out)
 	}
-	if !strings.Contains(h.tg.sent[0].Text, "page &lt;b&gt;x&lt;/b&gt;") {
-		t.Fatalf("html not escaped: %q", h.tg.sent[0].Text)
+	if text := h.tg.sent[0].Text; !strings.Contains(text, "page &lt;b&gt;x&lt;/b&gt;\nhttps://example.test/p?a=1&amp;b=2") ||
+		strings.Contains(text, "<a ") {
+		t.Fatalf("explicit link: %q", text)
+	}
+	code, out = post("Bearer secret", `{"thread_id":"mcp:rot:a/b +%?&#雪!","level":"showstopper","text":"page","actions":["Continue"]}`)
+	if code != http.StatusOK || out["status"] != PageSent {
+		t.Fatalf("fallback page: %d %v", code, out)
+	}
+	p := h.tg.sent[1]
+	if !strings.Contains(p.Text, `href="https://app.t3.codes/threads/example/mcp%3Arot%3Aa%2Fb%20%2B%25%3F%26%23%E9%9B%AA!?a=1&amp;b=2"`) ||
+		len(p.Rows) != 1 || len(p.Rows[0]) != 1 || p.Rows[0][0].Text != "Continue" {
+		t.Fatalf("fallback link or action: %+v", p)
 	}
 }
 
@@ -743,6 +777,7 @@ func TestRejectedActionRetriesWithNewCommand(t *testing.T) {
 
 func TestMergedPagesAreSplitBySize(t *testing.T) {
 	h := newHarness(t)
+	h.svc.cfg.ThreadLink = threadLinkTemplate
 	h.svc.Notify(NotifyRequest{ThreadID: "m1", Level: "milestone", Text: "first"})
 	for i := 0; i < 3; i++ {
 		h.svc.Notify(NotifyRequest{ThreadID: "m1", Level: "milestone", Text: strings.Repeat("x", 2400)})
@@ -755,9 +790,26 @@ func TestMergedPagesAreSplitBySize(t *testing.T) {
 		if visibleLen(m.Text) > maxVisible {
 			t.Fatalf("message over the limit: %d", visibleLen(m.Text))
 		}
+		if !strings.Contains(m.Text, `href="https://app.t3.codes/threads/example/m1"`) {
+			t.Fatalf("message missing thread link: %q", m.Text)
+		}
 	}
 	if pages, _ := h.store.Pages(time.Time{}, PageQueued); len(pages) != 0 {
 		t.Fatalf("pages left queued: %d", len(pages))
+	}
+}
+
+func TestNotifyOmitsDisabledOrOversizedThreadLink(t *testing.T) {
+	for _, template := range []string{"", threadLinkTemplate + "?" + strings.Repeat("x", maxLinkText)} {
+		h := newHarness(t)
+		h.svc.cfg.ThreadLink = template
+		result, err := h.svc.Notify(NotifyRequest{ThreadID: "m1", Level: LevelArtifact, Text: "ready"})
+		if err != nil || result.Status != PageSent || len(h.tg.sent) != 1 {
+			t.Fatalf("delivery: %+v, %v", result, err)
+		}
+		if strings.Contains(h.tg.sent[0].Text, "<a ") {
+			t.Fatalf("unexpected link: %q", h.tg.sent[0].Text)
+		}
 	}
 }
 
@@ -810,6 +862,7 @@ func TestLostCloseIsReconciledByTick(t *testing.T) {
 
 func TestCardWithManyOptionsFits(t *testing.T) {
 	h := newHarness(t)
+	h.svc.cfg.ThreadLink = threadLinkTemplate
 	q := Question{ID: "q", Header: "H", Question: "pick"}
 	for i := 0; i < 50; i++ {
 		q.Options = append(q.Options, Option{Label: strings.Repeat("o", 98) + strconv.Itoa(i)})
@@ -817,7 +870,8 @@ func TestCardWithManyOptionsFits(t *testing.T) {
 	h.t3.details["r1"] = live(q)
 	h.snapshot(thread("assistant", "Ассистент", pending("r1", h.now)))
 	h.advance(4 * time.Minute)
-	if len(h.tg.sent) != 1 || visibleLen(h.tg.sent[0].Text) > maxVisible || len(h.tg.sent[0].Rows) != 50 || !strings.Contains(h.tg.sent[0].Text, "ещё вариантов") {
+	if len(h.tg.sent) != 1 || visibleLen(h.tg.sent[0].Text) > maxVisible || len(h.tg.sent[0].Rows) != 50 ||
+		!strings.Contains(h.tg.sent[0].Text, "ещё вариантов") || !strings.Contains(h.tg.sent[0].Text, "<a ") {
 		t.Fatalf("card %d chars, %d rows", visibleLen(h.tg.sent[0].Text), len(h.tg.sent[0].Rows))
 	}
 	h.press(h.tg.sent[0].Rows[49][0].Args)

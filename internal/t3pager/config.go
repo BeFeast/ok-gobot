@@ -99,8 +99,8 @@ type Config struct {
 	// WatchdogMaxPerDay caps ask and stall pages per 24 hours (one per thread
 	// per hour in any case); the rest waits for the daily summary. Default 6.
 	WatchdogMaxPerDay int `json:"watchdog_max_per_day" mapstructure:"watchdog_max_per_day" yaml:"watchdog_max_per_day"`
-	// ThreadLink is a URL template for links to a thread in pages; {thread}
-	// is replaced by the escaped thread ID. Empty shows no link.
+	// ThreadLink is an optional HTTPS template for request cards and pages
+	// without an explicit link; {thread} is replaced by the escaped thread ID.
 	ThreadLink string `json:"thread_link" mapstructure:"thread_link" yaml:"thread_link"`
 }
 
