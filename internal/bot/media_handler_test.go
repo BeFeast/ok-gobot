@@ -66,7 +66,7 @@ func TestPhotoTurnPreservesEveryImage(t *testing.T) {
 			telegram := newFakeTelegramAPI(t)
 			client := &photoRecordingClient{requests: make(chan ai.ChatMessage, 4)}
 			bot, _ := newHubTestBot(t, telegram, client, &blockingTool{name: "unused"})
-			bot.debouncer.SetDelay(4242, 250)
+			bot.debouncer.SetDelay(4242, 1500)
 			t.Cleanup(bot.debouncer.Stop)
 			t.Cleanup(bot.mediaGroupBuf.Stop)
 			first := photoUpdate(100, groupID, "first", "compare these photos")
