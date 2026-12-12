@@ -220,7 +220,7 @@ func (b *Bot) videoUploadRunner(filePath, sourceLabel, caption string, cfg video
 		if err != nil {
 			return runtime.JobRunResult{}, err
 		}
-		summary := formatVideoSummaryResult(result)
+		summary := b.formatVideoSummaryResult(result)
 		if caption != "" {
 			summary = "Подпись к видео: " + caption + "\n\n" + summary
 		}

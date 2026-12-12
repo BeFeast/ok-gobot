@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"ok-gobot/internal/ai"
+	"ok-gobot/internal/messages"
 	"ok-gobot/internal/privfs"
 )
 
@@ -202,6 +203,7 @@ const (
 
 // ImageTool provides image generation capabilities
 type ImageTool struct {
+	messages     *messages.Catalog
 	generator    ImageGenerator
 	tempDir      string
 	sender       MediaSender // optional: deliver the image into a chat
@@ -369,9 +371,9 @@ func (t *ImageTool) run(ctx context.Context, prompt string, opts ImageOptions) (
 		return "", fmt.Errorf("failed to generate image: %w", err)
 	}
 
-	response := fmt.Sprintf("🎨 Image generated!\n\nPrompt: %s\nFile: %s", prompt, result.Path)
+	response := t.messages.Render(messages.ImageGenerated, map[string]string{"prompt": prompt, "file": result.Path})
 	if result.RevisedPrompt != "" && result.RevisedPrompt != prompt {
-		response += fmt.Sprintf("\n\nRevised prompt: %s", result.RevisedPrompt)
+		response += "\n\n" + t.messages.Render(messages.ImageRevised, map[string]string{"prompt": result.RevisedPrompt})
 	}
 
 	if t.sender != nil && t.chatID != 0 {
@@ -380,9 +382,9 @@ func (t *ImageTool) run(ctx context.Context, prompt string, opts ImageOptions) (
 			caption = string(runes[:maxImageCaptionRunes-1]) + "…"
 		}
 		if err := t.sender.SendPhotoToChat(t.chatID, result.Path, caption); err != nil {
-			response += fmt.Sprintf("\n\n⚠️ Failed to deliver the image to the chat: %v", err)
+			response += "\n\n" + t.messages.Render(messages.ImageFailed, map[string]string{"error": err.Error()})
 		} else {
-			response += "\n\nDelivered to the chat as a photo."
+			response += "\n\n" + t.messages.Render(messages.ImageDelivered, nil)
 		}
 	}
 

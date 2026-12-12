@@ -1,11 +1,16 @@
 package bot
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"gopkg.in/telebot.v4"
+
 	"ok-gobot/internal/config"
+	"ok-gobot/internal/messages"
 	"ok-gobot/internal/videosummary"
 )
 
@@ -37,7 +42,7 @@ func TestFormatVideoSummaryResultUsesOnlyFinishedScribeLink(t *testing.T) {
 		ProcessingDurationDisplay: "3m 25s",
 	}
 
-	got := formatVideoSummaryResult(result)
+	got := (&Bot{}).formatVideoSummaryResult(result)
 	for _, want := range []string{
 		"✅ **Video summary ready**",
 		"I made the PC I couldn't buy",
@@ -71,16 +76,33 @@ func TestVideoSummaryRuntimeConfigRequiresServiceAndVault(t *testing.T) {
 	}
 }
 
-func TestVideoSummaryQueuedNoticeCarriesQueueLink(t *testing.T) {
-	notice := videoSummaryQueuedNotice("https://scribe.example.com/#/jobs/533")
-	if !strings.Contains(notice, "https://scribe.example.com/#/jobs/533") {
-		t.Fatalf("notice %q missing queue link", notice)
+func TestVideoSummaryQueueNoticeUsesPlainCatalogText(t *testing.T) {
+	telegram := newFakeTelegramAPI(t)
+	b := newTelegramRichTestBot(t, telegram.server)
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "messages.yaml"), []byte(`video_summary.queued: "📬 [in queue] {queue_link}"`), 0600); err != nil {
+		t.Fatal(err)
 	}
-	if !strings.Contains(notice, "in queue") {
-		t.Fatalf("notice %q missing queue wording", notice)
+	var err error
+	b.messages, err = messages.Load(dir)
+	if err != nil {
+		t.Fatal(err)
 	}
-	// Plain text by design: no Markdown entities that could fail Telegram parsing.
-	if strings.ContainsAny(notice, "*[]`") {
-		t.Fatalf("notice %q must stay plain text", notice)
+
+	link := "https://scribe.example/#/jobs/533?a_b=1&flag=<value>"
+	b.updateVideoSummaryStartNotice(&telebot.Chat{ID: 42}, nil, link, &telebot.Topic{ThreadID: 7})
+	requests := telegram.snapshotRequests()
+	if len(requests) != 1 {
+		t.Fatalf("requests = %+v", requests)
+	}
+	req := requests[0]
+	if req.Method != "sendMessage" || req.ParseMode != "" || req.Text != "📬 [in queue] "+link {
+		t.Fatalf("unexpected queue notice: %+v", req)
+	}
+
+	b.messages = nil
+	b.updateVideoSummaryStartNotice(&telebot.Chat{ID: 42}, nil, link)
+	if req := telegram.snapshotRequests()[1]; !strings.Contains(req.Text, "in queue: "+link) || req.ParseMode != "" {
+		t.Fatalf("unexpected default queue notice: %+v", req)
 	}
 }

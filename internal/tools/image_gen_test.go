@@ -4,11 +4,13 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"ok-gobot/internal/ai"
+	"ok-gobot/internal/messages"
 )
 
 // fakeImageGenerator implements ImageGenerator for tool tests.
@@ -360,5 +362,45 @@ func TestLoadFromConfig_NativeImageToolRegistration(t *testing.T) {
 	}
 	if _, ok := registry.Get("image_gen"); !ok {
 		t.Fatal("image_gen legacy path must register with an OpenAI API key")
+	}
+}
+
+func TestImageCatalogThroughRegistryAndChatBinding(t *testing.T) {
+	dir := t.TempDir()
+	yaml := `
+image_gen.generated: "🖼️ {prompt} → {file}"
+image_gen.delivery_failed: "Delivery: {error}"
+`
+	if err := os.WriteFile(filepath.Join(dir, "messages.yaml"), []byte(yaml), 0600); err != nil {
+		t.Fatal(err)
+	}
+	catalog, err := messages.Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	registry, err := LoadFromConfigWithOptions(dir, &ToolsConfig{
+		AIClient: &imageCapableStubClient{},
+		Messages: catalog,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tool, ok := registry.Get("image_gen")
+	if !ok {
+		t.Fatal("image_gen not registered")
+	}
+	image := tool.(*ImageTool)
+	image.tempDir = dir
+	image.generator = &fakeImageGenerator{result: &GeneratedImage{Path: "result.png", RevisedPrompt: "revised"}}
+	sender := &fakeMediaSender{err: fmt.Errorf("chat [unavailable]")}
+	bound := image.BindChat(sender, 42).(*ImageTool)
+	prompt := "[a & b] {file}"
+	got, err := bound.ExecuteJSON(context.Background(), map[string]string{"prompt": prompt})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "🖼️ [a & b] {file} → result.png\n\nRevised prompt: revised\n\nDelivery: chat [unavailable]"
+	if got != want || sender.caption != prompt {
+		t.Fatalf("output = %q, caption = %q", got, sender.caption)
 	}
 }

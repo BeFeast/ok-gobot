@@ -10,6 +10,7 @@ import (
 	"gopkg.in/telebot.v4"
 
 	"ok-gobot/internal/bootstrap"
+	"ok-gobot/internal/messages"
 	"ok-gobot/internal/runtime"
 	"ok-gobot/internal/storage"
 	"ok-gobot/internal/videosummary"
@@ -24,10 +25,10 @@ func (b *Bot) handleVideoSummaryCommand(c telebot.Context) error {
 	}
 	b.clearPendingCommandInput(c)
 	if err := videosummary.ValidateIngestURL(rawURL); err != nil {
-		return c.Send("Usage: /video_summary <url> — any video URL Scribe can extract, not only YouTube.")
+		return c.Send(b.messages.Render(messages.VideoUsage, nil))
 	}
 	if b.store == nil {
-		return c.Send("Video summary runtime is not available.")
+		return c.Send(b.messages.Render(messages.VideoUnavailable, nil))
 	}
 
 	chat := c.Chat()
@@ -47,7 +48,7 @@ func (b *Bot) handleVideoSummaryCommand(c telebot.Context) error {
 
 	cfg, err := b.videoSummaryRuntimeConfig()
 	if err != nil {
-		return c.Send(fmt.Sprintf("Video summary config error: %v", err))
+		return c.Send(b.messages.Render(messages.VideoConfigError, map[string]string{"error": err.Error()}))
 	}
 	writeNotes := b.videoSummaryConfig.WritesVaultNotes()
 	var (
@@ -78,7 +79,7 @@ func (b *Bot) handleVideoSummaryCommand(c telebot.Context) error {
 
 	// Send the start notice before the job runs so it can be edited with the
 	// Scribe queue link as soon as the submission is accepted.
-	startMsg, startErr := b.api.Send(chat, videoSummaryStartNotice, sendOpts...)
+	startMsg, startErr := b.api.Send(chat, b.messages.Render(messages.VideoStarted, nil), sendOpts...)
 	if startErr != nil {
 		log.Printf("[video_summary] failed to send start notice: %v", startErr)
 	}
@@ -97,7 +98,7 @@ func (b *Bot) handleVideoSummaryCommand(c telebot.Context) error {
 	if err != nil {
 		// Rewrite the already-sent start notice so the chat does not keep a
 		// stale "started" message for a job that never existed.
-		failText := fmt.Sprintf("Failed to start video summary job: %v", err)
+		failText := b.messages.Render(messages.VideoStartError, map[string]string{"error": err.Error()})
 		if startMsg != nil {
 			if _, editErr := b.api.Edit(startMsg, failText); editErr == nil {
 				return nil
@@ -114,16 +115,6 @@ func (b *Bot) handleVideoSummaryCommand(c telebot.Context) error {
 	return nil
 }
 
-// videoSummaryStartNotice is the immediate ack; the Scribe queue link is
-// edited in once the submission is accepted.
-const videoSummaryStartNotice = "🎬 Video summary started. I’ll send the Scribe link when it’s ready."
-
-// videoSummaryQueuedNotice is plain text on purpose: a bare URL is clickable
-// in Telegram and immune to entity-parse failures.
-func videoSummaryQueuedNotice(queueLink string) string {
-	return "🎬 Video summary started — in queue: " + queueLink + "\nI’ll send the Scribe link when it’s ready."
-}
-
 // updateVideoSummaryStartNotice rewrites the start notice with the Scribe
 // queue link, falling back to a fresh message when the edit fails. The
 // fallback is deliberately at-least-once: a lost edit response can produce a
@@ -132,7 +123,8 @@ func (b *Bot) updateVideoSummaryStartNotice(chat *telebot.Chat, startMsg *telebo
 	if b == nil || b.api == nil || strings.TrimSpace(queueLink) == "" {
 		return
 	}
-	text := videoSummaryQueuedNotice(queueLink)
+	// A bare URL stays clickable in a plain Telegram message.
+	text := b.messages.Render(messages.VideoQueued, map[string]string{"queue_link": queueLink})
 	if startMsg != nil {
 		if _, err := b.api.Edit(startMsg, text); err == nil {
 			return
@@ -173,7 +165,7 @@ func (b *Bot) videoSummaryRunner(rawURL string, cfg videosummary.Config, writeNo
 				transcripts <- transcript
 			}
 			return runtime.JobRunResult{
-				Summary: formatVideoSummaryResult(videosummary.Result{
+				Summary: b.formatVideoSummaryResult(videosummary.Result{
 					Title:      transcript.Title,
 					ScribeLink: transcript.ScribeLink,
 				}),
@@ -186,7 +178,7 @@ func (b *Bot) videoSummaryRunner(rawURL string, cfg videosummary.Config, writeNo
 		if err != nil {
 			return runtime.JobRunResult{}, err
 		}
-		summary := formatVideoSummaryResult(result)
+		summary := b.formatVideoSummaryResult(result)
 		return runtime.JobRunResult{
 			Summary: summary,
 			Artifacts: []runtime.JobArtifactSpec{
@@ -240,20 +232,26 @@ func (b *Bot) scribeRuntimeConfig(requireVault bool) (videosummary.Config, error
 	}, nil
 }
 
-func formatVideoSummaryResult(result videosummary.Result) string {
+func (b *Bot) formatVideoSummaryResult(result videosummary.Result) string {
 	title := escapeTelegramRichMarkdownText(strings.TrimSpace(result.Title))
 	if title == "" {
-		title = "Untitled video"
+		title = escapeTelegramRichMarkdownText(b.messages.Render(messages.VideoUntitled, nil))
 	}
+	// Escape personality text before the rich renderer sees it. The heading
+	// placeholder is replaced with the existing bold formatting after escaping.
+	const headingMarker = "{heading}"
+	heading := escapeTelegramRichMarkdownText(b.messages.Render(messages.VideoReady, map[string]string{"heading": headingMarker}))
+	bold := "**" + escapeTelegramRichMarkdownText(b.messages.Render(messages.VideoReadyTitle, nil)) + "**"
+	header := strings.ReplaceAll(heading, escapeTelegramRichMarkdownText(headingMarker), bold)
 	scribeLink := escapeTelegramRichMarkdownLink(result.ScribeLink)
 	if scribeLink == "" {
-		return "✅ **Video summary ready**\n\n" + title
+		return header + "\n\n" + title
 	}
-	link := "[Open finished Scribe job](" + scribeLink + ")"
+	link := "[" + escapeTelegramRichMarkdownText(b.messages.Render(messages.VideoOpenJob, nil)) + "](" + scribeLink + ")"
 	if duration := strings.TrimSpace(result.ProcessingDurationDisplay); duration != "" {
 		link += " · " + escapeTelegramRichMarkdownText(duration)
 	}
-	return "✅ **Video summary ready**\n\n" + title + "\n" + link
+	return header + "\n\n" + title + "\n" + link
 }
 
 func (b *Bot) waitAndNotifyVideoSummaryJob(chat *telebot.Chat, jobID string, maxWait time.Duration) {
@@ -310,7 +308,9 @@ func (b *Bot) sendVideoSummaryFinalNotification(chat *telebot.Chat, job storage.
 	if reason == "" {
 		reason = job.Status
 	}
-	text := fmt.Sprintf("Video summary failed\nJob: %s\nStatus: %s\nReason: %s", job.JobID, job.Status, truncateTelegramField(reason, 900))
+	text := b.messages.Render(messages.VideoFailed, map[string]string{
+		"job_id": job.JobID, "status": job.Status, "reason": truncateTelegramField(reason, 900),
+	})
 	if _, err := b.api.Send(chat, text); err != nil {
 		log.Printf("[video_summary] failed to send failure notification for %s: %v", job.JobID, err)
 	}
