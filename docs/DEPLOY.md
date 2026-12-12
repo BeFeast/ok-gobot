@@ -8,7 +8,9 @@ checkout or overwrite `/usr/local/bin` in place.
 
 ## Release lifecycle
 
-1. Merge through the protected `main` branch after `CI / Security` passes.
+1. Land changes on `main` (via pull request or direct fast-path per repository
+   process) after `CI / Security` passes. `CI / Security` is the documented
+   merge gate; Forgejo branch protection is not currently enforced on `main`.
 2. Push a `v*` tag at the trusted `main` commit.
 3. `.forgejo/workflows/release.yml` tests that commit and builds one
    CGO-enabled `linux_amd64` binary with the tag and commit embedded.
