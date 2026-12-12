@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -45,7 +47,7 @@ func (o *ObsidianTool) Description() string {
 	if o.ReadOnly {
 		return "Read, list and search Obsidian vault notes (read-only: this tool cannot write)"
 	}
-	return "Read and write Obsidian vault notes"
+	return "Read, write, list and search Obsidian vault notes"
 }
 
 // operations lists the operations this tool accepts.
@@ -60,33 +62,35 @@ func (o *ObsidianTool) operations() []string {
 var ErrObsidianReadOnly = errors.New("obsidian tool is read-only: this bot does not write vault notes; hand the content to the configured capture channel instead")
 
 func (o *ObsidianTool) Execute(ctx context.Context, args ...string) (string, error) {
-	if len(args) < 2 {
-		return "", fmt.Errorf("usage: obsidian <read|write|list|search> <path-or-term> [content]")
+	if len(args) == 0 {
+		return o.ExecuteJSON(ctx, nil)
 	}
 
-	operation := args[0]
-	path := args[1]
-
+	operation := strings.TrimSpace(args[0])
+	params := map[string]string{"operation": operation}
 	switch operation {
-	case "read":
-		return o.ReadNote(path)
+	case "read", "list", "search":
+		field := "path"
+		if operation == "search" {
+			field = "term"
+		}
+		if len(args) > 2 {
+			return "", fmt.Errorf("obsidian %s: pass '%s' as a single argument", operation, field)
+		}
+		if len(args) == 2 {
+			params[field] = args[1]
+		}
 	case "write":
-		if len(args) < 3 {
-			return "", fmt.Errorf("content required for write")
+		if len(args) > 1 {
+			params["path"] = args[1]
 		}
-		content := strings.Join(args[2:], " ")
-		return "", o.WriteNote(path, content)
-	case "list":
-		return o.ListNotes(path)
-	case "search":
-		result, err := o.SearchNotes(ctx, path, DefaultVaultSearchLimit)
-		if err != nil {
-			return "", err
+		if len(args) > 2 {
+			params["content"] = strings.Join(args[2:], " ")
 		}
-		return result.Format(), nil
-	default:
-		return "", fmt.Errorf("unknown operation: %s", operation)
+		_, err := o.ExecuteJSON(ctx, params)
+		return "", err
 	}
+	return o.ExecuteJSON(ctx, params)
 }
 
 func (o *ObsidianTool) openVaultPath(relativePath string, create bool) (*os.Root, string, error) {
@@ -185,6 +189,9 @@ func (o *ObsidianTool) checkFixedLayout(relativePath string) error {
 
 // ListNotes lists notes in a directory
 func (o *ObsidianTool) ListNotes(relativePath string) (string, error) {
+	if strings.TrimSpace(relativePath) == "" {
+		relativePath = "."
+	}
 	root, rel, err := o.openVaultPath(relativePath, false)
 	if err != nil {
 		return "", err
@@ -198,7 +205,11 @@ func (o *ObsidianTool) ListNotes(relativePath string) (string, error) {
 	}
 
 	var result strings.Builder
-	result.WriteString(fmt.Sprintf("Notes in %s:\n\n", relativePath))
+	if relativePath == "." {
+		result.WriteString("Notes in vault root:\n\n")
+	} else {
+		fmt.Fprintf(&result, "Notes in %s:\n\n", relativePath)
+	}
 
 	for _, entry := range entries {
 		if entry.IsDir() {
@@ -211,61 +222,83 @@ func (o *ObsidianTool) ListNotes(relativePath string) (string, error) {
 	return result.String(), nil
 }
 
-// GetSchema exposes structured parameters. Without it the model only saw the
-// generic single-string "input" schema, packed "write <path> <content>" into
-// one argument, and every call died on the usage error — 13 times in a row in
-// the 2026-08-21 telemetry before anyone could see why.
+// GetSchema exposes named arguments and their operation-specific requirements.
 func (o *ObsidianTool) GetSchema() map[string]interface{} {
-	return map[string]interface{}{
-		"type": "object",
-		"properties": map[string]interface{}{
-			"operation": map[string]interface{}{
-				"type":        "string",
-				"description": "What to do with the vault",
-				"enum":        o.operations(),
-			},
-			"path": map[string]interface{}{
-				"type":        "string",
-				"description": "Note path relative to the vault root (read/write/list), e.g. daily/2026-08-21.md",
-			},
-			"content": map[string]interface{}{
-				"type":        "string",
-				"description": "Full note content for 'write'",
-			},
-			"term": map[string]interface{}{
-				"type": "string",
-				"description": "Search query for 'search'. Pass the natural-language question as-is; " +
-					"it is split into content terms and notes are ranked by how many terms they match.",
-			},
-			"limit": map[string]interface{}{
-				"type":        "integer",
-				"description": "Maximum number of notes to return for 'search' (default 10)",
-			},
+	pathDescription := "Vault-relative note path required for read. Optional directory path for list, where omission or '.' lists the vault root."
+	if !o.ReadOnly {
+		pathDescription = "Vault-relative note path required for read and write. Optional directory path for list, where omission or '.' lists the vault root."
+	}
+	properties := map[string]interface{}{
+		"operation": map[string]interface{}{
+			"type":        "string",
+			"description": "Vault operation. Supply its arguments as separate fields.",
+			"enum":        o.operations(),
 		},
-		"required": []string{"operation"},
+		"path": map[string]interface{}{
+			"type":        "string",
+			"description": pathDescription,
+		},
+		"term": map[string]interface{}{
+			"type":        "string",
+			"description": "Non-empty search query required for search. Pass the natural-language question as-is.",
+		},
+		"limit": map[string]interface{}{
+			"type":        "integer",
+			"description": "Optional maximum number of notes to return for search.",
+			"minimum":     1,
+			"default":     DefaultVaultSearchLimit,
+		},
+	}
+	if !o.ReadOnly {
+		properties["content"] = map[string]interface{}{
+			"type":        "string",
+			"description": "Non-empty full note content required for write.",
+		}
+	}
+	return map[string]interface{}{
+		"type":       "object",
+		"properties": properties,
+		"required":   []string{"operation"},
 	}
 }
 
-// ExecuteJSON accepts named parameters directly, avoiding the lossy
-// positional conversion entirely.
+// ExecuteJSON accepts named parameters directly, avoiding positional conversion.
 func (o *ObsidianTool) ExecuteJSON(ctx context.Context, params map[string]string) (string, error) {
-	op := firstNonEmpty(params["operation"], params["command"], params["action"])
+	op := strings.TrimSpace(firstNonEmpty(params["operation"], params["command"], params["action"]))
+	if op == "write" && o.ReadOnly {
+		return "", ErrObsidianReadOnly
+	}
+	operations := o.operations()
+	if op == "" {
+		return "", fmt.Errorf("obsidian: 'operation' is required; choose %s", strings.Join(operations, ", "))
+	}
+	if !slices.Contains(operations, op) {
+		return "", fmt.Errorf("obsidian: unknown operation %q; choose %s", op, strings.Join(operations, ", "))
+	}
+	for _, name := range slices.Sorted(maps.Keys(params)) {
+		switch name {
+		case "operation", "command", "action", "path", "note", "file", "content", "text", "body", "term", "query", "search", "limit", "top_k", "topk":
+		default:
+			fields := "operation, path, term, limit"
+			if !o.ReadOnly {
+				fields += ", content"
+			}
+			return "", fmt.Errorf("obsidian %s: unknown argument %q; use %s", op, name, fields)
+		}
+	}
+
 	path := firstNonEmpty(params["path"], params["note"], params["file"])
-	content := firstNonEmpty(params["content"], params["text"], params["body"])
-	term := firstNonEmpty(params["term"], params["query"], params["search"])
+	if (op == "read" || op == "write") && path == "" {
+		return "", fmt.Errorf("obsidian %s: 'path' is required; provide a vault-relative note path", op)
+	}
 
 	switch op {
 	case "read":
-		if path == "" {
-			return "", fmt.Errorf("obsidian read: 'path' is required")
-		}
 		return o.ReadNote(path)
 	case "write":
-		if path == "" {
-			return "", fmt.Errorf("obsidian write: 'path' is required")
-		}
+		content := firstNonEmpty(params["content"], params["text"], params["body"])
 		if content == "" {
-			return "", fmt.Errorf("obsidian write: 'content' is required")
+			return "", fmt.Errorf("obsidian write: 'content' is required; provide the full note text")
 		}
 		if err := o.WriteNote(path, content); err != nil {
 			return "", err
@@ -273,28 +306,24 @@ func (o *ObsidianTool) ExecuteJSON(ctx context.Context, params map[string]string
 		return fmt.Sprintf("Note written: %s (%d bytes)", path, len(content)), nil
 	case "list":
 		return o.ListNotes(path)
-	case "search":
+	default: // search
+		term := firstNonEmpty(params["term"], params["query"], params["search"], path)
 		if term == "" {
-			term = path
-		}
-		if term == "" {
-			return "", fmt.Errorf("obsidian search: 'term' is required")
+			return "", fmt.Errorf("obsidian search: 'term' is required; provide a non-empty search query")
 		}
 		limit := DefaultVaultSearchLimit
 		if raw := firstNonEmpty(params["limit"], params["top_k"], params["topk"]); raw != "" {
-			if n, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil {
-				limit = n
+			n, err := strconv.Atoi(strings.TrimSpace(raw))
+			if err != nil || n < 1 {
+				return "", fmt.Errorf("obsidian search: invalid 'limit' %q; provide a positive integer or omit it for the default of %d", raw, DefaultVaultSearchLimit)
 			}
+			limit = n
 		}
 		result, err := o.SearchNotes(ctx, term, limit)
 		if err != nil {
 			return "", err
 		}
 		return result.Format(), nil
-	case "":
-		return "", fmt.Errorf("obsidian: 'operation' is required (read|write|list|search)")
-	default:
-		return "", fmt.Errorf("obsidian: unknown operation %q (read|write|list|search)", op)
 	}
 }
 
