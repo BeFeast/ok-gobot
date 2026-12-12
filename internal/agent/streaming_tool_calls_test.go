@@ -88,9 +88,11 @@ func realInboundGateway(t *testing.T) *httptest.Server {
 				}},
 			}, nil)
 			write(map[string]any{}, "tool_calls")
+			fmt.Fprint(w, `data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":4,"total_tokens":14}}`+"\n\n")
 		} else {
 			write(map[string]any{"role": "assistant", "content": "Готово."}, nil)
 			write(map[string]any{}, "stop")
+			fmt.Fprint(w, `data: {"choices":[],"usage":{"prompt_tokens":18,"completion_tokens":2,"total_tokens":20}}`+"\n\n")
 		}
 		fmt.Fprint(w, "data: [DONE]\n\n")
 		flush()
@@ -149,6 +151,9 @@ func TestStreamingFollowUpTurnRunsTheToolCall(t *testing.T) {
 	}
 	if strings.Contains(res.Message, "empty model output") {
 		t.Fatalf("run reported empty model output while the gateway had sent a tool call: %q", res.Message)
+	}
+	if !res.UsageReported || res.PromptTokens != 18 || res.CompletionTokens != 6 || res.TotalTokens != 20 {
+		t.Fatalf("want latest prompt/total and accumulated completion tokens, got %+v", res)
 	}
 	if res.Message != "Готово." {
 		t.Fatalf("message = %q, want %q", res.Message, "Готово.")

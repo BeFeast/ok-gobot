@@ -218,6 +218,12 @@ func (c *AnthropicClient) CompleteStreamWithTools(ctx context.Context, messages 
 		toolCallArgs := make(map[int]*strings.Builder)
 		finishReason := ""
 		messageStopped := false
+		var usage *TokenUsage
+		// message_delta usage is cumulative and may omit fields from message_start.
+		type usageUpdate struct {
+			InputTokens  *int `json:"input_tokens"`
+			OutputTokens *int `json:"output_tokens"`
+		}
 
 		scanner := bufio.NewScanner(resp.Body)
 		scanner.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
@@ -238,13 +244,35 @@ func (c *AnthropicClient) CompleteStreamWithTools(ctx context.Context, messages 
 					StopReason  string `json:"stop_reason,omitempty"`
 				} `json:"delta,omitempty"`
 				ContentBlock *ContentBlock `json:"content_block,omitempty"`
-				Error        *struct {
+				Message      struct {
+					Usage *usageUpdate `json:"usage"`
+				} `json:"message"`
+				Usage *usageUpdate `json:"usage"`
+
+				Error *struct {
 					Type    string `json:"type"`
 					Message string `json:"message"`
 				} `json:"error,omitempty"`
 			}
 			if ok, err := stream.parse(data, &evt); !ok {
 				return false, err
+			}
+
+			update := evt.Usage
+			if evt.Type == "message_start" {
+				update = evt.Message.Usage
+			}
+			if update != nil {
+				if usage == nil {
+					usage = &TokenUsage{}
+				}
+				if update.InputTokens != nil {
+					usage.PromptTokens = *update.InputTokens
+				}
+				if update.OutputTokens != nil {
+					usage.CompletionTokens = *update.OutputTokens
+				}
+				usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
 			}
 
 			switch evt.Type {
@@ -347,7 +375,7 @@ func (c *AnthropicClient) CompleteStreamWithTools(ctx context.Context, messages 
 			return
 		}
 		if !messageStopped {
-			ch <- StreamChunk{FinishReason: "incomplete", Done: true}
+			ch <- StreamChunk{FinishReason: "incomplete", Usage: usage, Done: true}
 			return
 		}
 
@@ -376,12 +404,13 @@ func (c *AnthropicClient) CompleteStreamWithTools(ctx context.Context, messages 
 			ch <- StreamChunk{
 				ToolCalls:    ordered,
 				FinishReason: "tool_calls",
+				Usage:        usage,
 				Done:         true,
 			}
 			return
 		}
 
-		ch <- StreamChunk{FinishReason: finishReason, Done: true}
+		ch <- StreamChunk{FinishReason: finishReason, Usage: usage, Done: true}
 	}()
 
 	return ch
@@ -721,11 +750,7 @@ func translateResponse(resp *AnthropicResponse) *ChatCompletionResponse {
 				FinishReason: mapAnthropicStopReason(resp.StopReason),
 			},
 		},
-		Usage: &struct {
-			PromptTokens     int `json:"prompt_tokens"`
-			CompletionTokens int `json:"completion_tokens"`
-			TotalTokens      int `json:"total_tokens"`
-		}{
+		Usage: &TokenUsage{
 			PromptTokens:     resp.Usage.InputTokens,
 			CompletionTokens: resp.Usage.OutputTokens,
 			TotalTokens:      totalTokens,

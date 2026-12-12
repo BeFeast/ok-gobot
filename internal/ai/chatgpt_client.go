@@ -129,6 +129,18 @@ type chatGPTResponseCompleted struct {
 	} `json:"response"`
 }
 
+func (event chatGPTResponseCompleted) tokenUsage() *TokenUsage {
+	usage := event.Response.Usage
+	if usage == nil {
+		return nil
+	}
+	return &TokenUsage{
+		PromptTokens:     usage.InputTokens,
+		CompletionTokens: usage.OutputTokens,
+		TotalTokens:      usage.TotalTokens,
+	}
+}
+
 // chatGPTResponseTerminalError is the shared envelope for terminal failure
 // events emitted by the Responses API.
 type chatGPTResponseTerminalError struct {
@@ -783,6 +795,7 @@ func (c *ChatGPTClient) CompleteWithTools(ctx context.Context, messages []ChatMe
 	// Build ChatCompletionResponse
 	result := &ChatCompletionResponse{
 		Model: c.config.Model,
+		Usage: completed.tokenUsage(),
 		Choices: []struct {
 			Index        int         `json:"index"`
 			Message      ChatMessage `json:"message"`
@@ -895,6 +908,7 @@ func (c *ChatGPTClient) CompleteStream(ctx context.Context, messages []Message) 
 					Content:      tail,
 					Done:         true,
 					FinishReason: finishReason,
+					Usage:        completed.tokenUsage(),
 					Error:        err,
 				}
 				return
@@ -1116,6 +1130,7 @@ func (c *ChatGPTClient) CompleteStreamWithTools(ctx context.Context, messages []
 					ToolCalls:    toolCalls,
 					Done:         true,
 					FinishReason: finishReason,
+					Usage:        completed.tokenUsage(),
 					Error:        err,
 				}
 				return

@@ -146,11 +146,7 @@ func (m *mockAIClient) CompleteWithTools(ctx context.Context, messages []ai.Chat
 					FinishReason: "tool_calls",
 				},
 			},
-			Usage: &struct {
-				PromptTokens     int `json:"prompt_tokens"`
-				CompletionTokens int `json:"completion_tokens"`
-				TotalTokens      int `json:"total_tokens"`
-			}{10, 5, 15},
+			Usage: &ai.TokenUsage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15},
 		}, nil
 	}
 
@@ -169,11 +165,7 @@ func (m *mockAIClient) CompleteWithTools(ctx context.Context, messages []ai.Chat
 				FinishReason: "stop",
 			},
 		},
-		Usage: &struct {
-			PromptTokens     int `json:"prompt_tokens"`
-			CompletionTokens int `json:"completion_tokens"`
-			TotalTokens      int `json:"total_tokens"`
-		}{10, 5, 15},
+		Usage: &ai.TokenUsage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15},
 	}, nil
 }
 

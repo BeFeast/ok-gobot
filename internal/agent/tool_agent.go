@@ -266,6 +266,7 @@ func (a *ToolCallingAgent) ProcessRequestWithContent(
 	var toolResults []string
 	var inlineImages []ai.InlineImage
 	var lastPromptTokens, totalCompletionTokens, lastTotalTokens int
+	var usageReported bool
 	var terminalFinishReason string
 	completed := false
 	incomplete := false
@@ -307,6 +308,7 @@ iterationLoop:
 					PromptTokens:     lastPromptTokens,
 					CompletionTokens: totalCompletionTokens,
 					TotalTokens:      lastTotalTokens,
+					UsageReported:    usageReported,
 					IsFallback:       true,
 					MemoryContext:    memoryPack,
 				}, nil
@@ -324,6 +326,7 @@ iterationLoop:
 
 		// Track token usage
 		if response.Usage != nil {
+			usageReported = true
 			lastPromptTokens = response.Usage.PromptTokens
 			totalCompletionTokens += response.Usage.CompletionTokens
 			lastTotalTokens = response.Usage.TotalTokens
@@ -541,6 +544,7 @@ iterationLoop:
 			PromptTokens:     lastPromptTokens,
 			CompletionTokens: totalCompletionTokens,
 			TotalTokens:      lastTotalTokens,
+			UsageReported:    usageReported,
 			FinishReason:     terminalFinishReason,
 			ToolCallsUsed:    toolCallsUsed,
 			MemoryContext:    memoryPack,
@@ -571,6 +575,7 @@ iterationLoop:
 			PromptTokens:     lastPromptTokens,
 			CompletionTokens: totalCompletionTokens,
 			TotalTokens:      lastTotalTokens,
+			UsageReported:    usageReported,
 			IsFallback:       true,
 			FinishReason:     terminalFinishReason,
 			BudgetExceeded:   budgetHit,
@@ -588,6 +593,7 @@ iterationLoop:
 		PromptTokens:     lastPromptTokens,
 		CompletionTokens: totalCompletionTokens,
 		TotalTokens:      lastTotalTokens,
+		UsageReported:    usageReported,
 		IsFallback:       incomplete,
 		FinishReason:     terminalFinishReason,
 		BudgetExceeded:   budgetHit,
@@ -712,6 +718,7 @@ func (a *ToolCallingAgent) processWithStreamingClient(
 	var toolCalls []ai.ToolCall
 	var terminalFinishReason string
 	var streamedImages []ai.InlineImage
+	var usage *ai.TokenUsage
 	receivedText := false
 	chunksSeen := 0
 
@@ -738,6 +745,10 @@ func (a *ToolCallingAgent) processWithStreamingClient(
 				break
 			}
 			return nil, chunk.Error
+		}
+
+		if chunk.Usage != nil {
+			usage = chunk.Usage
 		}
 
 		streamedImages = append(streamedImages, chunk.Images...)
@@ -775,6 +786,7 @@ func (a *ToolCallingAgent) processWithStreamingClient(
 	}
 
 	return &ai.ChatCompletionResponse{
+		Usage: usage,
 		Choices: []struct {
 			Index        int            `json:"index"`
 			Message      ai.ChatMessage `json:"message"`
@@ -905,6 +917,7 @@ type AgentResponse struct {
 	PromptTokens     int
 	CompletionTokens int
 	TotalTokens      int
+	UsageReported    bool // true even when all reported counts are zero
 	IsFallback       bool // true when the response is a synthetic fallback, not model-generated
 	FinishReason     string
 	BudgetExceeded   bool // true when the run was stopped because a budget limit was hit
