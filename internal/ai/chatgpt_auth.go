@@ -59,6 +59,19 @@ type chatGPTRefresh struct {
 // not tied to a ChatGPTClient instance.
 var chatGPTRefreshStates sync.Map // map[cleaned auth cache path]*chatGPTRefreshState
 
+// HasChatGPTOAuthCredentials checks whether the runtime can read the Codex auth
+// cache. Expired credentials still count as configured because the runtime can
+// refresh them. This check does not refresh credentials.
+func HasChatGPTOAuthCredentials(config ProviderConfig) bool {
+	manager := chatGPTAuthManager{config: config}
+	authPath, _, err := manager.authLocations()
+	if err != nil {
+		return false
+	}
+	_, err = readCodexCredentials(authPath)
+	return err == nil
+}
+
 func newChatGPTAuthManager(config ProviderConfig) *chatGPTAuthManager {
 	return &chatGPTAuthManager{
 		config:  config,

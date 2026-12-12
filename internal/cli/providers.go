@@ -79,6 +79,20 @@ func providerStatus(cfg *config.Config, provider string) string {
 			return "ready"
 		}
 		return "no-key"
+	case "chatgpt":
+		if isActive && cfg.AI.APIKey != "" {
+			return "ok"
+		}
+		if !ai.HasChatGPTOAuthCredentials(ai.ProviderConfig{
+			ChatGPTAuthFile:  cfg.AI.ChatGPT.AuthFile,
+			ChatGPTCodexHome: cfg.AI.ChatGPT.CodexHome,
+		}) {
+			return "no-key"
+		}
+		if isActive {
+			return "ok"
+		}
+		return "ready"
 	case "custom":
 		if isActive {
 			if cfg.AI.APIKey != "" && cfg.AI.BaseURL != "" {
@@ -91,7 +105,7 @@ func providerStatus(cfg *config.Config, provider string) string {
 		}
 		return "-"
 	default:
-		// openrouter, openai, chatgpt
+		// openrouter, openai
 		if isActive {
 			if cfg.AI.APIKey != "" {
 				return "ok"
