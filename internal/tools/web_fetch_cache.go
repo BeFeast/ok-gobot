@@ -16,9 +16,10 @@ type webFetchCacheKey struct {
 }
 
 type webFetchCacheEntry struct {
-	done   chan struct{}
-	result string
-	err    error
+	done        chan struct{}
+	result      string
+	err         error
+	interrupted bool
 }
 
 type webFetchRunCache struct {
@@ -38,39 +39,45 @@ func WithWebFetchRunCache(ctx context.Context) (context.Context, func()) {
 }
 
 func (c *webFetchRunCache) fetch(ctx context.Context, key webFetchCacheKey, fetch func() (string, error)) (string, error) {
-	if err := ctx.Err(); err != nil {
-		return "", err
-	}
-
-	c.mu.Lock()
-	if c.entries == nil {
-		c.mu.Unlock()
-		return fetch()
-	}
-	if entry, ok := c.entries[key]; ok {
-		c.mu.Unlock()
-		select {
-		case <-ctx.Done():
-			return "", ctx.Err()
-		case <-entry.done:
-			if entry.err == nil {
-				logger.Debugf("web_fetch: served from per-run cache")
-			}
-			return entry.result, entry.err
+	for {
+		if err := ctx.Err(); err != nil {
+			return "", err
 		}
+
+		c.mu.Lock()
+		if c.entries == nil {
+			c.mu.Unlock()
+			return fetch()
+		}
+		if entry, ok := c.entries[key]; ok {
+			c.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return "", ctx.Err()
+			case <-entry.done:
+				// A still-active caller can retry if the owner lost its context.
+				if entry.interrupted {
+					continue
+				}
+				if entry.err == nil {
+					logger.Debugf("web_fetch: served from per-run cache")
+				}
+				return entry.result, entry.err
+			}
+		}
+		entry := &webFetchCacheEntry{done: make(chan struct{})}
+		c.entries[key] = entry
+		c.mu.Unlock()
+
+		entry.result, entry.err = fetch()
+		entry.interrupted = entry.err != nil && ctx.Err() != nil
+
+		c.mu.Lock()
+		if entry.err != nil {
+			delete(c.entries, key)
+		}
+		close(entry.done)
+		c.mu.Unlock()
+		return entry.result, entry.err
 	}
-
-	entry := &webFetchCacheEntry{done: make(chan struct{})}
-	c.entries[key] = entry
-	c.mu.Unlock()
-
-	entry.result, entry.err = fetch()
-
-	c.mu.Lock()
-	if entry.err != nil {
-		delete(c.entries, key)
-	}
-	close(entry.done)
-	c.mu.Unlock()
-	return entry.result, entry.err
 }

@@ -2,10 +2,12 @@ package tools
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -143,5 +145,72 @@ func TestWebFetchCoalescesConcurrentRequests(t *testing.T) {
 	}
 	if got := requests.Load(); got != 1 {
 		t.Fatalf("%d concurrent calls made %d requests; want 1", callers, got)
+	}
+}
+
+type waitingFetchContext struct {
+	context.Context
+	once    sync.Once
+	waiting chan struct{}
+}
+
+func (ctx *waitingFetchContext) Done() <-chan struct{} {
+	ctx.once.Do(func() { close(ctx.waiting) })
+	return ctx.Context.Done()
+}
+
+func TestWebFetchWaiterRetriesAfterOwnerCancellation(t *testing.T) {
+	var requests atomic.Int32
+	started := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if requests.Add(1) == 1 {
+			close(started)
+			<-r.Context().Done()
+			return
+		}
+		io.WriteString(w, "<p>Retry succeeded</p>")
+	}))
+	defer server.Close()
+
+	tool := NewWebFetchTool()
+	run, clear := WithWebFetchRunCache(webFetchTestContext(t))
+	defer clear()
+	owner, cancelOwner := context.WithCancel(run)
+	defer cancelOwner()
+	ownerResult := make(chan error, 1)
+	go func() {
+		_, err := tool.Execute(owner, server.URL)
+		ownerResult <- err
+	}()
+	select {
+	case <-started:
+	case <-run.Done():
+		t.Fatal("owner did not reach the server")
+	}
+
+	waiter := &waitingFetchContext{Context: run, waiting: make(chan struct{})}
+	waiterResult := make(chan error, 1)
+	go func() {
+		result, err := tool.Execute(waiter, server.URL)
+		if err == nil && !strings.Contains(result, "Retry succeeded") {
+			err = errors.New("missing retry response")
+		}
+		waiterResult <- err
+	}()
+	select {
+	case <-waiter.waiting:
+	case <-run.Done():
+		t.Fatal("second caller did not begin waiting for the owner")
+	}
+
+	cancelOwner()
+	if err := <-ownerResult; !errors.Is(err, context.Canceled) {
+		t.Errorf("owner error = %v; want context cancellation", err)
+	}
+	if err := <-waiterResult; err != nil {
+		t.Errorf("waiter failed after owner cancellation: %v", err)
+	}
+	if got := requests.Load(); got != 2 {
+		t.Errorf("got %d requests; want one canceled request and one successful retry", got)
 	}
 }
