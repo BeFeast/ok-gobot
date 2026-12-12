@@ -13,11 +13,14 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"ok-gobot/internal/redact"
 	"ok-gobot/internal/shellcmd"
 )
+
+const execMaxTimeout = 120 * time.Second
 
 // ExecTool runs host shell commands without approval in clean runs.
 // Runs that have seen untrusted content require per-command confirmation.
@@ -48,7 +51,7 @@ type ExecTool struct {
 	ReadOnlyPrefixes []string
 	// DefaultTimeout is applied when the caller does not specify one.
 	DefaultTimeout time.Duration
-	// MaxTimeout caps any caller-supplied timeout.
+	// MaxTimeout can impose a lower cap than the hard exec limit.
 	MaxTimeout time.Duration
 	// MaxOutputBytes caps the combined output returned to the model. Longer
 	// output keeps its head and tail with an omission marker in the middle.
@@ -145,7 +148,7 @@ func NewExecTool(workDir string) *ExecTool {
 		WorkDir:            workDir,
 		ReadOnlyPrefixes:   append([]string(nil), execReadOnlyPrefixes...),
 		DefaultTimeout:     60 * time.Second,
-		MaxTimeout:         10 * time.Minute,
+		MaxTimeout:         execMaxTimeout,
 		MaxOutputBytes:     8000,
 		BackupDir:          backupDir,
 		MaxBackupFileBytes: 50 << 20, // 50 MiB
@@ -165,7 +168,7 @@ func (t *ExecTool) Description() string {
 }
 
 // OwnsTimeout exempts exec from the agent loop's generic per-tool timeout: it
-// enforces its own deadline (default 60s, cap 10m) around the command.
+// enforces its own deadline around the command and its restore preparation.
 func (t *ExecTool) OwnsTimeout() bool { return true }
 
 // BindChat implements ChatScoped: the resolver binds the owning chatID so audit
@@ -192,7 +195,7 @@ func (t *ExecTool) GetSchema() map[string]interface{} {
 			},
 			"timeout": map[string]interface{}{
 				"type":        "integer",
-				"description": "Timeout in seconds (optional; default 60, maximum 600).",
+				"description": fmt.Sprintf("Timeout in seconds (optional; default 60, maximum %d).", execMaxTimeout/time.Second),
 			},
 		},
 		"required": []string{"command"},
@@ -219,8 +222,8 @@ func (t *ExecTool) ExecuteJSON(ctx context.Context, params map[string]string) (s
 
 	var timeout time.Duration
 	if raw := firstNonEmptyParam(params, "timeout", "timeout_seconds", "timeout_s"); raw != "" {
-		if secs, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && secs > 0 {
-			timeout = time.Duration(secs) * time.Second
+		if secs, err := strconv.ParseUint(strings.TrimSpace(raw), 10, 64); err == nil && secs > 0 {
+			timeout = time.Duration(min(secs, uint64(execMaxTimeout/time.Second))) * time.Second
 		}
 	}
 	return t.run(ctx, command, cwd, timeout)
@@ -453,6 +456,32 @@ func prefixWithBoundary(c, prefix string) bool {
 	return b == ' ' || b == '\t' || b == '/' || b == ':'
 }
 
+// referencesSensitiveProcFile catches direct references in shell input.
+// Bash expansions and programs can construct paths dynamically, so this is a
+// guard against incidental reads, not filesystem isolation.
+func referencesSensitiveProcFile(command, workDir string) bool {
+	command = strings.NewReplacer("'", "", "\"", "", "\\", "").Replace(command)
+	for _, token := range strings.FieldsFunc(command, func(r rune) bool {
+		return unicode.IsSpace(r) || strings.ContainsRune("=;|&<>()", r)
+	}) {
+		if !filepath.IsAbs(token) {
+			token = filepath.Join(workDir, token)
+		}
+		path := filepath.Clean(token)
+		if !strings.HasPrefix(path, "/proc/") {
+			continue
+		}
+		switch filepath.Base(path) {
+		case "environ", "cmdline":
+			// /proc/cmdline is the kernel command line, not a process file.
+			if filepath.Dir(path) != "/proc" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (t *ExecTool) run(parent context.Context, command, cwd string, timeout time.Duration) (string, error) {
 	command = strings.TrimSpace(command)
 	if command == "" {
@@ -462,8 +491,9 @@ func (t *ExecTool) run(parent context.Context, command, cwd string, timeout time
 	if timeout <= 0 {
 		timeout = t.DefaultTimeout
 	}
-	if t.MaxTimeout > 0 && timeout > t.MaxTimeout {
-		timeout = t.MaxTimeout
+	timeout = min(timeout, execMaxTimeout)
+	if t.MaxTimeout > 0 {
+		timeout = min(timeout, t.MaxTimeout)
 	}
 
 	workDir := t.WorkDir
@@ -474,21 +504,28 @@ func (t *ExecTool) run(parent context.Context, command, cwd string, timeout time
 			workDir = filepath.Join(t.WorkDir, cwd)
 		}
 	}
+	if referencesSensitiveProcFile(command, workDir) {
+		return "", &ToolDenial{
+			ToolName: "exec",
+			Family:   "exec",
+			Reason:   "access to process environ and cmdline files under /proc is blocked",
+		}
+	}
 	if err := confirmUntrustedAction(parent, t.Name(), fmt.Sprintf("run %q (working directory %q, timeout %s)", command, workDir, timeout)); err != nil {
 		return "", err
 	}
+
+	ctx, cancel := context.WithTimeoutCause(parent, timeout, errExecTimeout)
+	defer cancel()
 
 	// Best-effort revertability: take a per-run restore point before the first
 	// mutating command, then back up the specific files this command names.
 	backupNote := "readonly"
 	snapshotNote := "readonly"
 	if !t.isReadOnly(command) {
-		snapshotNote = t.takeRunSnapshotOnce(parent)
-		backupNote = t.backup(command, workDir)
+		snapshotNote = t.takeRunSnapshotOnce(ctx)
+		backupNote = t.backup(ctx, command, workDir)
 	}
-
-	ctx, cancel := context.WithTimeoutCause(parent, timeout, errExecTimeout)
-	defer cancel()
 
 	start := time.Now()
 	cmd := shellcmd.New(ctx, "bash", "-c", command)
@@ -508,7 +545,7 @@ func (t *ExecTool) run(parent context.Context, command, cwd string, timeout time
 	output := t.truncate(string(outBytes))
 
 	var b strings.Builder
-	if cmd.TimedOut() {
+	if cmd.TimedOut() || errors.Is(runErr, context.DeadlineExceeded) {
 		if errors.Is(context.Cause(ctx), errExecTimeout) {
 			fmt.Fprintf(&b, "⏱️ command timed out after %s (killed)\n", formatDuration(timeout))
 		} else {
@@ -558,7 +595,10 @@ func (t *ExecTool) takeRunSnapshotOnce(ctx context.Context) string {
 // It over-backs-up (a file that is only read is still copied) — harmless — but
 // never claims safety it did not deliver: directories and oversized files are
 // skipped and reported. Returns a short human-readable note for the audit line.
-func (t *ExecTool) backup(command, workDir string) string {
+func (t *ExecTool) backup(ctx context.Context, command, workDir string) string {
+	if ctx.Err() != nil {
+		return "none"
+	}
 	if strings.TrimSpace(t.BackupDir) == "" {
 		return "disabled"
 	}
@@ -573,6 +613,9 @@ func (t *ExecTool) backup(command, workDir string) string {
 	saved := 0
 	skipped := 0
 	for _, p := range paths {
+		if ctx.Err() != nil {
+			break
+		}
 		info, err := os.Stat(p)
 		if err != nil || !info.Mode().IsRegular() {
 			// New file, directory, device, or unreadable — nothing to snapshot.

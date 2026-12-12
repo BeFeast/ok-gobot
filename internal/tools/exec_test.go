@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 	"unicode/utf8"
+
+	"ok-gobot/internal/untrusted"
 )
 
 func newTestExecTool(t *testing.T) *ExecTool {
@@ -118,6 +120,87 @@ func TestExecTimeout(t *testing.T) {
 	}
 	if !strings.Contains(out, "timed out") {
 		t.Errorf("expected timed-out notice, got: %q", out)
+	}
+}
+
+func TestExecTimeoutCap(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		requested  string
+		configured time.Duration
+		want       time.Duration
+	}{
+		{"default", "", 0, time.Minute},
+		{"shorter request", "5", 0, 5 * time.Second},
+		{"large request", "600", 0, 2 * time.Minute},
+		{"integer too large for duration", "18446744073709551615", 0, 2 * time.Minute},
+		{"cannot raise hard cap", "600", 10 * time.Minute, 2 * time.Minute},
+		{"can lower cap", "600", 250 * time.Millisecond, 250 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tool := newTestExecTool(t)
+			if tc.configured > 0 {
+				tool.MaxTimeout = tc.configured
+			}
+			ctx := untrusted.WithRun(context.Background())
+			untrusted.Mark(ctx)
+			var action string
+			ctx = WithUntrustedApproval(ctx, func(_ context.Context, detail string) (bool, error) {
+				action = detail
+				return false, nil
+			})
+			_, err := tool.ExecuteJSON(ctx, map[string]string{"command": "echo ready", "timeout": tc.requested})
+			if _, ok := IsToolDenial(err); !ok || !strings.HasSuffix(action, "timeout "+tc.want.String()+")") {
+				t.Fatalf("approval action = %q, err = %v, want timeout %s", action, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestExecKillsCommandAtConfiguredCap(t *testing.T) {
+	tool := newTestExecTool(t)
+	tool.MaxTimeout = time.Second
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	out, err := tool.ExecuteJSON(ctx, map[string]string{"command": "sleep 30", "timeout": "600"})
+	if err != nil || !strings.Contains(out, "command timed out after 1s") {
+		t.Fatalf("output = %q, err = %v", out, err)
+	}
+}
+
+func TestExecDeniesSensitiveProcFiles(t *testing.T) {
+	for _, tc := range []struct {
+		command string
+		cwd     string
+	}{
+		{"cat /proc/123/environ", ""},
+		{"head -c 256 '/proc/self/cmdline' | wc -c", ""},
+		{`cat "/proc/thread-self/environ"`, ""},
+		{"cat /proc/*/cmdline", ""},
+		{"wc -c </proc//self/./environ", ""},
+		{"cat /proc/123/task/456/cmdline", ""},
+		{`cat /proc/"self"/'environ'`, ""},
+		{"cat cmdline", "/proc/self"},
+		{"cat ./self/environ", "/proc"},
+	} {
+		t.Run(tc.command, func(t *testing.T) {
+			tool := newTestExecTool(t)
+			out, err := tool.ExecuteJSON(context.Background(), map[string]string{"command": tc.command, "cwd": tc.cwd})
+			denial, ok := IsToolDenial(err)
+			if !ok || denial.Family != "exec" || !strings.Contains(denial.Reason, "/proc") || out != "" {
+				t.Fatalf("output = %q, err = %v, want exec policy denial", out, err)
+			}
+		})
+	}
+	tool := newTestExecTool(t)
+	if _, err := tool.Execute(context.Background(), "cat", "/proc/self/cmdline"); err == nil {
+		t.Fatal("positional exec allowed a sensitive process file")
+	}
+	for _, command := range []string{"echo /proc/self/status", "echo /proc/cmdline", "echo ./proc/self/environ", "echo /proc/self/cmdline.bak"} {
+		out, err := tool.Execute(context.Background(), command)
+		if err != nil || !strings.Contains(out, "exit=0") {
+			t.Errorf("%q: output = %q, err = %v", command, out, err)
+		}
 	}
 }
 
