@@ -8,7 +8,7 @@
 //	agent:<agentId>:telegram:dm:<userId>
 //
 // The migrator:
-//  1. Reads OpenClaw sessions and message history from the source DB.
+//  1. Reads OpenClaw sessions and message history from SQLite or JSONL.
 //  2. Creates a timestamped backup of the target (gobot) DB.
 //  3. Inserts sessions and messages into the target DB, skipping conflicts.
 //  4. Optionally copies workspace files (personality/soul files) from the
@@ -30,7 +30,7 @@ import (
 
 // Options controls migration behaviour.
 type Options struct {
-	// SourceDB is the path to the OpenClaw SQLite database (required).
+	// SourceDB is the path to the OpenClaw SQLite database or JSONL session directory.
 	SourceDB string
 	// TargetDB is the path to the ok-gobot SQLite database.
 	// Defaults to the gobot storage_path when empty.
@@ -70,6 +70,7 @@ type Report struct {
 	WorkspaceFiles   int
 	KeyMapping       []KeyMapping
 	Errors           []string
+	Warnings         []string
 	DryRun           bool
 	ReportPath       string
 }
@@ -113,7 +114,7 @@ type sourceMessage struct {
 // In dry-run mode no writes are performed.
 func Run(opts Options) (*Report, error) {
 	if opts.SourceDB == "" {
-		return nil, fmt.Errorf("migrate: source database path is required")
+		return nil, fmt.Errorf("migrate: source database or JSONL session directory is required")
 	}
 	if opts.SourceWorkspace != "" && opts.TargetWorkspace == "" {
 		return nil, fmt.Errorf("migrate: target workspace path is required when source workspace is set")
@@ -124,28 +125,19 @@ func Run(opts Options) (*Report, error) {
 
 	report := &Report{DryRun: opts.DryRun}
 
-	// --- Open source database (read-only) ---
-	srcDB, err := sql.Open("sqlite3", "file:"+opts.SourceDB+"?mode=ro")
+	var sessions []sourceSession
+	var messages []sourceMessage
+	var err error
+	if info, statErr := os.Stat(opts.SourceDB); statErr == nil && info.IsDir() {
+		sessions, messages, report.Warnings, err = readJSONLSessions(opts.SourceDB)
+	} else {
+		sessions, messages, err = readSQLiteSource(opts.SourceDB)
+	}
 	if err != nil {
-		return nil, fmt.Errorf("migrate: open source DB: %w", err)
-	}
-	defer srcDB.Close()
-
-	if err := srcDB.Ping(); err != nil {
-		return nil, fmt.Errorf("migrate: cannot access source DB %q: %w", opts.SourceDB, err)
-	}
-
-	// --- Validate source schema ---
-	if err := validateSourceSchema(srcDB); err != nil {
-		return nil, fmt.Errorf("migrate: source schema validation: %w", err)
-	}
-
-	// --- Read sessions from source ---
-	sessions, err := readSessions(srcDB)
-	if err != nil {
-		return nil, fmt.Errorf("migrate: read sessions: %w", err)
+		return nil, err
 	}
 	report.SessionsTotal = len(sessions)
+	report.MessagesTotal = len(messages)
 
 	// Build key mapping
 	for _, s := range sessions {
@@ -156,13 +148,6 @@ func Run(opts Options) (*Report, error) {
 		}
 		report.KeyMapping = append(report.KeyMapping, km)
 	}
-
-	// --- Read messages from source ---
-	messages, err := readMessages(srcDB)
-	if err != nil {
-		return nil, fmt.Errorf("migrate: read messages: %w", err)
-	}
-	report.MessagesTotal = len(messages)
 
 	// --- Collect workspace file list ---
 	var workspaceFiles []string
@@ -273,6 +258,30 @@ func Run(opts Options) (*Report, error) {
 	return report, nil
 }
 
+func readSQLiteSource(path string) ([]sourceSession, []sourceMessage, error) {
+	db, err := sql.Open("sqlite3", "file:"+path+"?mode=ro")
+	if err != nil {
+		return nil, nil, fmt.Errorf("migrate: open source DB: %w", err)
+	}
+	defer db.Close()
+
+	if err := db.Ping(); err != nil {
+		return nil, nil, fmt.Errorf("migrate: cannot access source DB %q: %w", path, err)
+	}
+	if err := validateSourceSchema(db); err != nil {
+		return nil, nil, fmt.Errorf("migrate: source schema validation: %w", err)
+	}
+	sessions, err := readSessions(db)
+	if err != nil {
+		return nil, nil, fmt.Errorf("migrate: read sessions: %w", err)
+	}
+	messages, err := readMessages(db)
+	if err != nil {
+		return nil, nil, fmt.Errorf("migrate: read messages: %w", err)
+	}
+	return sessions, messages, nil
+}
+
 // validateSourceSchema checks that the source DB contains the expected tables.
 // It is lenient: tables may be missing if the OpenClaw installation was minimal.
 func validateSourceSchema(db *sql.DB) error {
@@ -285,7 +294,7 @@ func validateSourceSchema(db *sql.DB) error {
 		set[t] = true
 	}
 	if !set["sessions"] {
-		return fmt.Errorf("source database has no 'sessions' table — is this an OpenClaw database?")
+		return fmt.Errorf("source database has no 'sessions' table; for OpenClaw JSONL stores, pass the sessions directory to --from")
 	}
 	return nil
 }

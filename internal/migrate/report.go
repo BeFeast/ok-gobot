@@ -46,7 +46,7 @@ func renderReport(r *Report, opts Options) string {
 		b.WriteString("**Mode:** apply\n\n")
 	}
 	b.WriteString(fmt.Sprintf("**Date:** %s\n\n", time.Now().Format("2006-01-02 15:04:05 UTC")))
-	b.WriteString(fmt.Sprintf("**Source DB:** `%s`\n\n", opts.SourceDB))
+	b.WriteString(fmt.Sprintf("**Source:** `%s`\n\n", opts.SourceDB))
 	if opts.TargetDB != "" {
 		b.WriteString(fmt.Sprintf("**Target DB:** `%s`\n\n", opts.TargetDB))
 	}
@@ -117,6 +117,14 @@ func renderReport(r *Report, opts Options) string {
 		}
 		if r.MessagesSkipped > 0 {
 			b.WriteString(fmt.Sprintf("- **%d message(s)** skipped (duplicate or missing session)\n", r.MessagesSkipped))
+		}
+		b.WriteString("\n")
+	}
+
+	if len(r.Warnings) > 0 {
+		b.WriteString("## Source Warnings\n\n")
+		for _, warning := range r.Warnings {
+			fmt.Fprintf(&b, "- %s\n", warning)
 		}
 		b.WriteString("\n")
 	}
