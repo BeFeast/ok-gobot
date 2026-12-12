@@ -102,12 +102,13 @@ type sourceSession struct {
 	UpdatedAt       string
 }
 
-// sourceMessage holds a row from the OpenClaw session_messages table.
+// sourceMessage holds a message from an OpenClaw source.
 type sourceMessage struct {
 	ChatID    int64
 	Role      string
 	Content   string
 	CreatedAt string
+	JSONLKey  string // Empty for the SQLite source.
 }
 
 // Run executes the migration according to opts and returns a Report.
@@ -128,7 +129,9 @@ func Run(opts Options) (*Report, error) {
 	var sessions []sourceSession
 	var messages []sourceMessage
 	var err error
-	if info, statErr := os.Stat(opts.SourceDB); statErr == nil && info.IsDir() {
+	info, statErr := os.Stat(opts.SourceDB)
+	isJSONL := statErr == nil && info.IsDir()
+	if isJSONL {
 		sessions, messages, report.Warnings, err = readJSONLSessions(opts.SourceDB)
 	} else {
 		sessions, messages, err = readSQLiteSource(opts.SourceDB)
@@ -214,6 +217,11 @@ func Run(opts Options) (*Report, error) {
 	// Ensure target schema is compatible.
 	if err := ensureTargetSchema(dstDB); err != nil {
 		return report, fmt.Errorf("migrate: ensure target schema: %w", err)
+	}
+	if isJSONL && len(messages) > 0 {
+		if err := ensureJSONLMessageIdentity(dstDB); err != nil {
+			return report, fmt.Errorf("migrate: ensure JSONL message identity: %w", err)
+		}
 	}
 
 	// --- Migrate sessions ---
@@ -495,6 +503,23 @@ func ensureTargetSchema(db *sql.DB) error {
 	return nil
 }
 
+func ensureJSONLMessageIdentity(db *sql.DB) error {
+	columns, err := columnNames(db, "session_messages")
+	if err != nil {
+		return err
+	}
+	if !columns["openclaw_jsonl_key"] {
+		// Another importer may add the column after the schema inspection.
+		if _, err := db.Exec(`ALTER TABLE session_messages ADD COLUMN openclaw_jsonl_key TEXT`); err != nil &&
+			!strings.Contains(err.Error(), "duplicate column name: openclaw_jsonl_key") {
+			return err
+		}
+	}
+	_, err = db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_session_messages_openclaw_jsonl
+		ON session_messages (chat_id, openclaw_jsonl_key)`)
+	return err
+}
+
 // insertSession inserts a session into the target DB.
 // Returns (true, nil) when inserted, (false, nil) when skipped (already exists).
 func insertSession(db *sql.DB, s sourceSession) (bool, error) {
@@ -547,6 +572,19 @@ func insertMessage(db *sql.DB, m sourceMessage) (bool, error) {
 	}
 	if err != nil {
 		return false, err
+	}
+
+	if m.JSONLKey != "" {
+		result, err := db.Exec(`
+			INSERT INTO session_messages (session_id, chat_id, role, content, created_at, openclaw_jsonl_key)
+			VALUES (?, ?, ?, ?, ?, ?)
+			ON CONFLICT(chat_id, openclaw_jsonl_key) DO NOTHING
+		`, sessionID, m.ChatID, m.Role, m.Content, m.CreatedAt, m.JSONLKey)
+		if err != nil {
+			return false, err
+		}
+		inserted, err := result.RowsAffected()
+		return inserted == 1, err
 	}
 
 	var existing int

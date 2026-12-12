@@ -46,6 +46,7 @@ type transcriptRecord struct {
 }
 
 type transcriptMessage struct {
+	ID        string
 	Role      string
 	Content   json.RawMessage
 	Timestamp int64 // Unix milliseconds
@@ -62,7 +63,7 @@ func readJSONLSessions(dir string) ([]sourceSession, []sourceMessage, []string, 
 	}
 
 	byChat := make(map[int64]*sourceSession)
-	seen := make(map[sourceMessage]struct{})
+	seen := make(map[string]struct{})
 	var messages []sourceMessage
 	for _, entry := range entries {
 		name := entry.Name()
@@ -88,10 +89,10 @@ func readJSONLSessions(dir string) ([]sourceSession, []sourceMessage, []string, 
 			current.UpdatedAt = session.UpdatedAt
 		}
 		for _, message := range transcript {
-			if _, duplicate := seen[message]; duplicate {
+			if _, duplicate := seen[message.JSONLKey]; duplicate {
 				continue
 			}
-			seen[message] = struct{}{}
+			seen[message.JSONLKey] = struct{}{}
 			messages = append(messages, message)
 			current.MessageCount++
 		}
@@ -225,11 +226,13 @@ func readTranscript(path string, chatIDs map[string]int64) (sourceSession, []sou
 
 	var session sourceSession
 	var messages []sourceMessage
-	var malformed int
+	var malformed, messagePosition int
+	var sessionID, warning string
 	var startedAt time.Time
 	// Read one line at a time without Scanner's size limit. A single message
 	// can contain a large attachment even though only text is imported.
 	reader := bufio.NewReader(f)
+transcript:
 	for {
 		line, readErr := reader.ReadBytes('\n')
 		if readErr != nil && readErr != io.EOF {
@@ -242,18 +245,21 @@ func readTranscript(path string, chatIDs map[string]int64) (sourceSession, []sou
 				malformed++
 			case session.ChatID == 0:
 				if record.Type != "session" || record.ID == "" {
-					return sourceSession{}, nil, "", nil
+					break transcript
 				}
+				sessionID = record.ID
 				session.ChatID = chatIDs[record.ID]
 				if session.ChatID == 0 {
-					return sourceSession{}, nil, "skipped transcript without a unique Telegram chat in sessions.json", nil
+					warning = "skipped transcript without a unique Telegram chat in sessions.json"
+					break transcript
 				}
 				startedAt = record.Timestamp
 				if !startedAt.IsZero() {
 					session.UpdatedAt = formatTranscriptTime(startedAt)
 				}
 			case record.Type == "message":
-				message, invalid := readTranscriptMessage(record, session.ChatID, startedAt)
+				messagePosition++
+				message, invalid := readTranscriptMessage(record, session.ChatID, startedAt, sessionID, messagePosition)
 				if invalid {
 					malformed++
 				} else if message.Content != "" {
@@ -268,14 +274,19 @@ func readTranscript(path string, chatIDs map[string]int64) (sourceSession, []sou
 			break
 		}
 	}
-	var warning string
+	if session.ChatID == 0 && warning == "" {
+		warning = "skipped transcript without a valid session header"
+	}
 	if malformed > 0 {
-		warning = fmt.Sprintf("skipped %d malformed JSONL records", malformed)
+		if warning != "" {
+			warning += "; "
+		}
+		warning += fmt.Sprintf("skipped %d malformed JSONL records", malformed)
 	}
 	return session, messages, warning, nil
 }
 
-func readTranscriptMessage(record transcriptRecord, chatID int64, startedAt time.Time) (sourceMessage, bool) {
+func readTranscriptMessage(record transcriptRecord, chatID int64, startedAt time.Time, sessionID string, position int) (sourceMessage, bool) {
 	var message transcriptMessage
 	if json.Unmarshal(record.Message, &message) != nil || message.Role == "" {
 		return sourceMessage{}, true
@@ -314,7 +325,22 @@ func readTranscriptMessage(record transcriptRecord, chatID int64, startedAt time
 	if timestamp.IsZero() {
 		return sourceMessage{}, true
 	}
-	return sourceMessage{ChatID: chatID, Role: message.Role, Content: content, CreatedAt: formatTranscriptTime(timestamp)}, false
+	id := record.ID
+	if id == "" {
+		id = message.ID
+	}
+	key := "id:" + id
+	if id == "" {
+		// A transcript's message positions are stable when new records are appended.
+		key = "position:" + strconv.Itoa(position)
+	}
+	return sourceMessage{
+		ChatID:    chatID,
+		Role:      message.Role,
+		Content:   content,
+		CreatedAt: formatTranscriptTime(timestamp),
+		JSONLKey:  strconv.Quote(sessionID) + ":" + key,
+	}, false
 }
 
 func formatTranscriptTime(timestamp time.Time) string {

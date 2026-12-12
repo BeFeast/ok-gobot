@@ -80,12 +80,12 @@ func TestJSONLDryRun(t *testing.T) {
 		t.Fatalf("key mapping = %+v, want %+v", report.KeyMapping, wantKeys)
 	}
 	warnings := strings.Join(report.Warnings, "\n")
-	for _, want := range []string{"1 malformed index entries", "2 malformed JSONL records", "ambiguous-session.jsonl", "unindexed.jsonl", "other-channel.jsonl", "invalid-id.jsonl"} {
+	for _, want := range []string{"1 malformed index entries", "2 malformed JSONL records", "ambiguous-session.jsonl", "unindexed.jsonl", "other-channel.jsonl", "invalid-id.jsonl", "other.jsonl: skipped transcript without a valid session header"} {
 		if !strings.Contains(warnings, want) {
 			t.Errorf("missing warning %q in %q", want, warnings)
 		}
 	}
-	if strings.Contains(warnings, ".trajectory.jsonl") || strings.Contains(warnings, "other.jsonl") {
+	if strings.Contains(warnings, ".trajectory.jsonl") {
 		t.Errorf("unexpected auxiliary file warning in %q", warnings)
 	}
 	entries, err := os.ReadDir(targetDir)
@@ -163,5 +163,82 @@ func TestJSONLWithoutIndex(t *testing.T) {
 	}
 	if report.SessionsTotal != 0 || report.MessagesTotal != 0 || len(report.Warnings) != 2 {
 		t.Fatalf("unexpected report for unindexed transcript: %+v", report)
+	}
+}
+
+func TestJSONLPreservesIdenticalMessages(t *testing.T) {
+	dir := t.TempDir()
+	writeFixture(t, dir, "sessions.json", `{
+		"agent:main:telegram:direct:31":{"sessionId":"first"},
+		"agent:main:telegram:default:direct:31":{"sessionId":"second"}
+	}`)
+	const records = `{"type":"session","id":"first","timestamp":"2026-01-01T00:00:00Z"}
+{"type":"message","id":"a","message":{"role":"user","content":"ok"}}
+{"type":"message","id":"b","message":{"role":"user","content":"ok"}}
+{"type":"message","message":{"id":"c","role":"user","content":"ok"}}
+{"type":"message","message":{"role":"user","content":"ok"}}
+{"type":"message","message":{"role":"user","content":"ok"}}
+`
+	writeFixture(t, dir, "first.jsonl", records)
+	writeFixture(t, dir, "first-copy.jsonl", records)
+	writeFixture(t, dir, "second.jsonl", `{"type":"session","id":"second","timestamp":"2026-01-01T00:00:00Z"}
+{"type":"message","id":"a","message":{"role":"user","content":"ok"}}
+`)
+
+	opts := migrate.Options{SourceDB: dir, TargetDB: createSourceDB(t, t.TempDir()), DryRun: true}
+	plan, err := migrate.Run(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.SessionsTotal != 1 || plan.MessagesTotal != 6 {
+		t.Fatalf("unexpected dry-run counts: %+v", plan)
+	}
+	opts.DryRun = false
+	run := func(wantMigrated, wantSkipped int) {
+		t.Helper()
+		report, err := migrate.Run(opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if report.MessagesMigrated != wantMigrated || report.MessagesSkipped != wantSkipped || len(report.Errors) != 0 {
+			t.Fatalf("unexpected apply counts: %+v", report)
+		}
+	}
+	run(6, 0)
+	run(0, 6)
+	writeFixture(t, dir, "first.jsonl", records+`{"type":"message","message":{"role":"user","content":"ok"}}`)
+	run(1, 6)
+	run(0, 7)
+
+	db, err := sql.Open("sqlite3", opts.TargetDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var count int
+	err = db.QueryRow(`SELECT COUNT(*) FROM session_messages WHERE chat_id = 31
+		AND role = 'user' AND content = 'ok' AND created_at = '2026-01-01T00:00:00.000000000Z'`).Scan(&count)
+	if err != nil || count != 7 {
+		t.Fatalf("identical messages stored = %d, err = %v", count, err)
+	}
+}
+
+func TestJSONLWarnsWhenHeaderIsMalformed(t *testing.T) {
+	dir := t.TempDir()
+	writeFixture(t, dir, "sessions.json", `{"agent:main:telegram:direct:31":{"sessionId":"session-id"}}`)
+	writeFixture(t, dir, "broken-header.jsonl", `{"type":"session","id":
+{"type":"message","id":"a","message":{"role":"user","content":"hello"}}
+`)
+	writeFixture(t, dir, "only-malformed.jsonl", `{broken`)
+	report, err := migrate.Run(migrate.Options{SourceDB: dir, DryRun: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"broken-header.jsonl: skipped transcript without a valid session header; skipped 1 malformed JSONL records",
+		"only-malformed.jsonl: skipped transcript without a valid session header; skipped 1 malformed JSONL records",
+	}
+	if report.SessionsTotal != 0 || report.MessagesTotal != 0 || !slices.Equal(report.Warnings, want) {
+		t.Fatalf("unexpected malformed-header report: %+v", report)
 	}
 }
