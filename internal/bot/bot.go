@@ -20,6 +20,7 @@ import (
 	"ok-gobot/internal/gmailtriage"
 	"ok-gobot/internal/logger"
 	"ok-gobot/internal/memory"
+	"ok-gobot/internal/messages"
 	"ok-gobot/internal/runtime"
 	"ok-gobot/internal/storage"
 	"ok-gobot/internal/supervisor"
@@ -47,6 +48,7 @@ type Bot struct {
 	streamingAI           ai.StreamingClient
 	aiConfig              AIConfig
 	personality           *agent.Personality
+	messages              *messages.Catalog
 	agentRegistry         *agent.AgentRegistry
 	toolRegistry          *tools.Registry
 	safety                *agent.Safety
@@ -171,7 +173,12 @@ func New(token string, store *storage.Store, jobService *runtime.JobService, aiC
 		log.Printf("[startup] browser profiles invalid, falling back to local Chrome: %v", err)
 		browserProfiles = nil
 	}
+	catalog, err := messages.Load(personality.BasePath)
+	if err != nil {
+		log.Printf("[startup] message catalog: %v", err)
+	}
 	toolsConfig := &tools.ToolsConfig{
+		Messages:         catalog,
 		OpenAIAPIKey:     aiCfg.APIKey,
 		TTSProvider:      ttsCfg.Provider,
 		TTSVoice:         ttsCfg.DefaultVoice,
@@ -232,6 +239,7 @@ func New(token string, store *storage.Store, jobService *runtime.JobService, aiC
 		streamingAI:           streamingClient,
 		aiConfig:              aiCfg,
 		personality:           personality,
+		messages:              catalog,
 		agentRegistry:         agentRegistry,
 		toolRegistry:          toolRegistry,
 		safety:                agent.NewSafety(),

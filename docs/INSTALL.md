@@ -121,6 +121,26 @@ ok-gobot-assets/
     skills/                       # optional skill plugins
 ```
 
+### Personality messages
+
+Add an optional `messages.yaml` next to `SOUL.md` to customize video summary
+notices and image generation responses. The bot reads it at startup.
+
+```yaml
+video_summary.started: "🎬 On it. I’ll send the Scribe link when it’s ready."
+video_summary.queued: "📬 Queued in Scribe: {queue_link}"
+image_gen.generated: |-
+  🖼️ Image ready
+  Prompt: {prompt}
+  File: {file}
+```
+
+Values are plain text and must include all named placeholders for their key.
+Use only the keys and placeholders defined in the built-in catalog at
+`internal/messages/catalog.go`. Missing or invalid entries use built-in wording,
+and startup logs report invalid entries. A YAML syntax error falls back to the
+entire built-in catalog.
+
 ### Initial Setup
 
 ```bash

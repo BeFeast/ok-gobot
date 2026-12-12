@@ -16,6 +16,7 @@ import (
 	"ok-gobot/internal/ai"
 	"ok-gobot/internal/browser"
 	"ok-gobot/internal/memory"
+	"ok-gobot/internal/messages"
 	"ok-gobot/internal/recommend"
 	"ok-gobot/internal/shellcmd"
 	"ok-gobot/internal/untrusted"
@@ -673,7 +674,8 @@ type ToolsConfig struct {
 	EmergencyStop        EmergencyStopProvider
 	AIClient             ai.Client                              // used by frontend_verify for LLM-based visual comparison
 	SkillVersionSaveFunc func(root *os.Root, path string) error // optional: called before SKILL.md is written or patched
-	ImageGen             ImageGenSettings                       // native image_gen defaults (model/size/quality)
+	Messages             *messages.Catalog
+	ImageGen             ImageGenSettings // native image_gen defaults (model/size/quality)
 }
 
 // LoadFromConfig loads tools from TOOLS.md
@@ -819,9 +821,13 @@ func LoadFromConfigWithOptions(basePath string, cfg *ToolsConfig) (*Registry, er
 		// Image generation tool: prefer the AI backend's native capability
 		// (ChatGPT subscription OAuth); fall back to the DALL-E API key path.
 		if igc, ok := ai.AsImageGenerator(cfg.AIClient); ok {
-			registry.Register(NewNativeImageTool(igc, cfg.ImageGen.Model, cfg.ImageGen.Size, cfg.ImageGen.Quality))
+			tool := NewNativeImageTool(igc, cfg.ImageGen.Model, cfg.ImageGen.Size, cfg.ImageGen.Quality)
+			tool.messages = cfg.Messages
+			registry.Register(tool)
 		} else if cfg.OpenAIAPIKey != "" {
-			registry.Register(NewImageTool(cfg.OpenAIAPIKey, cfg.OpenAIBaseURL))
+			tool := NewImageTool(cfg.OpenAIAPIKey, cfg.OpenAIBaseURL)
+			tool.messages = cfg.Messages
+			registry.Register(tool)
 		}
 
 		// TTS tool
