@@ -135,7 +135,8 @@ func TestNonAudioDocumentIgnoresAudioPipeline(t *testing.T) {
 	}
 }
 
-// fakeScribe serves the upload/poll API. uploadStatus != 0 rejects uploads.
+// fakeScribe serves the upload, poll and transcript artifact API.
+// uploadStatus != 0 rejects uploads.
 func fakeScribe(t *testing.T, uploadStatus int, uploads chan<- string) *httptest.Server {
 	t.Helper()
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -158,6 +159,10 @@ func fakeScribe(t *testing.T, uploadStatus int, uploads chan<- string) *httptest
 			_, _ = w.Write([]byte(`{"job_id":900,"status":"queued"}`))
 		case r.URL.Path == "/jobs/900":
 			_, _ = w.Write([]byte(`{"status":"done","transcript":{"id":631,"title":"WhatsApp voice note"}}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/transcripts/631/summary.md":
+			_, _ = w.Write([]byte("# Summary\n\nFixture summary"))
+		case r.Method == http.MethodGet && r.URL.Path == "/transcripts/631/transcript.md":
+			_, _ = w.Write([]byte("# Transcript\n\nFixture transcript"))
 		default:
 			t.Errorf("unexpected Scribe endpoint: %s %s", r.Method, r.URL.Path)
 			http.NotFound(w, r)

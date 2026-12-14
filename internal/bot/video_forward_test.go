@@ -4,10 +4,17 @@ import (
 	"bytes"
 	"errors"
 	"log"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"gopkg.in/telebot.v4"
+
+	"ok-gobot/internal/config"
+	"ok-gobot/internal/runtime"
 )
 
 func TestTranscribableDocument(t *testing.T) {
@@ -134,5 +141,62 @@ func TestHandleForwardedVideoRejectsNonMediaDocument(t *testing.T) {
 	})
 	if !strings.Contains(out, "reason=no_media_track") {
 		t.Fatalf("log = %q, want the no-media terminal reason", out)
+	}
+}
+
+func TestForwardedVideoReadyReplyShowsUploadElapsed(t *testing.T) {
+	// The fake Telegram API serves fixture bytes. Stub ffprobe to route them
+	// as a 15-second video with audio, without requiring FFmpeg.
+	bin := t.TempDir()
+	probe := `#!/bin/sh
+printf '%s\n' '{"streams":[{"codec_type":"video"},{"codec_type":"audio"}],"format":{"duration":"15.0"}}'
+`
+	if err := os.WriteFile(filepath.Join(bin, "ffprobe"), []byte(probe), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	uploads := make(chan string, 1)
+	scribe := fakeScribe(t, 0, uploads)
+	t.Cleanup(scribe.Close)
+	tg := newFakeTelegramAPI(t)
+	b, _ := newChatPolicyTestBot(t, tg, "standby")
+	b.ctx = t.Context()
+	b.jobService = runtime.NewJobService(b.store)
+	b.videoSummaryConfig = config.VideoSummaryConfig{
+		ScribeURL:    scribe.URL,
+		VaultDir:     t.TempDir(),
+		PollInterval: "1ms",
+		Timeout:      "5s",
+	}
+	c := newForwardTestContext(&telebot.Message{
+		ID:             1,
+		OriginalSender: &telebot.User{ID: 789},
+		Video:          &telebot.Video{File: telebot.File{FileID: "forwarded-video", FileSize: 1024}},
+	})
+
+	start := time.Now()
+	if err := b.handleUnsupportedMessage(t.Context(), c); err != nil {
+		t.Fatal(err)
+	}
+	reply := tg.waitForText(t, "Video summary ready", 5*time.Second)
+	maxSeconds := int(time.Since(start).Round(time.Second) / time.Second)
+	link := "[Open finished Scribe job](" + scribe.URL + "/#/transcript/631) · "
+	_, elapsed, hasLink := strings.Cut(reply.Text, link)
+	secondsText, hasUnit := strings.CutSuffix(elapsed, "s")
+	seconds, err := strconv.Atoi(secondsText)
+	if !hasLink || !hasUnit || err != nil || seconds < 0 || seconds > maxSeconds {
+		t.Fatalf("ready reply = %q, want the finished Scribe link and elapsed seconds in [0, %d]", reply.Text, maxSeconds)
+	}
+	t.Logf("ready reply reports %s", elapsed)
+
+	select {
+	case upload := <-uploads:
+		_, data, _ := strings.Cut(upload, ":")
+		if data != string(testPhoto("forwarded-video")) {
+			t.Fatal("Scribe did not receive the Telegram file bytes")
+		}
+	default:
+		t.Fatal("no Scribe upload")
 	}
 }
