@@ -225,3 +225,71 @@ func TestReadSecretFile(t *testing.T) {
 		t.Fatal("two-line token accepted")
 	}
 }
+
+func TestParseRequestDetailUrgencyAndPaging(t *testing.T) {
+	raw := []byte(`{
+		"projection": {
+			"thread": {"id": "thread-1"},
+			"runtimeRequests": [
+				{
+					"id": "req-1",
+					"kind": "user_input",
+					"status": "pending",
+					"urgency": "urgent",
+					"paging": "page",
+					"responseCapability": {"type": "live"}
+				}
+			],
+			"visibleTurnItems": [
+				{
+					"type": "user_input_request",
+					"requestId": "req-1",
+					"questions": [
+						{
+							"id": "approve",
+							"header": "Approval",
+							"question": "Approve rollback?",
+							"options": [{"label": "Approve", "description": "Run rollback"}],
+							"urgency": "urgent",
+							"paging": "page"
+						},
+						{
+							"id": "followup",
+							"header": "Follow-up",
+							"question": "Schedule post-mortem?",
+							"options": [{"label": "Tomorrow", "description": "Next business day"}],
+							"required": true,
+							"urgency": "deferrable",
+							"paging": "silent"
+						}
+					]
+				}
+			]
+		}
+	}`)
+	d, err := parseRequestDetail(raw, "thread-1", "req-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Urgency != UrgencyUrgent || d.Paging != PagingPage || d.Deferrable() {
+		t.Fatalf("request signal: %+v", d)
+	}
+	if len(d.Questions) != 2 {
+		t.Fatalf("questions: %+v", d.Questions)
+	}
+	if d.Questions[0].Urgency != UrgencyUrgent || d.Questions[0].Paging != PagingPage || d.Questions[0].Deferrable() {
+		t.Fatalf("q0 signal: %+v", d.Questions[0])
+	}
+	q1 := d.Questions[1]
+	if q1.Urgency != UrgencyDeferrable || q1.Paging != PagingSilent || !q1.Deferrable() || q1.Required == nil || !*q1.Required {
+		t.Fatalf("q1 signal: %+v", q1)
+	}
+
+	var th Thread
+	if err := json.Unmarshal([]byte(`{"id":"t1","pendingRuntimeRequest":{"id":"r1","kind":"user_input","urgency":"deferrable","paging":"silent"}}`), &th); err != nil {
+		t.Fatal(err)
+	}
+	if th.Pending == nil || th.Pending.Urgency != UrgencyDeferrable || th.Pending.Paging != PagingSilent || !th.Pending.Deferrable() {
+		t.Fatalf("shell pending signal: %+v", th.Pending)
+	}
+}
