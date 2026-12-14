@@ -263,10 +263,7 @@ func (s *Service) isIncidentWatched(threadID string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	t, ok := s.threads[threadID]
-	if !ok {
-		return s.watch[threadID] && !s.cfg.Threads[threadID]
-	}
-	return s.incidentWatched(t)
+	return ok && s.incidentWatched(t)
 }
 
 func (s *Service) pendingDeferrable(threadID, requestID string) bool {
@@ -543,12 +540,12 @@ func (s *Service) buildCards(ctx context.Context, r Request) ([]QuestionCard, er
 			return nil, nil
 		}
 		var urgent []Question
-		hasDeferred := false
 		hasRequiredDeferred := false
 		for _, q := range detail.Questions {
 			if q.Deferrable() {
-				hasDeferred = true
-				if q.Required != nil && *q.Required {
+				required := q.Required != nil && *q.Required
+				// T3 message responses require every answer unless the question explicitly opts out.
+				if required || (q.Required == nil && detail.Capability == CapabilityMessage) {
 					hasRequiredDeferred = true
 				}
 				continue
@@ -559,7 +556,8 @@ func (s *Service) buildCards(ctx context.Context, r Request) ([]QuestionCard, er
 			s.suppressRequest(r)
 			return nil, nil
 		}
-		if hasDeferred && hasRequiredDeferred {
+		// Only mixed requests need a notice. Fully deferrable requests stay in T3.
+		if hasRequiredDeferred {
 			return notice(mixedRequiredNotice(urgent))
 		}
 		questions = urgent

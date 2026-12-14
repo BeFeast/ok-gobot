@@ -61,6 +61,13 @@ func (f *fakeT3) Respond(_ context.Context, threadID, requestID string, answers 
 	if f.respondErr != nil {
 		return f.respondErr
 	}
+	if detail := f.details[requestID]; detail.Capability == CapabilityMessage {
+		for _, q := range detail.Questions {
+			if _, answered := answers[q.ID]; !answered && (q.Required == nil || *q.Required) {
+				return ErrRejected
+			}
+		}
+	}
 	f.responds = append(f.responds, map[string]any{"thread": threadID, "request": requestID, "answers": answers})
 	return nil
 }
@@ -904,15 +911,28 @@ func TestStuckSendingPagesAreRequeued(t *testing.T) {
 }
 
 func TestIncidentMixedMultiQuestionSkipsDeferrableFollowUp(t *testing.T) {
+	for _, capability := range []string{CapabilityLive, CapabilityMessage} {
+		t.Run(capability, func(t *testing.T) {
+			testIncidentMixedMultiQuestionSkipsDeferrableFollowUp(t, capability)
+		})
+	}
+}
+
+func testIncidentMixedMultiQuestionSkipsDeferrableFollowUp(t *testing.T, capability string) {
+	t.Helper()
 	h := newHarness(t)
 	urgentQ := question("approve", false, "Approve", "Abort")
 	urgentQ.Urgency = UrgencyUrgent
 	urgentQ.Paging = PagingPage
 	deferredQ := question("followup", false, "Later", "Skip")
 	deferredQ.Urgency = UrgencyDeferrable
+	if capability == CapabilityMessage {
+		optional := false
+		deferredQ.Required = &optional
+	}
 
 	h.t3.details["r1"] = RequestDetail{
-		Kind: KindUserInput, Status: "pending", Capability: CapabilityLive,
+		Kind: KindUserInput, Status: "pending", Capability: capability,
 		Urgency: UrgencyUrgent, Paging: PagingPage,
 		Questions: []Question{urgentQ, deferredQ},
 	}
@@ -946,16 +966,28 @@ func TestIncidentMixedMultiQuestionSkipsDeferrableFollowUp(t *testing.T) {
 }
 
 func TestIncidentMixedMultiQuestionWithRequiredDeferrableDirectsToT3(t *testing.T) {
+	required := true
+	t.Run("live explicitly required", func(t *testing.T) {
+		testIncidentMixedMultiQuestionDirectsToT3(t, CapabilityLive, &required)
+	})
+	t.Run("message required by default", func(t *testing.T) {
+		testIncidentMixedMultiQuestionDirectsToT3(t, CapabilityMessage, nil)
+	})
+}
+
+func testIncidentMixedMultiQuestionDirectsToT3(t *testing.T, capability string, required *bool) {
+	t.Helper()
 	h := newHarness(t)
 	h.svc.cfg.ThreadLink = threadLinkTemplate
-	reqTrue := true
 	urgentQ := question("approve", false, "Approve", "Abort")
 	urgentQ.Urgency = UrgencyUrgent
 	deferredQ := question("followup", false, "Tomorrow", "Next week")
 	deferredQ.Urgency = UrgencyDeferrable
-	deferredQ.Required = &reqTrue
+	deferredQ.Required = required
 
-	h.t3.details["r1"] = live(urgentQ, deferredQ)
+	detail := live(urgentQ, deferredQ)
+	detail.Capability = capability
+	h.t3.details["r1"] = detail
 	h.snapshot(thread("w1", "Worker #12", pending("r1", h.now)))
 	if _, err := h.svc.Notify(NotifyRequest{ThreadID: "w1", Level: LevelShowstopper, Text: "incident blocker"}); err != nil {
 		t.Fatal(err)
