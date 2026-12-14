@@ -56,26 +56,21 @@ func TestOneShotJobAutoDisablesAfterFiring(t *testing.T) {
 	store := newTestStore(t)
 	t.Cleanup(func() { store.Close() }) //nolint:errcheck
 
-	var fired atomic.Int32
+	var fired int
 	sched := NewScheduler(store, func(_ context.Context, _ storage.CronJob, _ *delegation.Job) error {
-		fired.Add(1)
+		fired++
 		return nil
 	})
 
-	fireAt := time.Now().Add(150 * time.Millisecond)
+	now := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
+	fireAt := now.Add(time.Minute)
+	sched.now = func() time.Time { return now }
 	sched.scheduleParser = func(expr string) (cron.Schedule, error) {
 		if expr == "@once" {
 			return oneShotSchedule{target: fireAt}, nil
 		}
 		return nativeParser.Parse(expr)
 	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	if err := sched.Start(ctx); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	t.Cleanup(sched.Stop)
 
 	id, err := sched.AddJob("@once", "one-shot task", 42)
 	if err != nil {
@@ -87,16 +82,16 @@ func TestOneShotJobAutoDisablesAfterFiring(t *testing.T) {
 		t.Fatalf("before fire: found=%v job=%+v, want enabled with persisted next_run", found, before)
 	}
 
-	waitForCondition(t, 3*time.Second, "one-shot job to fire and auto-disable", func() bool {
-		if fired.Load() == 0 {
-			return false
-		}
-		job, ok := storedJob(t, store, id)
-		return ok && !job.Enabled && job.NextRun == ""
-	})
+	// Advance past setup before running the registered callback synchronously.
+	now = fireAt
+	fireScheduledJob(t, sched, id)
 
-	if got := fired.Load(); got != 1 {
-		t.Fatalf("fire count = %d, want 1", got)
+	if fired != 1 {
+		t.Fatalf("fire count = %d, want 1", fired)
+	}
+	after, found := storedJob(t, store, id)
+	if !found || after.Enabled || after.NextRun != "" {
+		t.Fatalf("after fire: found=%v job=%+v, want disabled with empty next_run", found, after)
 	}
 	if _, err := sched.GetNextRun(id); err == nil {
 		t.Fatalf("GetNextRun(%d) succeeded after auto-disable, want error", id)
