@@ -512,7 +512,7 @@ func (s *Service) buildCards(ctx context.Context, r Request) ([]QuestionCard, er
 	}
 	incident := s.isIncidentWatched(r.ThreadID)
 	if incident && s.pendingDeferrable(r.ThreadID, r.RequestID) {
-		s.suppressRequestLocked(r)
+		s.suppressRequest(r)
 		return nil, nil
 	}
 	if r.Kind != KindUserInput {
@@ -539,7 +539,7 @@ func (s *Service) buildCards(ctx context.Context, r Request) ([]QuestionCard, er
 	questions := detail.Questions
 	if incident {
 		if detail.Deferrable() {
-			s.suppressRequestLocked(r)
+			s.suppressRequest(r)
 			return nil, nil
 		}
 		var urgent []Question
@@ -556,7 +556,7 @@ func (s *Service) buildCards(ctx context.Context, r Request) ([]QuestionCard, er
 			urgent = append(urgent, q)
 		}
 		if len(urgent) == 0 {
-			s.suppressRequestLocked(r)
+			s.suppressRequest(r)
 			return nil, nil
 		}
 		if hasDeferred && hasRequiredDeferred {
@@ -567,7 +567,8 @@ func (s *Service) buildCards(ctx context.Context, r Request) ([]QuestionCard, er
 	return s.store.SaveCards(r.RequestID, detail.Capability, s.cfg.ChatID, questions)
 }
 
-func (s *Service) suppressRequestLocked(r Request) {
+// Request lock held; acquires s.mu internally.
+func (s *Service) suppressRequest(r Request) {
 	s.mu.Lock()
 	s.unmarkOpen(r.ThreadID, r.RequestID)
 	s.mu.Unlock()
