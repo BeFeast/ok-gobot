@@ -10,10 +10,11 @@ import (
 
 // Request statuses.
 const (
-	ReqWaiting  = "waiting"  // seen; not every card delivered yet
-	ReqPaged    = "paged"    // every card delivered to Telegram
-	ReqAnswered = "answered" // answered from Telegram
-	ReqClosed   = "closed"   // resolved elsewhere (or gone) before an answer from Telegram
+	ReqWaiting    = "waiting"    // seen; not every card delivered yet
+	ReqPaged      = "paged"      // every card delivered to Telegram
+	ReqAnswered   = "answered"   // answered from Telegram
+	ReqClosed     = "closed"     // resolved elsewhere (or gone) before an answer from Telegram
+	ReqSuppressed = "suppressed" // deferrable/silent request suppressed during incident escalation
 )
 
 // Page statuses.

@@ -61,6 +61,13 @@ func (f *fakeT3) Respond(_ context.Context, threadID, requestID string, answers 
 	if f.respondErr != nil {
 		return f.respondErr
 	}
+	if detail := f.details[requestID]; detail.Capability == CapabilityMessage {
+		for _, q := range detail.Questions {
+			if _, answered := answers[q.ID]; !answered && (q.Required == nil || *q.Required) {
+				return ErrRejected
+			}
+		}
+	}
 	f.responds = append(f.responds, map[string]any{"thread": threadID, "request": requestID, "answers": answers})
 	return nil
 }
@@ -900,5 +907,251 @@ func TestStuckSendingPagesAreRequeued(t *testing.T) {
 	h.advance(11 * time.Minute)
 	if len(h.tg.sent) != 1 {
 		t.Fatalf("stuck page not re-sent: %d", len(h.tg.sent))
+	}
+}
+
+func TestIncidentMixedMultiQuestionSkipsDeferrableFollowUp(t *testing.T) {
+	for _, capability := range []string{CapabilityLive, CapabilityMessage} {
+		t.Run(capability, func(t *testing.T) {
+			testIncidentMixedMultiQuestionSkipsDeferrableFollowUp(t, capability)
+		})
+	}
+}
+
+func testIncidentMixedMultiQuestionSkipsDeferrableFollowUp(t *testing.T, capability string) {
+	t.Helper()
+	h := newHarness(t)
+	urgentQ := question("approve", false, "Approve", "Abort")
+	urgentQ.Urgency = UrgencyUrgent
+	urgentQ.Paging = PagingPage
+	deferredQ := question("followup", false, "Later", "Skip")
+	deferredQ.Urgency = UrgencyDeferrable
+	if capability == CapabilityMessage {
+		optional := false
+		deferredQ.Required = &optional
+	}
+
+	h.t3.details["r1"] = RequestDetail{
+		Kind: KindUserInput, Status: "pending", Capability: capability,
+		Urgency: UrgencyUrgent, Paging: PagingPage,
+		Questions: []Question{urgentQ, deferredQ},
+	}
+	p := pending("r1", h.now)
+	p.Urgency = UrgencyUrgent
+	p.Paging = PagingPage
+	h.snapshot(thread("w1", "Worker #12", p))
+
+	res, err := h.svc.Notify(NotifyRequest{ThreadID: "w1", Level: LevelShowstopper, Text: "incident blocker"})
+	if err != nil || res.Status != PageSent {
+		t.Fatalf("notify: %+v %v", res, err)
+	}
+	h.advance(4 * time.Minute)
+	// Showstopper + 1 urgent question card; no separate card for the deferrable follow-up.
+	if len(h.tg.sent) != 2 {
+		t.Fatalf("want 2 messages (showstopper + 1 urgent card), got %d: %+v", len(h.tg.sent), h.tg.sent)
+	}
+	card := h.tg.sent[1]
+	if !strings.Contains(card.Text, "Q approve?") || strings.Contains(card.Text, "Q followup?") {
+		t.Fatalf("unexpected card content: %q", card.Text)
+	}
+	if toast := h.press(card.Rows[0][0].Args); toast != "Ответ отправлен." {
+		t.Fatalf("toast: %q", toast)
+	}
+	if len(h.t3.responds) != 1 || !reflect.DeepEqual(h.t3.responds[0]["answers"], map[string]any{"approve": "Approve"}) {
+		t.Fatalf("responds: %+v", h.t3.responds)
+	}
+	if r, _ := h.store.Request("r1"); r.Status != ReqAnswered {
+		t.Fatalf("status %s, want %s", r.Status, ReqAnswered)
+	}
+}
+
+func TestIncidentMixedMultiQuestionWithRequiredDeferrableDirectsToT3(t *testing.T) {
+	required := true
+	t.Run("live explicitly required", func(t *testing.T) {
+		testIncidentMixedMultiQuestionDirectsToT3(t, CapabilityLive, &required)
+	})
+	t.Run("message required by default", func(t *testing.T) {
+		testIncidentMixedMultiQuestionDirectsToT3(t, CapabilityMessage, nil)
+	})
+}
+
+func testIncidentMixedMultiQuestionDirectsToT3(t *testing.T, capability string, required *bool) {
+	t.Helper()
+	h := newHarness(t)
+	h.svc.cfg.ThreadLink = threadLinkTemplate
+	urgentQ := question("approve", false, "Approve", "Abort")
+	urgentQ.Urgency = UrgencyUrgent
+	deferredQ := question("followup", false, "Tomorrow", "Next week")
+	deferredQ.Urgency = UrgencyDeferrable
+	deferredQ.Required = required
+
+	detail := live(urgentQ, deferredQ)
+	detail.Capability = capability
+	h.t3.details["r1"] = detail
+	h.snapshot(thread("w1", "Worker #12", pending("r1", h.now)))
+	if _, err := h.svc.Notify(NotifyRequest{ThreadID: "w1", Level: LevelShowstopper, Text: "incident blocker"}); err != nil {
+		t.Fatal(err)
+	}
+	h.advance(4 * time.Minute)
+	if len(h.tg.sent) != 2 {
+		t.Fatalf("want showstopper + 1 notice, got %d: %+v", len(h.tg.sent), h.tg.sent)
+	}
+	notice := h.tg.sent[1]
+	if len(notice.Rows) != 0 || !strings.Contains(notice.Text, "Q approve?") ||
+		strings.Contains(notice.Text, "Q followup?") ||
+		!strings.Contains(notice.Text, "ответь в T3") ||
+		!strings.Contains(notice.Text, `href="https://app.t3.codes/threads/example/w1"`) {
+		t.Fatalf("unexpected notice: %+v", notice)
+	}
+	if handled, msg := h.svc.HandleReply(context.Background(), owner, owner, notice.ID, "Approve"); !handled || !strings.Contains(msg, "только в T3") {
+		t.Fatalf("reply to T3-only notice: %v %q", handled, msg)
+	}
+	if len(h.t3.responds) != 0 {
+		t.Fatalf("must not submit incomplete required answers: %+v", h.t3.responds)
+	}
+	h.update(thread("w1", "Worker #12", nil))
+	if e := h.tg.edits[notice.ID]; !strings.Contains(e.Text, "Закрыт в T3") {
+		t.Fatalf("notice not closed on resolution: %+v", e)
+	}
+}
+
+func TestIncidentDeferrableOrSilentRequestIsSuppressed(t *testing.T) {
+	t.Run("shell-level deferrable", func(t *testing.T) {
+		h := newHarness(t)
+		p := pending("r1", h.now)
+		p.Urgency = UrgencyDeferrable
+		h.t3.details["r1"] = live(question("q", false, "A"))
+		h.snapshot(thread("w1", "Worker #12", p))
+		if _, err := h.svc.Notify(NotifyRequest{ThreadID: "w1", Level: LevelShowstopper, Text: "incident"}); err != nil {
+			t.Fatal(err)
+		}
+		h.advance(4 * time.Minute)
+		if len(h.tg.sent) != 1 {
+			t.Fatalf("deferrable request should not page: %+v", h.tg.sent)
+		}
+	})
+
+	t.Run("bounded-level silent questions", func(t *testing.T) {
+		h := newHarness(t)
+		q1 := question("q1", false, "A")
+		q1.Paging = PagingSilent
+		q2 := question("q2", false, "B")
+		q2.Urgency = UrgencyDeferrable
+		h.t3.details["r1"] = live(q1, q2)
+		h.snapshot(thread("w1", "Worker #12", pending("r1", h.now)))
+		if _, err := h.svc.Notify(NotifyRequest{ThreadID: "w1", Level: LevelShowstopper, Text: "incident"}); err != nil {
+			t.Fatal(err)
+		}
+		h.advance(4 * time.Minute)
+		if len(h.tg.sent) != 1 {
+			t.Fatalf("all-deferrable request should not page: %+v", h.tg.sent)
+		}
+		if r, err := h.store.Request("r1"); err != nil || r.Status != ReqSuppressed {
+			t.Fatalf("status=%q err=%v, want %q", r.Status, err, ReqSuppressed)
+		}
+		// Repeated ticks and thread updates must not re-open or page it.
+		h.update(thread("w1", "Worker #12", pending("r1", h.now)))
+		h.advance(4 * time.Minute)
+		if len(h.tg.sent) != 1 {
+			t.Fatalf("suppressed request re-paged: %+v", h.tg.sent)
+		}
+	})
+
+	t.Run("deferrable with explicit paging=page still pages", func(t *testing.T) {
+		h := newHarness(t)
+		q := question("q", false, "A")
+		q.Urgency = UrgencyDeferrable
+		q.Paging = PagingPage
+		p := pending("r1", h.now)
+		p.Urgency = UrgencyDeferrable
+		p.Paging = PagingPage
+		h.t3.details["r1"] = RequestDetail{
+			Kind: KindUserInput, Status: "pending", Capability: CapabilityLive,
+			Urgency: UrgencyDeferrable, Paging: PagingPage,
+			Questions: []Question{q},
+		}
+		h.snapshot(thread("w1", "Worker #12", p))
+		if _, err := h.svc.Notify(NotifyRequest{ThreadID: "w1", Level: LevelShowstopper, Text: "incident"}); err != nil {
+			t.Fatal(err)
+		}
+		h.advance(4 * time.Minute)
+		if len(h.tg.sent) != 2 {
+			t.Fatalf("explicit paging=page must still page: %+v", h.tg.sent)
+		}
+	})
+}
+
+func TestIncidentUserOnlyNoticeStillReachesOwner(t *testing.T) {
+	h := newHarness(t)
+	h.svc.cfg.ThreadLink = threadLinkTemplate
+	uo := pending("r-secret", h.now)
+	uo.UserOnly = true
+	uo.Urgency = UrgencyDeferrable
+	uo.Paging = PagingSilent
+	h.t3.details["r-secret"] = live(question("secret prompt", false, "secret value"))
+	h.snapshot(thread("w1", "Worker #12", uo))
+	if _, err := h.svc.Notify(NotifyRequest{ThreadID: "w1", Level: LevelShowstopper, Text: "incident"}); err != nil {
+		t.Fatal(err)
+	}
+	h.advance(4 * time.Minute)
+	if len(h.tg.sent) != 2 {
+		t.Fatalf("want showstopper + userOnly notice, got %d: %+v", len(h.tg.sent), h.tg.sent)
+	}
+	notice := h.tg.sent[1]
+	if len(notice.Rows) != 0 || !strings.Contains(notice.Text, "только для тебя") ||
+		!strings.Contains(notice.Text, `href="https://app.t3.codes/threads/example/w1"`) ||
+		strings.Contains(notice.Text, "secret prompt") || strings.Contains(notice.Text, "secret value") {
+		t.Fatalf("unexpected userOnly notice: %+v", notice)
+	}
+}
+
+func TestExplicitlyWatchedThreadPreservesMultiQuestionSemantics(t *testing.T) {
+	h := newHarness(t)
+	q1 := question("approve", false, "Yes", "No")
+	q1.Urgency = UrgencyUrgent
+	q2 := question("followup", false, "Later", "Skip")
+	q2.Urgency = UrgencyDeferrable
+	q2.Paging = PagingSilent
+
+	h.t3.details["r1"] = live(q1, q2)
+	h.snapshot(thread("assistant", "Ассистент", pending("r1", h.now)))
+	h.advance(4 * time.Minute)
+	if len(h.tg.sent) != 2 {
+		t.Fatalf("explicitly watched thread must page all questions, got %d", len(h.tg.sent))
+	}
+	if msg := h.press(h.tg.sent[0].Rows[0][0].Args); !strings.Contains(msg, "Осталось вопросов: 1") {
+		t.Fatalf("first answer toast: %q", msg)
+	}
+	if len(h.t3.responds) != 0 {
+		t.Fatalf("responded before all questions answered: %+v", h.t3.responds)
+	}
+	if msg := h.press(h.tg.sent[1].Rows[0][0].Args); msg != "Ответ отправлен." {
+		t.Fatalf("second answer toast: %q", msg)
+	}
+	want := map[string]any{"approve": "Yes", "followup": "Later"}
+	if len(h.t3.responds) != 1 || !reflect.DeepEqual(h.t3.responds[0]["answers"], want) {
+		t.Fatalf("responds: %+v", h.t3.responds)
+	}
+}
+
+func TestIncidentOmittedUrgencyPagingBackwardCompatible(t *testing.T) {
+	h := newHarness(t)
+	h.t3.details["r1"] = live(question("first", false, "A"), question("second", false, "B"))
+	h.snapshot(thread("w1", "Worker #12", pending("r1", h.now)))
+	if _, err := h.svc.Notify(NotifyRequest{ThreadID: "w1", Level: LevelShowstopper, Text: "incident"}); err != nil {
+		t.Fatal(err)
+	}
+	h.advance(4 * time.Minute)
+	if len(h.tg.sent) != 3 {
+		t.Fatalf("omitted urgency/paging must page both questions, got %d", len(h.tg.sent))
+	}
+	h.press(h.tg.sent[1].Rows[0][0].Args)
+	if len(h.t3.responds) != 0 {
+		t.Fatalf("responded before second question answered")
+	}
+	h.press(h.tg.sent[2].Rows[0][0].Args)
+	want := map[string]any{"first": "A", "second": "B"}
+	if len(h.t3.responds) != 1 || !reflect.DeepEqual(h.t3.responds[0]["answers"], want) {
+		t.Fatalf("responds: %+v", h.t3.responds)
 	}
 }

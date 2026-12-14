@@ -224,12 +224,13 @@ func (s *Service) Run(ctx context.Context) {
 	}
 }
 
-// watched decides whether a thread's questions are paged. Lock held.
-func (s *Service) watched(t Thread) bool {
+// explicitlyWatched reports whether a thread is watched by static config
+// (listed thread ID, WatchAllTopLevel, or TitlePatterns). Lock held.
+func (s *Service) explicitlyWatched(t Thread) bool {
 	if t.Gone() {
 		return false
 	}
-	if s.cfg.Threads[t.ID] || s.watch[t.ID] {
+	if s.cfg.Threads[t.ID] {
 		return true
 	}
 	if t.Child() || strings.HasPrefix(t.ID, "thread:") {
@@ -244,6 +245,32 @@ func (s *Service) watched(t Thread) bool {
 		}
 	}
 	return false
+}
+
+// watched decides whether a thread's questions are paged. Lock held.
+func (s *Service) watched(t Thread) bool {
+	return s.explicitlyWatched(t) || (!t.Gone() && s.watch[t.ID])
+}
+
+// incidentWatched reports whether a thread is only temporarily watched
+// (for example via a showstopper escalation), rather than explicitly watched.
+// Lock held.
+func (s *Service) incidentWatched(t Thread) bool {
+	return !t.Gone() && s.watch[t.ID] && !s.explicitlyWatched(t)
+}
+
+func (s *Service) isIncidentWatched(threadID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	t, ok := s.threads[threadID]
+	return ok && s.incidentWatched(t)
+}
+
+func (s *Service) pendingDeferrable(threadID, requestID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	t, ok := s.threads[threadID]
+	return ok && t.Pending != nil && t.Pending.ID == requestID && !t.Pending.UserOnly && t.Pending.Deferrable()
 }
 
 // HandleEvent applies one shell event. It never calls Telegram or blocks on
@@ -325,6 +352,9 @@ func (s *Service) applyThread(t Thread) []string {
 		}
 	}
 	if current != "" && !s.open[t.ID][current] && s.watched(t) {
+		if s.incidentWatched(t) && !t.Pending.UserOnly && t.Pending.Deferrable() {
+			return closed
+		}
 		created := t.Pending.CreatedAt
 		if created.IsZero() {
 			created = s.now()
@@ -477,6 +507,11 @@ func (s *Service) buildCards(ctx context.Context, r Request) ([]QuestionCard, er
 	if r.UserOnly {
 		return notice("Нужен ты в T3: этот вопрос только для тебя (секрет или ссылка), в Telegram его не пересылаю.")
 	}
+	incident := s.isIncidentWatched(r.ThreadID)
+	if incident && s.pendingDeferrable(r.ThreadID, r.RequestID) {
+		s.suppressRequest(r)
+		return nil, nil
+	}
 	if r.Kind != KindUserInput {
 		return notice(fmt.Sprintf("Thread ждёт тебя в T3 (запрос %s).", r.Kind))
 	}
@@ -498,7 +533,60 @@ func (s *Service) buildCards(ctx context.Context, r Request) ([]QuestionCard, er
 		}
 		return nil, err
 	}
-	return s.store.SaveCards(r.RequestID, detail.Capability, s.cfg.ChatID, detail.Questions)
+	questions := detail.Questions
+	if incident {
+		if detail.Deferrable() {
+			s.suppressRequest(r)
+			return nil, nil
+		}
+		var urgent []Question
+		hasRequiredDeferred := false
+		for _, q := range detail.Questions {
+			if q.Deferrable() {
+				required := q.Required != nil && *q.Required
+				// T3 message responses require every answer unless the question explicitly opts out.
+				if required || (q.Required == nil && detail.Capability == CapabilityMessage) {
+					hasRequiredDeferred = true
+				}
+				continue
+			}
+			urgent = append(urgent, q)
+		}
+		if len(urgent) == 0 {
+			s.suppressRequest(r)
+			return nil, nil
+		}
+		// Only mixed requests need a notice. Fully deferrable requests stay in T3.
+		if hasRequiredDeferred {
+			return notice(mixedRequiredNotice(urgent))
+		}
+		questions = urgent
+	}
+	return s.store.SaveCards(r.RequestID, detail.Capability, s.cfg.ChatID, questions)
+}
+
+// Request lock held; acquires s.mu internally.
+func (s *Service) suppressRequest(r Request) {
+	s.mu.Lock()
+	s.unmarkOpen(r.ThreadID, r.RequestID)
+	s.mu.Unlock()
+	if _, err := s.store.Transition(r.RequestID, ReqSuppressed, s.now(), ReqWaiting); err != nil {
+		log.Printf("[t3_pager] suppress request: %v", err)
+	}
+}
+
+func mixedRequiredNotice(urgent []Question) string {
+	var b strings.Builder
+	if len(urgent) == 1 {
+		b.WriteString(urgent[0].Question)
+	} else {
+		b.WriteString("Срочные вопросы:")
+		for _, q := range urgent {
+			b.WriteString("\n• " + q.Question)
+		}
+	}
+	b.WriteString("\n\nВ этом запросе есть ещё обязательный отложенный вопрос — ответь в T3.")
+	return b.String()
 }
 
 // sendCard sends one more copy of a card and records it; it reports

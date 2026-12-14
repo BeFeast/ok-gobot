@@ -54,6 +54,13 @@ type PendingRequest struct {
 	CreatedAt time.Time `json:"createdAt"`
 	Blocking  *bool     `json:"blocking"`
 	UserOnly  bool      `json:"userOnly"`
+	Urgency   string    `json:"urgency,omitempty"`
+	Paging    string    `json:"paging,omitempty"`
+}
+
+// Deferrable reports whether the request is marked deferrable or silent.
+func (p PendingRequest) Deferrable() bool {
+	return isDeferrableSignal(p.Urgency, p.Paging)
 }
 
 // Child reports whether the thread was started by another thread.
@@ -132,10 +139,18 @@ type Question struct {
 	// AllowCustom is nil when the provider did not say; only false forbids
 	// free-text answers.
 	AllowCustom *bool `json:"allowCustomAnswer,omitempty"`
+	// Required is nil when unspecified; true marks a question T3 requires in
+	// runtime-request.respond.
+	Required *bool  `json:"required,omitempty"`
+	Urgency  string `json:"urgency,omitempty"`
+	Paging   string `json:"paging,omitempty"`
 }
 
 // CustomAllowed reports whether a free-text answer is accepted.
 func (q Question) CustomAllowed() bool { return q.AllowCustom == nil || *q.AllowCustom }
+
+// Deferrable reports whether the question is marked deferrable or silent.
+func (q Question) Deferrable() bool { return isDeferrableSignal(q.Urgency, q.Paging) }
 
 // Option is one answer choice.
 type Option struct {
@@ -161,7 +176,21 @@ const (
 	CapabilityNotResumable = "not_resumable"
 	KindUserInput          = "user_input"
 	requestStatusPending   = "pending"
+
+	UrgencyUrgent     = "urgent"
+	UrgencyDeferrable = "deferrable"
+	PagingPage        = "page"
+	PagingSilent      = "silent"
 )
+
+// isDeferrableSignal reports whether an urgency/paging pair suppresses paging
+// during incident escalation.
+func isDeferrableSignal(urgency, paging string) bool {
+	if paging == PagingSilent {
+		return true
+	}
+	return urgency == UrgencyDeferrable && paging != PagingPage
+}
 
 // RequestDetail is what the pager needs to show and answer a request.
 type RequestDetail struct {
@@ -170,7 +199,20 @@ type RequestDetail struct {
 	Kind       string
 	Status     string
 	Capability string
+	Urgency    string
+	Paging     string
 	Questions  []Question
+}
+
+// Deferrable reports whether the request itself is marked deferrable or silent.
+func (d RequestDetail) Deferrable() bool {
+	return isDeferrableSignal(d.Urgency, d.Paging)
+}
+
+type boundedTurnItem struct {
+	Type      string     `json:"type"`
+	RequestID string     `json:"requestId"`
+	Questions []Question `json:"questions"`
 }
 
 // boundedSnapshot is the part of GET /api/orchestration/threads/:id/bounded the pager reads.
@@ -183,15 +225,14 @@ type boundedSnapshot struct {
 			ID                 string `json:"id"`
 			Kind               string `json:"kind"`
 			Status             string `json:"status"`
+			Urgency            string `json:"urgency,omitempty"`
+			Paging             string `json:"paging,omitempty"`
 			ResponseCapability struct {
 				Type string `json:"type"`
 			} `json:"responseCapability"`
 		} `json:"runtimeRequests"`
-		TurnItems []struct {
-			Type      string     `json:"type"`
-			RequestID string     `json:"requestId"`
-			Questions []Question `json:"questions"`
-		} `json:"turnItems"`
+		TurnItems        []boundedTurnItem `json:"turnItems"`
+		VisibleTurnItems []boundedTurnItem `json:"visibleTurnItems"`
 	} `json:"projection"`
 }
 
@@ -241,6 +282,7 @@ func parseRequestDetail(data []byte, threadID, requestID string) (RequestDetail,
 	for _, r := range snap.Projection.RuntimeRequests {
 		if r.ID == requestID {
 			d.Kind, d.Status, d.Capability = r.Kind, r.Status, r.ResponseCapability.Type
+			d.Urgency, d.Paging = r.Urgency, r.Paging
 			found = true
 			break
 		}
@@ -252,6 +294,14 @@ func parseRequestDetail(data []byte, threadID, requestID string) (RequestDetail,
 		if it.Type == "user_input_request" && it.RequestID == requestID {
 			d.Questions = it.Questions
 			break
+		}
+	}
+	if len(d.Questions) == 0 {
+		for _, it := range snap.Projection.VisibleTurnItems {
+			if it.Type == "user_input_request" && it.RequestID == requestID {
+				d.Questions = it.Questions
+				break
+			}
 		}
 	}
 	return d, nil
