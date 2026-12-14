@@ -698,9 +698,10 @@ func SubmitUpload(ctx context.Context, filePath, sourceLabel string, cfg Config)
 	}
 
 	return Submission{
-		JobID:     jobID,
-		StatusURL: strings.TrimRight(cfg.ScribeURL, "/") + "/jobs/" + url.PathEscape(jobID),
-		QueueLink: strings.TrimRight(cfg.ScribeURL, "/") + "/#/jobs/" + url.PathEscape(jobID),
-		SourceURL: sourceLabel,
+		JobID:       jobID,
+		StatusURL:   strings.TrimRight(cfg.ScribeURL, "/") + "/jobs/" + url.PathEscape(jobID),
+		QueueLink:   strings.TrimRight(cfg.ScribeURL, "/") + "/#/jobs/" + url.PathEscape(jobID),
+		SubmittedAt: cfg.now(),
+		SourceURL:   sourceLabel,
 	}, nil
 }
