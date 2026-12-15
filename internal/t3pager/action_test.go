@@ -245,16 +245,23 @@ func TestManualActionRetriesOnlyRejectedPromotion(t *testing.T) {
 			}
 			c := actionClient(t, f)
 			err := c.Action(t.Context(), "t", "Yes", actionKey)
-			if outcome == "started" {
+			switch outcome {
+			case "started":
 				if err != nil {
 					t.Fatal(err)
 				}
-			} else if !errors.Is(err, errActionPending) {
-				t.Fatalf("promotion must not reject or confirm the answer: %v", err)
-			}
-			if outcome == "lost" {
+			case "lost":
+				// A transport error is ambiguous. Only ErrRejected would
+				// allow a different answer on the next tap.
+				if err == nil || errors.Is(err, ErrRejected) {
+					t.Fatalf("lost promotion receipt: %v", err)
+				}
 				if err := c.Action(t.Context(), "t", "Yes", actionKey); err != nil {
 					t.Fatal(err)
+				}
+			default:
+				if !errors.Is(err, errActionPending) {
+					t.Fatalf("promotion must not reject or confirm the answer: %v", err)
 				}
 			}
 			f.mu.Lock()
