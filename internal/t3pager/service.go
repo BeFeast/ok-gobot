@@ -62,7 +62,7 @@ type Service struct {
 	fullPending bool // the next snapshot of this subscription is the whole shell
 	threads     map[string]Thread
 	projects    map[string]string
-	open        map[string]map[string]bool // thread -> open request IDs (T3 still waits)
+	open        map[string]map[string]*openRequest // thread -> request ID -> tracking state
 	watch       map[string]bool
 	reqLocks    map[string]*reqLock // serializes everything done to one request
 	editRetries map[int64]int       // failed receipt edits, independent of T3 delivery
@@ -84,6 +84,15 @@ type reqLock struct {
 	refs int
 }
 
+// Only ordinary runtime inputs have an ID we can check independently of
+// the shell. User-only notices represent secret or link items instead.
+type openRequest struct {
+	runtimeInput bool
+	nextCheck    time.Time
+	backoff      time.Duration
+	missing      bool
+}
+
 // New builds a pager service.
 func New(cfg *Settings, store *Store, t3 T3, msg Messenger) (*Service, error) {
 	if cfg == nil || store == nil || t3 == nil || msg == nil {
@@ -91,7 +100,7 @@ func New(cfg *Settings, store *Store, t3 T3, msg Messenger) (*Service, error) {
 	}
 	s := &Service{
 		cfg: cfg, store: store, t3: t3, msg: msg, now: time.Now, async: func(f func()) { f() },
-		threads: map[string]Thread{}, projects: map[string]string{}, open: map[string]map[string]bool{},
+		threads: map[string]Thread{}, projects: map[string]string{}, open: map[string]map[string]*openRequest{},
 		watch: map[string]bool{}, reqLocks: map[string]*reqLock{}, fullPending: true,
 		lastBusy: map[string]time.Time{},
 	}
@@ -101,7 +110,7 @@ func New(cfg *Settings, store *Store, t3 T3, msg Messenger) (*Service, error) {
 		return nil, err
 	}
 	for _, r := range reqs {
-		s.markOpen(r.ThreadID, r.RequestID)
+		s.markOpen(r)
 	}
 	if s.watch, err = store.Watched(s.now()); err != nil {
 		return nil, err
@@ -115,13 +124,13 @@ func (s *Service) SetClock(now func() time.Time) {
 	s.started = now()
 }
 
-func (s *Service) markOpen(threadID, requestID string) {
-	m := s.open[threadID]
+func (s *Service) markOpen(r Request) {
+	m := s.open[r.ThreadID]
 	if m == nil {
-		m = map[string]bool{}
-		s.open[threadID] = m
+		m = map[string]*openRequest{}
+		s.open[r.ThreadID] = m
 	}
-	m[requestID] = true
+	m[r.RequestID] = &openRequest{runtimeInput: r.Kind == KindUserInput && !r.UserOnly}
 }
 
 func (s *Service) unmarkOpen(threadID, requestID string) {
@@ -136,7 +145,7 @@ func (s *Service) unmarkOpen(threadID, requestID string) {
 func (s *Service) isOpen(threadID, requestID string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.open[threadID][requestID]
+	return s.open[threadID][requestID] != nil
 }
 
 // lockRequest serializes work on one request (sending copies, toggles,
@@ -304,6 +313,12 @@ func (s *Service) HandleEvent(ev ShellEvent) {
 			}
 			for threadID, reqs := range s.open {
 				if present[threadID] {
+					// A new subscription starts a fresh observation window.
+					// Replace the state so in-flight reads from the old one
+					// cannot contribute an omission after reconnect.
+					for id, state := range reqs {
+						reqs[id] = &openRequest{runtimeInput: state.runtimeInput}
+					}
 					continue
 				}
 				for id := range reqs {
@@ -346,13 +361,20 @@ func (s *Service) applyThread(t Thread) []string {
 		current = t.Pending.ID
 	}
 	var closed []string
-	for id := range s.open[t.ID] {
-		if id != current {
-			closed = append(closed, id)
-			s.unmarkOpen(t.ID, id)
+	for id, r := range s.open[t.ID] {
+		if id == current {
+			r.nextCheck, r.backoff, r.missing = time.Time{}, 0, false
+			continue
 		}
+		// The shell selects just one pending request. A different ID can
+		// hide a still-live input. Tick checks it outside the stream.
+		if current != "" && r.runtimeInput {
+			continue
+		}
+		closed = append(closed, id)
+		s.unmarkOpen(t.ID, id)
 	}
-	if current != "" && !s.open[t.ID][current] && s.watched(t) {
+	if current != "" && s.open[t.ID][current] == nil && s.watched(t) {
 		if s.incidentWatched(t) && !t.Pending.UserOnly && t.Pending.Deferrable() {
 			return closed
 		}
@@ -364,7 +386,7 @@ func (s *Service) applyThread(t Thread) []string {
 		if err != nil {
 			log.Printf("[t3_pager] store request: %v", err)
 		} else if r.Open() {
-			s.markOpen(t.ID, current)
+			s.markOpen(r)
 		}
 	}
 	return closed
@@ -413,11 +435,12 @@ func (s *Service) Tick(ctx context.Context) {
 				s.async(func() { s.finishClosed(id) })
 				continue
 			}
-			if r.Status != ReqWaiting || now.Sub(r.CreatedAt) < s.cfg.Delay || !s.stillPending(r) {
+			if r.Status != ReqWaiting || now.Sub(r.CreatedAt) < s.cfg.Delay || !s.shellSelected(r) {
 				continue
 			}
-			s.pageRequest(ctx, r)
+			s.pageRequest(ctx, r, nil)
 		}
+		s.checkHiddenInputs(ctx, reqs, now)
 	}
 	// Long enough to outlast Telegram flood waits of a running send.
 	if err := s.store.RequeueStale(now.Add(-30 * time.Minute)); err != nil {
@@ -431,19 +454,21 @@ func (s *Service) Tick(ctx context.Context) {
 	}
 }
 
-// knownClosed reports a request the live stream no longer lists as pending.
+// knownClosed reports a request known to have left the open set.
 // Before the first snapshot nothing is known, so nothing counts as closed.
 func (s *Service) knownClosed(r Request) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.ready && !s.open[r.ThreadID][r.RequestID]
+	return s.ready && s.open[r.ThreadID][r.RequestID] == nil
 }
 
-func (s *Service) stillPending(r Request) bool {
+// shellSelected only identifies the request shown in the shell. Other open
+// inputs can still accept an ID-addressed response.
+func (s *Service) shellSelected(r Request) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	t, ok := s.threads[r.ThreadID]
-	return ok && t.Pending != nil && t.Pending.ID == r.RequestID && s.open[r.ThreadID][r.RequestID]
+	return s.ready && ok && t.Pending != nil && t.Pending.ID == r.RequestID && s.open[r.ThreadID][r.RequestID] != nil
 }
 
 func (s *Service) threadLabel(threadID, fallback string) string {
@@ -469,11 +494,11 @@ func (s *Service) threadLabel(threadID, fallback string) string {
 // pageRequest delivers every undelivered card of a due request; the request
 // becomes paged only when all of them reached Telegram, so a failed send is
 // retried by the next tick.
-func (s *Service) pageRequest(ctx context.Context, r Request) {
+func (s *Service) pageRequest(ctx context.Context, r Request, detail *RequestDetail) {
 	unlock := s.lockRequest(r.RequestID)
 	defer unlock()
 	cur, err := s.store.Request(r.RequestID)
-	if err != nil || cur.Status != ReqWaiting {
+	if err != nil || cur.Status != ReqWaiting || !s.isOpen(r.ThreadID, r.RequestID) {
 		return
 	}
 	cards, err := s.store.Cards(r.RequestID)
@@ -482,13 +507,16 @@ func (s *Service) pageRequest(ctx context.Context, r Request) {
 		return
 	}
 	if len(cards) == 0 {
-		cards, err = s.buildCards(ctx, r)
+		cards, err = s.buildCards(ctx, r, detail)
 		if err != nil || len(cards) == 0 {
 			return
 		}
 	}
 	all := true
 	for _, c := range cards {
+		if !s.isOpen(r.ThreadID, r.RequestID) {
+			return
+		}
 		if !c.Delivered && !s.sendCard(r, c, len(cards)) {
 			all = false
 		}
@@ -502,7 +530,7 @@ func (s *Service) pageRequest(ctx context.Context, r Request) {
 
 // buildCards reads the request from T3 and stores its cards (or a notice).
 // Request lock held.
-func (s *Service) buildCards(ctx context.Context, r Request) ([]QuestionCard, error) {
+func (s *Service) buildCards(ctx context.Context, r Request, detail *RequestDetail) ([]QuestionCard, error) {
 	notice := func(text string) ([]QuestionCard, error) {
 		return s.store.SaveCards(r.RequestID, "", s.cfg.ChatID, []Question{{Question: text}})
 	}
@@ -517,7 +545,12 @@ func (s *Service) buildCards(ctx context.Context, r Request) ([]QuestionCard, er
 	if r.Kind != KindUserInput {
 		return notice(fmt.Sprintf("Thread ждёт тебя в T3 (запрос %s).", r.Kind))
 	}
-	detail, err := s.t3.Request(ctx, r.ThreadID, r.RequestID)
+	var err error
+	if detail == nil {
+		var d RequestDetail
+		d, err = s.t3.Request(ctx, r.ThreadID, r.RequestID)
+		detail = &d
+	}
 	if err == nil && detail.Status != "" && detail.Status != requestStatusPending {
 		s.mu.Lock()
 		s.unmarkOpen(r.ThreadID, r.RequestID)
@@ -890,9 +923,10 @@ func (s *Service) answerLocked(ctx context.Context, req Request, card QuestionCa
 		return "Вопрос уже закрыт в T3."
 	}
 
+	retryText := "Не отправилось в T3, нажми ещё раз."
 	if cards[0].Capability == CapabilityNotResumable {
-		// A plain message has no T3-side precondition: re-check right before
-		// sending that T3 still waits (a small window remains).
+		// A thread message cannot target a hidden input by ID. Re-check
+		// both the request and the selected ID immediately before sending.
 		d, derr := s.t3.Request(ctx, req.ThreadID, req.RequestID)
 		if (derr == nil && d.Status != "" && d.Status != requestStatusPending) || !s.isOpen(req.ThreadID, req.RequestID) {
 			s.mu.Lock()
@@ -903,6 +937,9 @@ func (s *Service) answerLocked(ctx context.Context, req Request, card QuestionCa
 		}
 		if derr != nil {
 			err = derr // unknown state: do not send blind, let the owner retry
+		} else if d.Status != requestStatusPending || !s.shellSelected(req) {
+			err = errors.New("cannot address a thread message to this request")
+			retryText = "Ответь в T3 или повтори, когда этот вопрос снова станет активным."
 		} else {
 			err = s.t3.Message(ctx, req.ThreadID, answersText(cards), "answer:"+req.RequestID)
 		}
@@ -927,10 +964,10 @@ func (s *Service) answerLocked(ctx context.Context, req Request, card QuestionCa
 		}
 		if fresh, ferr := s.store.Card(card.ID); ferr == nil {
 			text, rows := s.cardView(req.ThreadID, fresh, len(cards), "")
-			s.editCard(fresh, text+"\n\n⚠️ Не отправилось в T3, нажми ещё раз.", rows)
+			s.editCard(fresh, text+"\n\n⚠️ "+retryText, rows)
 		}
 		log.Printf("[t3_pager] respond %s: %v", req.RequestID, err)
-		return "Не отправилось в T3, нажми ещё раз."
+		return retryText
 	}
 	if _, err := s.store.Transition(req.RequestID, ReqAnswered, s.now(), ReqWaiting, ReqPaged); err != nil {
 		log.Printf("[t3_pager] mark answered: %v", err)
@@ -1377,25 +1414,23 @@ func (s *Service) SendSummary(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	var open []Request
-	for _, r := range reqs {
-		if s.stillPending(r) {
-			open = append(open, r)
-		}
-	}
+	open, uncertain := s.summaryRequests(ctx, reqs)
 	pages, err := s.store.Pages(now.Add(-24*time.Hour), "")
 	if err != nil {
 		return err
 	}
 	var lines []string
 	lines = append(lines, "<b>📟 Сводка за сутки</b>", "")
-	if len(open) == 0 {
+	if len(open) == 0 && !uncertain {
 		lines = append(lines, "<b>Ждут ответа</b>: нет")
 	} else {
 		lines = append(lines, "<b>Ждут ответа</b>")
 	}
 	for _, r := range open {
 		lines = append(lines, fmt.Sprintf("• %s — с %s", esc(s.threadLabel(r.ThreadID, "")), r.CreatedAt.In(s.cfg.Location).Format("02.01 15:04")))
+	}
+	if uncertain {
+		lines = append(lines, "Не удалось проверить часть вопросов в T3.")
 	}
 	lines = append(lines, "")
 	if len(pages) == 0 {
@@ -1433,7 +1468,7 @@ func (s *Service) SendSummary(ctx context.Context) error {
 	// Re-send open questions with their buttons; every copy keeps working.
 	for _, r := range open {
 		if r.Status == ReqWaiting {
-			s.pageRequest(ctx, r)
+			s.pageRequest(ctx, r, nil)
 			continue
 		}
 		s.resendCards(r)
@@ -1445,7 +1480,7 @@ func (s *Service) resendCards(r Request) {
 	unlock := s.lockRequest(r.RequestID)
 	defer unlock()
 	cur, err := s.store.Request(r.RequestID)
-	if err != nil || !cur.Open() {
+	if err != nil || cur.Status != ReqPaged || !s.isOpen(r.ThreadID, r.RequestID) {
 		return
 	}
 	cards, err := s.store.Cards(r.RequestID)

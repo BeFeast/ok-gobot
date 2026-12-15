@@ -2,6 +2,7 @@ package t3pager
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 )
@@ -268,6 +269,10 @@ func parseRunMessages(data []byte, threadID, runID string) ([]string, error) {
 	return out, nil
 }
 
+// Bounded history may omit old terminal requests, but includes all pending
+// runtime requests. A missing or malformed list gives no evidence of closure.
+var errRequestAbsent = errors.New("request not found in thread snapshot")
+
 // parseRequestDetail extracts one request from a bounded thread snapshot.
 func parseRequestDetail(data []byte, threadID, requestID string) (RequestDetail, error) {
 	var snap boundedSnapshot
@@ -279,7 +284,11 @@ func parseRequestDetail(data []byte, threadID, requestID string) (RequestDetail,
 	}
 	d := RequestDetail{ThreadID: threadID, RequestID: requestID}
 	found := false
+	complete := snap.Projection.RuntimeRequests != nil
 	for _, r := range snap.Projection.RuntimeRequests {
+		if r.ID == "" || r.Status == "" {
+			complete = false
+		}
 		if r.ID == requestID {
 			d.Kind, d.Status, d.Capability = r.Kind, r.Status, r.ResponseCapability.Type
 			d.Urgency, d.Paging = r.Urgency, r.Paging
@@ -288,7 +297,10 @@ func parseRequestDetail(data []byte, threadID, requestID string) (RequestDetail,
 		}
 	}
 	if !found {
-		return d, fmt.Errorf("request not found in thread snapshot")
+		if !complete {
+			return d, fmt.Errorf("T3 returned an incomplete runtime request list")
+		}
+		return d, errRequestAbsent
 	}
 	for _, it := range snap.Projection.TurnItems {
 		if it.Type == "user_input_request" && it.RequestID == requestID {
