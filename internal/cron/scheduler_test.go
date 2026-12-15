@@ -17,7 +17,9 @@ const cronTestSchedule = "0 0 0 1 1 *"
 
 func newTestStore(t *testing.T) *storage.Store {
 	t.Helper()
-	store, err := storage.New(filepath.Join(t.TempDir(), "cron-test.db") + "?_busy_timeout=30000")
+	// These isolated files exercise persistence across connections. Flushing
+	// every migration and job update to disk can stall report delivery in CI.
+	store, err := storage.New(filepath.Join(t.TempDir(), "cron-test.db") + "?_busy_timeout=30000&_synchronous=OFF")
 	if err != nil {
 		t.Fatalf("storage.New failed: %v", err)
 	}
