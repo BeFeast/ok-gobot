@@ -24,8 +24,10 @@ type fakeT3 struct {
 	details    map[string]RequestDetail
 	responds   []map[string]any
 	messages   []string
+	actions    []string // includes attempts whose outcome is unknown
 	respondErr error
 	messageErr error
+	actionErr  error
 	runs       map[string][]string // thread|run -> assistant messages
 	runErr     error
 }
@@ -82,6 +84,13 @@ func (f *fakeT3) Message(_ context.Context, threadID, text, key string) error {
 	return nil
 }
 
+func (f *fakeT3) Action(_ context.Context, threadID, text, key string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.actions = append(f.actions, threadID+"|"+key+"|"+text)
+	return f.actionErr
+}
+
 type sent struct {
 	ID   int
 	Text string
@@ -95,6 +104,8 @@ type fakeTG struct {
 	edits   map[int]sent
 	failOn  map[int]bool // fail the n-th Send (1-based)
 	sendNum int
+	editNum int
+	editErr error
 }
 
 func (f *fakeTG) Send(_ int64, text string, rows [][]Button) (int, error) {
@@ -112,6 +123,10 @@ func (f *fakeTG) Send(_ int64, text string, rows [][]Button) (int, error) {
 func (f *fakeTG) Edit(_ int64, id int, text string, rows [][]Button) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.editNum++
+	if f.editErr != nil {
+		return f.editErr
+	}
 	if f.edits == nil {
 		f.edits = map[int]sent{}
 	}
@@ -536,38 +551,125 @@ func TestActionRelayIsSingleAndRetriesSameAction(t *testing.T) {
 		t.Fatalf("action page %+v %v", act, err)
 	}
 	row := h.tg.sent[0].Rows[0]
-	h.t3.messageErr = errors.New("timeout")
-	if msg := h.press(row[0].Args); !strings.Contains(msg, "повторю") {
+	h.t3.actionErr = errors.New("timeout")
+	if msg := h.press(row[0].Args); !strings.Contains(msg, "Жду подтверждения T3") {
 		t.Fatalf("failed relay toast %q", msg)
 	}
-	h.t3.messageErr = nil
+	h.t3.actionErr = nil
 	if msg := h.press(row[1].Args); !strings.Contains(msg, "«Merge»") {
 		t.Fatalf("other button must retry the chosen action: %q", msg)
 	}
-	if msg := h.press(row[1].Args); !strings.Contains(msg, "Уже отправлено") {
+	if msg := h.press(row[1].Args); msg != "T3 принял ответ «Merge»." {
 		t.Fatalf("third press %q", msg)
 	}
-	if len(h.t3.messages) != 1 || !strings.Contains(h.t3.messages[0], "|page:1:action:Merge:1|") || !strings.Contains(h.t3.messages[0], "«Merge»") {
-		t.Fatalf("relay %v", h.t3.messages)
+	if len(h.t3.messages) != 0 || len(h.t3.actions) != 2 || h.t3.actions[0] != h.t3.actions[1] ||
+		h.t3.actions[0] != "m1|page:1:action:Merge:1|Владелец нажал «Merge» в Telegram на карточке №1." {
+		t.Fatalf("relay %v, messages %v", h.t3.actions, h.t3.messages)
 	}
-	if e := h.tg.edits[h.tg.sent[0].ID]; !strings.Contains(e.Text, "В thread отправлено: «Merge»") {
+	if e := h.tg.edits[h.tg.sent[0].ID]; !strings.Contains(e.Text, "T3 принял ответ «Merge»") || strings.Contains(e.Text, "PR ready") || len(e.Rows) != 0 {
 		t.Fatalf("edit %+v", e)
+	}
+}
+
+func TestConcurrentActionPressesPickOneAnswer(t *testing.T) {
+	h := newHarness(t)
+	page, err := h.svc.Notify(NotifyRequest{ThreadID: "m1", Level: LevelMilestone, Text: "Ready?", Actions: []string{"Yes", "No"}})
+	if err != nil || page.Status != PageSent {
+		t.Fatalf("notify: %+v %v", page, err)
+	}
+	results := make(chan string, 2)
+	for _, button := range h.tg.sent[0].Rows[0] {
+		go func(args []string) { results <- h.press(args) }(button.Args)
+	}
+	first, second := <-results, <-results
+	p, err := h.store.Page(page.ID)
+	if err != nil || p.ActionState != ActionDelivered || p.Attempt != 1 ||
+		first != second || first != actionReceipt(p) || len(h.t3.actions) != 1 || h.tg.editNum != 1 {
+		t.Fatalf("page %+v, err %v, receipts %q %q, attempts %v, edits %d", p, err, first, second, h.t3.actions, h.tg.editNum)
 	}
 }
 
 func TestPendingActionRetriedByTick(t *testing.T) {
 	h := newHarness(t)
 	h.svc.Notify(NotifyRequest{ThreadID: "m1", Level: "artifact", Text: "build", Actions: []string{"Ок"}})
-	h.t3.messageErr = errors.New("timeout")
+	h.t3.actionErr = errors.New("timeout")
 	h.press(h.tg.sent[0].Rows[0][0].Args)
-	h.t3.messageErr = nil
+	h.svc = h.newService(t) // the same pending choice survives a restart
 	h.advance(10 * time.Second)
-	if len(h.t3.messages) != 1 {
-		t.Fatalf("pending action not retried: %v", h.t3.messages)
+	if h.tg.editNum != 1 {
+		t.Fatalf("pending retry edited the card again: %d edits", h.tg.editNum)
+	}
+	h.t3.actionErr = nil
+	h.advance(10 * time.Second)
+	if len(h.t3.actions) != 3 || h.t3.actions[0] != h.t3.actions[1] || h.t3.actions[0] != h.t3.actions[2] {
+		t.Fatalf("retried with a different choice or key: %v", h.t3.actions)
 	}
 	h.advance(10 * time.Second)
-	if len(h.t3.messages) != 1 {
-		t.Fatalf("delivered action re-sent: %v", h.t3.messages)
+	if len(h.t3.actions) != 3 || h.tg.editNum != 2 {
+		t.Fatalf("delivered action retried: %v, edits: %d", h.t3.actions, h.tg.editNum)
+	}
+}
+
+func TestManualActionRetriesOnlyTheFailedCardEdit(t *testing.T) {
+	h := newHarness(t)
+	page, err := h.svc.Notify(NotifyRequest{ThreadID: "t", Level: LevelShowstopper, Text: "Instruction", Actions: []string{"Done"}})
+	if err != nil || page.Status != PageSent {
+		t.Fatalf("notify: %+v %v", page, err)
+	}
+	card := h.tg.sent[0]
+	h.tg.editErr = errors.New("temporarily unavailable")
+	h.press(card.Rows[0][0].Args)
+	h.tg.editErr = nil
+	h.advance(10 * time.Second)
+	h.advance(10 * time.Second)
+	edit := h.tg.edits[card.ID]
+	if h.tg.editNum != 2 || len(h.tg.sent) != 1 || len(h.t3.actions) != 1 || len(edit.Rows) != 0 ||
+		!strings.Contains(edit.Text, "T3 принял ответ «Done»") || strings.Contains(edit.Text, "Instruction") {
+		t.Fatalf("edits %d, card %+v, sends %d, actions %v", h.tg.editNum, edit, len(h.tg.sent), h.t3.actions)
+	}
+}
+
+func TestActionReceiptsReplaceInstructionOnCardAndInSummary(t *testing.T) {
+	h := newHarness(t)
+	h.svc.cfg.ThreadLink = threadLinkTemplate
+	res, err := h.svc.Notify(NotifyRequest{ThreadID: "mcp:example", ThreadTitle: "A & B", Level: "showstopper",
+		Text: "Original instruction", Link: "https://example.test/private", Key: "secret-key", Actions: []string{"<Done>", "Later"}})
+	if err != nil || res.Status != PageSent {
+		t.Fatalf("notify: %+v %v", res, err)
+	}
+	card := h.tg.sent[0]
+	check := func(state, want string, buttons int) {
+		t.Helper()
+		if p, err := h.store.Page(res.ID); err != nil || p.ActionState != state {
+			t.Fatalf("page state %q, want %q: %v", p.ActionState, state, err)
+		}
+		edit := h.tg.edits[card.ID]
+		if len(edit.Rows) != buttons || !strings.Contains(edit.Text, `href="https://app.t3.codes/threads/example/mcp%3Aexample"`) {
+			t.Fatalf("receipt %+v", edit)
+		}
+		if err := h.svc.SendSummary(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		for _, text := range []string{edit.Text, h.tg.sent[len(h.tg.sent)-1].Text} {
+			if !strings.Contains(text, want) || !strings.Contains(text, "A &amp; B") ||
+				strings.Contains(text, "Original instruction") || strings.Contains(text, "private") || strings.Contains(text, "secret-key") {
+				t.Fatalf("unexpected receipt %q, want %q", text, want)
+			}
+		}
+	}
+	h.t3.actionErr = errors.New("timeout")
+	h.press(card.Rows[0][0].Args)
+	check(ActionPending, "Выбран ответ «&lt;Done&gt;». Жду подтверждения T3.", 0)
+	h.t3.actionErr = ErrRejected
+	h.advance(10 * time.Second)
+	check(ActionRejected, "T3 отклонил ответ «&lt;Done&gt;».", 1)
+	h.t3.actionErr = nil
+	h.press(h.tg.edits[card.ID].Rows[0][1].Args)
+	check(ActionDelivered, "T3 принял ответ «Later».", 0)
+	for _, msg := range h.t3.actions {
+		if strings.Contains(msg, "Original instruction") || strings.Contains(msg, "private") || strings.Contains(msg, "secret-key") {
+			t.Fatalf("action leaked page content: %q", msg)
+		}
 	}
 }
 
@@ -607,7 +709,7 @@ func TestLongTextIsCutBeforeEscaping(t *testing.T) {
 	}
 	p, _ := h.store.Page(1)
 	if !strings.Contains(text, esc(p.Text)) {
-		t.Fatal("relayed text differs from shown text")
+		t.Fatal("stored text differs from shown text")
 	}
 }
 
@@ -768,17 +870,17 @@ func TestRejectedActionRetriesWithNewCommand(t *testing.T) {
 	h := newHarness(t)
 	h.svc.Notify(NotifyRequest{ThreadID: "m1", Level: "milestone", Text: "PR", Actions: []string{"Merge", "Позже"}})
 	row := h.tg.sent[0].Rows[0]
-	h.t3.messageErr = ErrRejected
+	h.t3.actionErr = ErrRejected
 	if msg := h.press(row[0].Args); !strings.Contains(msg, "отклонил") {
 		t.Fatalf("rejected toast %q", msg)
 	}
 	h.advance(10 * time.Second) // a rejected relay is not retried by the tick
-	h.t3.messageErr = nil
-	if msg := h.press(row[1].Args); msg != "Отправлено в thread." {
+	h.t3.actionErr = nil
+	if msg := h.press(row[1].Args); msg != "T3 принял ответ «Позже»." {
 		t.Fatalf("new choice after rejection: %q", msg)
 	}
-	if len(h.t3.messages) != 1 || !strings.Contains(h.t3.messages[0], "|page:1:action:Позже:2|") {
-		t.Fatalf("relay %v", h.t3.messages)
+	if len(h.t3.actions) != 2 || !strings.Contains(h.t3.actions[1], "|page:1:action:Позже:2|") {
+		t.Fatalf("relay %v", h.t3.actions)
 	}
 }
 

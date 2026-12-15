@@ -47,6 +47,8 @@ type T3 interface {
 	// Message queues a message into a thread (it never interrupts a run).
 	// key makes retries idempotent.
 	Message(ctx context.Context, threadID, text, key string) error
+	// Action delivers a manual page choice without interrupting active work.
+	Action(ctx context.Context, threadID, text, key string) error
 	// RunMessages returns the assistant messages of one run, oldest first.
 	RunMessages(ctx context.Context, threadID, runID string) ([]string, error)
 }
@@ -311,6 +313,10 @@ func (c *Client) SubscribeShell(ctx context.Context, onEvent func(ShellEvent)) e
 
 // dispatch sends one orchestration command and waits for its receipt.
 func (c *Client) dispatch(ctx context.Context, payload map[string]any) error {
+	return c.dispatchChecked(ctx, payload, nil)
+}
+
+func (c *Client) dispatchChecked(ctx context.Context, payload map[string]any, check func(rpcEnvelope) error) error {
 	ctx, cancel := context.WithTimeout(ctx, dispatchTimeout)
 	defer cancel()
 	w, err := c.dial(ctx)
@@ -344,6 +350,9 @@ func (c *Client) dispatch(ctx context.Context, payload map[string]any) error {
 			if env.Tag != "Exit" || env.RequestID != id {
 				continue
 			}
+			if check != nil {
+				return check(env)
+			}
 			if env.Exit == nil || env.Exit.Tag != "Success" {
 				return ErrRejected
 			}
@@ -371,7 +380,11 @@ func (c *Client) Message(ctx context.Context, threadID, text, key string) error 
 	if key == "" {
 		key = uuid.NewString()
 	}
-	return c.dispatch(ctx, map[string]any{
+	return c.dispatch(ctx, messageCommand(threadID, text, key, map[string]string{"type": "queue_after_active"}))
+}
+
+func messageCommand(threadID, text, key string, mode map[string]string) map[string]any {
+	return map[string]any{
 		"type":           "message.dispatch",
 		"createdBy":      "agent",
 		"creationSource": "provider",
@@ -381,8 +394,8 @@ func (c *Client) Message(ctx context.Context, threadID, text, key string) error 
 		"messageId":      uuid.NewSHA1(messageNamespace, []byte("t3pager:message:"+key)).String(),
 		"text":           text,
 		"attachments":    []any{},
-		"dispatchMode":   map[string]string{"type": "queue_after_active"},
-	})
+		"dispatchMode":   mode,
+	}
 }
 
 // scrub drops URL details (which never carry the token, but may carry hosts)

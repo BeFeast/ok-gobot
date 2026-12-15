@@ -65,6 +65,7 @@ type Service struct {
 	open        map[string]map[string]bool // thread -> open request IDs (T3 still waits)
 	watch       map[string]bool
 	reqLocks    map[string]*reqLock // serializes everything done to one request
+	editRetries map[int64]int       // failed receipt edits, independent of T3 delivery
 	overflow    time.Time           // start of the hour whose cap overflow was already reported
 
 	// Stall watchdog.
@@ -422,6 +423,7 @@ func (s *Service) Tick(ctx context.Context) {
 	if err := s.store.RequeueStale(now.Add(-30 * time.Minute)); err != nil {
 		log.Printf("[t3_pager] requeue stale pages: %v", err)
 	}
+	s.retryActionEdits()
 	s.retryActions(ctx)
 	s.flushQueued(now)
 	if ready {
@@ -990,7 +992,7 @@ func (s *Service) Notify(req NotifyRequest) (NotifyResult, error) {
 		req.Actions[i] = a
 	}
 	now := s.now()
-	// The stored text is exactly what Telegram shows and what an action relays.
+	// Store the text shown on the original page.
 	page, dup, err := s.store.AddPage(Page{
 		ThreadID: req.ThreadID, ThreadTitle: short(strings.TrimSpace(req.ThreadTitle), maxTitleText), Level: req.Level,
 		Text: short(req.Text, maxPageText), Link: short(strings.TrimSpace(req.Link), maxLinkText),
@@ -1198,12 +1200,83 @@ func (s *Service) pageView(pages []Page) (string, [][]Button) {
 	if len(pages) != 1 || len(p.Actions) == 0 {
 		return b.String(), nil
 	}
+	return b.String(), actionButtons(p)
+}
+
+func actionButtons(p Page) [][]Button {
 	id := strconv.FormatInt(p.ID, 10)
 	row := make([]Button, 0, len(p.Actions))
 	for i, a := range p.Actions {
 		row = append(row, Button{Text: a, Args: []string{"x", id, strconv.Itoa(i)}})
 	}
-	return b.String(), [][]Button{row}
+	return [][]Button{row}
+}
+
+func (p Page) watchdogAction() bool {
+	return p.Level == LevelAsk || p.Level == LevelStall
+}
+
+func actionReceipt(p Page) string {
+	choice := "«" + oneLine(p.Chosen) + "»"
+	switch p.ActionState {
+	case ActionDelivered:
+		return "T3 принял ответ " + choice + "."
+	case ActionRejected:
+		return "T3 отклонил ответ " + choice + "."
+	default:
+		return "Выбран ответ " + choice + ". Жду подтверждения T3."
+	}
+}
+
+// Edit the original card in place. A pending choice is locked until T3
+// confirms it or definitively refuses the command.
+func (s *Service) editAction(p Page) {
+	if p.MessageID == 0 {
+		return
+	}
+	text := "<b>" + esc(actionReceipt(p)) + "</b>\n" + esc(s.threadLabel(p.ThreadID, p.ThreadTitle)) + s.threadLinkLine(p.ThreadID)
+	var rows [][]Button
+	if p.ActionState == ActionRejected {
+		rows = actionButtons(p)
+	}
+	err := s.msg.Edit(p.ChatID, p.MessageID, text, rows)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err == nil {
+		delete(s.editRetries, p.ID)
+		return
+	}
+	log.Printf("[t3_pager] failed to edit action receipt for page %d", p.ID)
+	if s.editRetries == nil {
+		s.editRetries = make(map[int64]int)
+	}
+	s.editRetries[p.ID]++
+	if s.editRetries[p.ID] >= maxPageAttempts {
+		delete(s.editRetries, p.ID)
+	}
+}
+
+// A transient Telegram failure must not replay the choice or create a new
+// card. Re-read under the page lock so a late edit cannot undo confirmation.
+func (s *Service) retryActionEdits() {
+	s.mu.Lock()
+	ids := make([]int64, 0, len(s.editRetries))
+	for id := range s.editRetries {
+		ids = append(ids, id)
+	}
+	s.mu.Unlock()
+	for _, id := range ids {
+		unlock := s.lockRequest(fmt.Sprintf("page:%d", id))
+		s.mu.Lock()
+		pending := s.editRetries[id] > 0
+		s.mu.Unlock()
+		if pending {
+			if p, err := s.store.Page(id); err == nil {
+				s.editAction(p)
+			}
+		}
+		unlock()
+	}
 }
 
 // pressAction records a pressed action and relays it into the page's
@@ -1217,16 +1290,12 @@ func (s *Service) pressAction(ctx context.Context, pageID int64, idx int) string
 	if err != nil || idx < 0 || idx >= len(p.Actions) {
 		return "Кнопка устарела."
 	}
+	firstPress := p.ActionState != ActionPending
 	switch p.ActionState {
 	case ActionDelivered:
-		return "Уже отправлено: «" + p.Chosen + "»."
+		return actionReceipt(p)
 	case ActionPending:
-		if p.Chosen != p.Actions[idx] {
-			if err := s.deliverAction(ctx, p); err != nil {
-				return "Повторяю «" + p.Chosen + "»: не отправилось, нажми ещё раз."
-			}
-			return "Отправлено ранее выбранное «" + p.Chosen + "»."
-		}
+		// Even a stale tap on another button retries the original choice.
 	case "", ActionRejected:
 		ok, err := s.store.ChooseAction(p.ID, p.Actions[idx])
 		if err != nil {
@@ -1241,34 +1310,48 @@ func (s *Service) pressAction(ctx context.Context, pageID int64, idx int) string
 	default:
 		return "Кнопка устарела."
 	}
-	if err := s.deliverAction(ctx, p); err != nil {
-		if errors.Is(err, ErrRejected) {
-			return "T3 отклонил «" + p.Chosen + "», нажми кнопку ещё раз позже."
-		}
-		return "Не отправилось в T3, повторю."
+	p.ActionState = s.deliverAction(ctx, p)
+	if p.ActionState == ActionPending && firstPress && !p.watchdogAction() {
+		s.editAction(p)
 	}
-	return "Отправлено в thread."
+	if p.ActionState == ActionDelivered && p.watchdogAction() {
+		return "Отправлено в thread."
+	}
+	return actionReceipt(p)
 }
 
-// deliverAction relays the chosen action. Page lock held (or tick).
-func (s *Service) deliverAction(ctx context.Context, p Page) error {
-	msg := fmt.Sprintf("Владелец нажал «%s» в Telegram (пейджер) на сообщение:\n%s", p.Chosen, p.Text)
+// deliverAction relays the chosen action and returns the durable state.
+// Both the callback and tick hold the page lock.
+func (s *Service) deliverAction(ctx context.Context, p Page) string {
 	key := fmt.Sprintf("page:%d:action:%s:%d", p.ID, p.Chosen, p.Attempt)
-	if err := s.t3.Message(ctx, p.ThreadID, msg, key); err != nil {
-		log.Printf("[t3_pager] relay action: %v", err)
-		if errors.Is(err, ErrRejected) {
-			_ = s.store.SetActionState(p.ID, ActionRejected)
-		}
-		return err
+	var err error
+	if p.watchdogAction() {
+		msg := fmt.Sprintf("Владелец нажал «%s» в Telegram (пейджер) на сообщение:\n%s", p.Chosen, p.Text)
+		err = s.t3.Message(ctx, p.ThreadID, msg, key)
+	} else {
+		// The originating thread has the page ID. Repeating the page body
+		// here would turn a confirmation back into the original request.
+		msg := fmt.Sprintf("Владелец нажал «%s» в Telegram на карточке №%d.", oneLine(p.Chosen), p.ID)
+		err = s.t3.Action(ctx, p.ThreadID, msg, key)
 	}
-	if err := s.store.SetActionState(p.ID, ActionDelivered); err != nil {
-		log.Printf("[t3_pager] mark action delivered: %v", err)
+	if err != nil && !errors.Is(err, ErrRejected) {
+		return ActionPending
 	}
-	text, _ := s.pageView([]Page{p})
-	if p.MessageID != 0 {
+	p.ActionState = ActionDelivered
+	if err != nil {
+		p.ActionState = ActionRejected
+	}
+	if storeErr := s.store.SetActionState(p.ID, p.ActionState); storeErr != nil {
+		log.Printf("[t3_pager] record action result: %v", storeErr)
+		return ActionPending
+	}
+	if !p.watchdogAction() {
+		s.editAction(p)
+	} else if err == nil && p.MessageID != 0 {
+		text, _ := s.pageView([]Page{p})
 		_ = s.msg.Edit(p.ChatID, p.MessageID, text+"\n\n→ В thread отправлено: «"+esc(p.Chosen)+"»", nil)
 	}
-	return nil
+	return p.ActionState
 }
 
 // retryActions re-sends chosen actions whose relay outcome is unknown.
@@ -1280,7 +1363,7 @@ func (s *Service) retryActions(ctx context.Context) {
 	for _, p := range pages {
 		unlock := s.lockRequest(fmt.Sprintf("page:%d", p.ID))
 		if cur, err := s.store.Page(p.ID); err == nil && cur.ActionState == ActionPending {
-			_ = s.deliverAction(ctx, cur)
+			s.deliverAction(ctx, cur)
 		}
 		unlock()
 	}
@@ -1321,6 +1404,10 @@ func (s *Service) SendSummary(ctx context.Context) error {
 		lines = append(lines, "<b>Вехи</b>")
 	}
 	for _, p := range pages {
+		if p.Chosen != "" {
+			lines = append(lines, "• "+esc(s.threadLabel(p.ThreadID, p.ThreadTitle))+" — "+esc(actionReceipt(p)))
+			continue
+		}
 		mark := ""
 		if p.Status != PageSent {
 			mark = " (не отправлялось)"
