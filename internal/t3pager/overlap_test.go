@@ -68,6 +68,40 @@ func TestOverlappingInputsAnswerEitherOrder(t *testing.T) {
 	}
 }
 
+func TestOverlappingInputsKeepPartialMessageAnswersSeparate(t *testing.T) {
+	h := newHarness(t)
+	a := live(question("choice", false, "First"), question("other", false, "Second"))
+	b := live(question("choice", false, "Third"))
+	a.Capability, b.Capability = CapabilityMessage, CapabilityMessage
+	h.t3.details["a"], h.t3.details["b"] = a, b
+	h.snapshot(thread("assistant", "Questions", pending("a", h.now)))
+	h.advance(3 * time.Minute)
+	if len(h.tg.sent) != 2 {
+		t.Fatalf("want two questions for A, got %d", len(h.tg.sent))
+	}
+	first, second := h.tg.sent[0], h.tg.sent[1]
+	if got := h.press(first.Rows[0][0].Args); !strings.Contains(got, "Осталось вопросов: 1") {
+		t.Fatalf("first answer: %q", got)
+	}
+	h.update(thread("assistant", "Questions", pending("b", h.now)))
+	h.advance(3 * time.Minute)
+	if len(h.t3.responds) != 0 || len(h.tg.sent) != 3 || h.tg.editNum != 1 {
+		t.Fatalf("unexpected activity during overlap: responses=%+v sent=%d edits=%+v", h.t3.responds, len(h.tg.sent), h.tg.edits)
+	}
+	for _, card := range []sent{second, h.tg.sent[2]} {
+		if got := h.press(card.Rows[0][0].Args); got != "Ответ отправлен." {
+			t.Fatalf("answer to card %d: %q", card.ID, got)
+		}
+	}
+	want := []map[string]any{
+		{"thread": "assistant", "request": "a", "answers": map[string]any{"choice": "First", "other": "Second"}},
+		{"thread": "assistant", "request": "b", "answers": map[string]any{"choice": "Third"}},
+	}
+	if !reflect.DeepEqual(h.t3.responds, want) || len(h.t3.messages) != 0 {
+		t.Fatalf("responses=%+v thread messages=%+v", h.t3.responds, h.t3.messages)
+	}
+}
+
 func TestHiddenInputClosesOnItsOwnStatus(t *testing.T) {
 	for _, status := range []string{"resolved", "expired", "cancelled"} {
 		t.Run(status, func(t *testing.T) {
