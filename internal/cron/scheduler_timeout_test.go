@@ -71,15 +71,31 @@ func TestDurableCronExecTimeoutDeliversTerminalReport(t *testing.T) {
 	t.Cleanup(func() { _ = store.Close() })
 	scheduler := NewScheduler(store, nil)
 	scheduler.SetJobService(runtime.NewJobService(store))
-	delivered := make(chan JobReport, 1)
-	scheduler.SetReportDeliverer(func(_ int64, report JobReport) { delivered <- report })
+	reports := captureJobReport(scheduler)
 	scheduler.fireDurable(storage.CronJob{ID: 1, ChatID: 42, Type: "exec", Task: "sleep 30 | cat"}, time.Second)
+
+	var report JobReport
 	select {
-	case report := <-delivered:
-		if report.Status != string(runtime.JobStatusTimedOut) || report.JobID == "" {
-			t.Fatalf("expected durable timeout report, got %+v", report)
-		}
+	case report = <-reports:
 	case <-time.After(5 * time.Second):
-		t.Fatal("waitAndDeliver did not deliver a terminal report")
+		t.Error("waitAndDeliver did not deliver a terminal report within 5s")
+		// The test has failed. Give the detached writer a bounded chance to
+		// finish before cleanup closes the store and removes its directory.
+		report = receiveCronEvent(t, reports, "late terminal report during cleanup")
+	}
+	if report.CronJobID != 1 || report.JobID == "" || report.Status != string(runtime.JobStatusTimedOut) {
+		t.Fatalf("expected durable timeout report, got %+v", report)
+	}
+	job, err := store.GetJob(report.JobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job == nil || job.Kind != "cron_exec" || job.TimeoutSeconds != 1 || job.Status != report.Status {
+		t.Fatalf("expected persisted one-second exec timeout, got %+v", job)
+	}
+	select {
+	case extra := <-reports:
+		t.Fatalf("unexpected second terminal report: %+v", extra)
+	default:
 	}
 }

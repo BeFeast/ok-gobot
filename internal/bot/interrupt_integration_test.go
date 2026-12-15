@@ -370,7 +370,10 @@ func newInterruptTestBot(t *testing.T, tg *fakeTelegramAPI) (*Bot, *storage.Stor
 }
 
 const botIntegrationWait = 45 * time.Second
-const botTestDSNOptions = "?_busy_timeout=30000"
+
+// Keep a separate file per test and normal SQLite locking, but skip disk
+// flushes for each migration and job write in these disposable databases.
+const botTestDSNOptions = "?_busy_timeout=30000&_synchronous=OFF"
 
 func newHubTestBot(t *testing.T, tg *fakeTelegramAPI, aiClient ai.Client, tool tools.Tool) (*Bot, *storage.Store) {
 	t.Helper()
