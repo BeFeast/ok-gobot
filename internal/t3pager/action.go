@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/url"
 	"reflect"
 	"strings"
@@ -194,7 +193,7 @@ func (p *actionProjection) actionState(id string) (known, confirmed bool, queued
 
 // A failed RPC can follow a commit. Only a matching, cached command refusal
 // proves that T3 cannot still deliver it. Do not log server-supplied details.
-func actionReceiptCheck(env rpcEnvelope) error {
+func actionReceiptCheck(env rpcEnvelope, commandType string) error {
 	if env.Exit == nil {
 		return errActionPending
 	}
@@ -215,7 +214,7 @@ func actionReceiptCheck(env rpcEnvelope) error {
 		if json.Unmarshal(env.Exit.Cause, &causes) == nil && len(causes) == 1 && causes[0].Tag == "Fail" {
 			e := causes[0].Error
 			prefix := "Command " + env.RequestID + " was previously rejected:"
-			if e.Tag == "OrchestrationV2DispatchCommandError" && e.CommandID == env.RequestID && e.CommandType == "message.dispatch" &&
+			if e.Tag == "OrchestrationV2DispatchCommandError" && e.CommandID == env.RequestID && e.CommandType == commandType &&
 				(strings.HasPrefix(e.Message, prefix) || strings.HasPrefix(e.Detail, prefix)) {
 				return ErrRejected
 			}
@@ -238,12 +237,12 @@ func (c *Client) Action(ctx context.Context, threadID, text, key string) error {
 	}
 	// A confirmed stale rejection consumes a command ID. Re-read the run
 	// before a bounded retry. An ambiguous failure never advances the key.
-	for attempt := 0; ; attempt++ {
+	for refusals := 0; ; {
 		known, confirmed, queued := p.actionState(id)
 		if confirmed {
 			return nil
 		}
-		if known && queued == "" {
+		if (known || cmd["type"] == "queued-message.promote-to-steer") && queued == "" {
 			return errActionPending
 		}
 		target, err := p.target()
@@ -254,19 +253,32 @@ func (c *Client) Action(ctx context.Context, threadID, text, key string) error {
 			if target == nil {
 				return errActionPending
 			}
-			cmd = map[string]any{
-				"type": "queued-message.promote-to-steer", "threadId": threadID,
-				"queuedRunId": queued, "targetRunId": target.ID,
-				"commandId": uuid.NewSHA1(messageNamespace, []byte("t3pager:promote:"+id+":"+queued+":"+target.ID)).String(),
+			// The queued answer belongs to T3 now. A refusal applies only to
+			// the promotion, never to the answer. Never dispatch it again.
+			if cmd["queuedRunId"] != queued || cmd["targetRunId"] != target.ID {
+				cmd = map[string]any{
+					"type": "queued-message.promote-to-steer", "threadId": threadID,
+					"queuedRunId": queued, "targetRunId": target.ID,
+					"commandId": uuid.NewSHA1(messageNamespace, []byte("t3pager:promote:"+id+":"+queued+":"+target.ID)).String(),
+				}
 			}
 		} else if target != nil {
 			cmd["dispatchMode"] = map[string]string{"type": "steer_active", "targetRunId": target.ID}
 		} else {
 			cmd["dispatchMode"] = map[string]string{"type": "start_immediately"}
 		}
-		err = c.dispatchChecked(ctx, cmd, actionReceiptCheck)
-		if errors.Is(err, ErrRejected) && attempt < 2 {
-			cmd["commandId"] = uuid.NewSHA1(messageNamespace, []byte(fmt.Sprintf("t3pager:retry:%s:%d", id, attempt+1))).String()
+		err = c.dispatchChecked(ctx, cmd, func(env rpcEnvelope) error {
+			return actionReceiptCheck(env, cmd["type"].(string))
+		})
+		if errors.Is(err, ErrRejected) {
+			if refusals >= 2 {
+				if queued != "" {
+					return errActionPending
+				}
+				return ErrRejected
+			}
+			refusals++
+			cmd["commandId"] = uuid.NewSHA1(messageNamespace, []byte("t3pager:retry:"+cmd["commandId"].(string))).String()
 			p, err = c.actionSnapshot(ctx, threadID)
 			if err != nil {
 				return err

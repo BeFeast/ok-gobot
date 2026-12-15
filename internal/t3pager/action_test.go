@@ -187,6 +187,11 @@ func TestManualActionCachedRefusalRefreshesTarget(t *testing.T) {
 	}
 }
 
+func queuedAction(id string) string {
+	state := strings.Replace(runningAction, `"runs":[`, fmt.Sprintf(`"runs":[{"id":"q","status":"queued","userMessageId":%q},`, id), 1)
+	return strings.Replace(state, `"messages":[`, fmt.Sprintf(`"messages":[{"id":%q,"runId":"q","role":"user","followsThreadSelection":true},`, id), 1)
+}
+
 func TestManualActionPromotesOnlyItsOwnRacedQueueEntry(t *testing.T) {
 	state := idleAction
 	f := &fakeServer{bounded: func() string { return state }}
@@ -194,8 +199,7 @@ func TestManualActionPromotesOnlyItsOwnRacedQueueEntry(t *testing.T) {
 	f.exit = func(cmd map[string]any) string {
 		if len(f.commands) == 1 {
 			id = cmd["messageId"].(string)
-			state = strings.Replace(runningAction, `"runs":[`, fmt.Sprintf(`"runs":[{"id":"q","status":"queued","userMessageId":%q},`, id), 1)
-			state = strings.Replace(state, `"messages":[`, fmt.Sprintf(`"messages":[{"id":%q,"runId":"q","role":"user","followsThreadSelection":true},`, id), 1)
+			state = queuedAction(id)
 		} else {
 			state = placedAction(id, "promoted_queued_to_steer")
 		}
@@ -210,6 +214,65 @@ func TestManualActionPromotesOnlyItsOwnRacedQueueEntry(t *testing.T) {
 	if len(f.commands) != 2 || f.commands[1]["type"] != "queued-message.promote-to-steer" ||
 		f.commands[1]["queuedRunId"] != "q" || f.commands[1]["targetRunId"] != "run" {
 		t.Fatalf("commands %v", f.commands)
+	}
+}
+
+func TestManualActionRetriesOnlyRejectedPromotion(t *testing.T) {
+	id := messageCommand("t", "Yes", actionKey, nil)["messageId"].(string)
+	for _, outcome := range []string{"lost", "refused", "started", "missing", "mismatched"} {
+		t.Run(outcome, func(t *testing.T) {
+			state := queuedAction(id)
+			f := &fakeServer{bounded: func() string { return state }}
+			f.exit = func(cmd map[string]any) string {
+				kind := cmd["type"]
+				switch outcome {
+				case "lost":
+					switch len(f.commands) {
+					case 2:
+						return "" // retry reached the server, response lost
+					case 4:
+						state = placedAction(id, "promoted_queued_to_steer")
+						return acceptedAction
+					}
+				case "started":
+					state = placedAction(id, "queued_turn")
+				case "missing":
+					state = idleAction
+				case "mismatched":
+					kind = "message.dispatch"
+				}
+				return fmt.Sprintf(`{"_tag":"Failure","cause":[{"_tag":"Fail","error":{"_tag":"OrchestrationV2DispatchCommandError","commandId":"%[1]s","commandType":"%[2]s","detail":"Command %[1]s was previously rejected: stale"}}]}`, cmd["commandId"], kind)
+			}
+			c := actionClient(t, f)
+			err := c.Action(t.Context(), "t", "Yes", actionKey)
+			if outcome == "started" {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if !errors.Is(err, errActionPending) {
+				t.Fatalf("promotion must not reject or confirm the answer: %v", err)
+			}
+			if outcome == "lost" {
+				if err := c.Action(t.Context(), "t", "Yes", actionKey); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			want := map[string]int{"lost": 4, "refused": 3, "started": 1, "missing": 1, "mismatched": 1}
+			if len(f.commands) != want[outcome] {
+				t.Fatalf("commands %v", f.commands)
+			}
+			for _, cmd := range f.commands {
+				if cmd["type"] != "queued-message.promote-to-steer" || cmd["queuedRunId"] != "q" || cmd["targetRunId"] != "run" {
+					t.Fatalf("redispatch or wrong target %v", cmd)
+				}
+			}
+			if outcome == "lost" && (f.commands[0]["commandId"] == f.commands[1]["commandId"] ||
+				f.commands[0]["commandId"] != f.commands[2]["commandId"] || f.commands[1]["commandId"] != f.commands[3]["commandId"]) {
+				t.Fatalf("unstable replay %v", f.commands)
+			}
+		})
 	}
 }
 
