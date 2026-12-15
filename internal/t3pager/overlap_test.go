@@ -177,6 +177,92 @@ func TestHiddenInputOmittedFromBoundedHistory(t *testing.T) {
 	}
 }
 
+func TestHiddenInputOmissionsStayWithinSubscription(t *testing.T) {
+	for _, inFlight := range []bool{false, true} {
+		t.Run("reconnectDuringRead="+strconv.FormatBool(inFlight), func(t *testing.T) {
+			h := newHarness(t)
+			h.t3.details["a"] = live(question("a", false, "First"))
+			h.snapshot(thread("assistant", "Questions", pending("a", h.now)))
+			h.advance(3 * time.Minute)
+			b := thread("assistant", "Questions", pending("b", h.now))
+			h.update(b)
+			reconnect := func() {
+				h.svc.ready = false
+				h.svc.fullPending = true
+				h.snapshot(b)
+			}
+			reads := 0
+			h.svc.t3 = requestProbe{h.t3, func(context.Context, string, string) (RequestDetail, error) {
+				reads++
+				if inFlight && reads == 1 {
+					reconnect()
+				}
+				return RequestDetail{}, errRequestAbsent
+			}}
+			h.advance(tickInterval)
+			if !inFlight {
+				reconnect()
+			}
+			h.advance(tickInterval)
+			if reads != 2 || h.tg.editNum != 0 {
+				t.Fatalf("closure across subscriptions: reads=%d edits=%+v", reads, h.tg.edits)
+			}
+			h.advance(tickInterval)
+			if reads != 3 || h.tg.editNum != 1 || !strings.Contains(h.tg.edits[1].Text, "Закрыт в T3") {
+				t.Fatalf("expected closure after two fresh omissions: reads=%d edits=%+v", reads, h.tg.edits)
+			}
+		})
+	}
+}
+
+func TestHiddenInputSummaryChecksBothRequests(t *testing.T) {
+	h := newHarness(t)
+	h.t3.details["a"] = live(question("a", false, "First"))
+	h.t3.details["b"] = live(question("b", false, "Second"))
+	h.snapshot(thread("assistant", "Questions", pending("a", h.now)))
+	h.advance(3 * time.Minute)
+	h.update(thread("assistant", "Questions", pending("b", h.now)))
+	h.advance(3 * time.Minute)
+	summary := func(want int) []sent {
+		t.Helper()
+		before := len(h.tg.sent)
+		if err := h.svc.SendSummary(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		got := h.tg.sent[before:]
+		if len(got) != 1+want || strings.Count(got[0].Text, "Proj · Questions") != want {
+			t.Fatalf("want %d pending requests and copies: %+v", want, got)
+		}
+		return got
+	}
+	both := summary(2)
+	if got := h.press(both[2].Rows[0][0].Args); got != "Ответ отправлен." || h.t3.responds[0]["request"] != "b" {
+		t.Fatalf("answer B: %s %+v", got, h.t3.responds)
+	}
+	// The shell still selects B. A is the only remaining request.
+	one := summary(1)
+	if !strings.Contains(one[1].Text, "Q a?") || len(one[1].Rows) == 0 {
+		t.Fatalf("missing A: %+v", one)
+	}
+	unknown := func() {
+		t.Helper()
+		if got := summary(0); !strings.Contains(got[0].Text, "Не удалось проверить") || strings.Contains(got[0].Text, "Ждут ответа</b>: нет") {
+			t.Fatalf("unknown status reported as closed: %+v", got)
+		}
+	}
+	h.svc.ready = false
+	unknown()
+	h.svc.ready = true
+	delete(h.t3.details, "a")
+	unknown()
+	h.t3.details["a"] = RequestDetail{Status: "unknown"}
+	unknown()
+	h.t3.details["a"] = RequestDetail{Status: "resolved"}
+	if got := summary(0); !strings.Contains(got[0].Text, "Ждут ответа</b>: нет") {
+		t.Fatalf("resolved input still in summary: %+v", got)
+	}
+}
+
 func TestHiddenInputDueDuringOverlap(t *testing.T) {
 	h := newHarness(t)
 	if _, err := h.svc.Notify(NotifyRequest{ThreadID: "w", Level: LevelShowstopper, Text: "incident"}); err != nil {
@@ -223,6 +309,12 @@ func TestHiddenInputCannotSendUntargetedMessage(t *testing.T) {
 		t.Fatalf("sent a thread message while B was selected: %q %+v", got, h.t3.messages)
 	}
 	h.update(a)
+	h.svc.ready = false
+	if got := h.press(args); !strings.Contains(got, "Ответь в T3") || len(h.t3.messages) != 0 {
+		t.Fatalf("sent a thread message using a disconnected selection: %q %+v", got, h.t3.messages)
+	}
+	h.svc.fullPending = true
+	h.snapshot(a)
 	if got := h.press(args); got != "Ответ отправлен." || len(h.t3.messages) != 1 {
 		t.Fatalf("retry when A is selected: %q %+v", got, h.t3.messages)
 	}

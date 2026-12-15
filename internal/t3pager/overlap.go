@@ -14,8 +14,9 @@ const maxHiddenChecks = 4
 // Check the oldest deadlines first so slow reads cannot starve later IDs.
 func (s *Service) checkHiddenInputs(ctx context.Context, reqs []Request, now time.Time) {
 	type check struct {
-		req Request
-		due time.Time
+		req   Request
+		due   time.Time
+		state *openRequest
 	}
 	var due []check
 	s.mu.Lock()
@@ -24,7 +25,7 @@ func (s *Service) checkHiddenInputs(ctx context.Context, reqs []Request, now tim
 			continue
 		}
 		if state := s.hiddenInput(r); state != nil && !state.nextCheck.After(now) {
-			due = append(due, check{r, state.nextCheck})
+			due = append(due, check{r, state.nextCheck, state})
 		}
 	}
 	s.mu.Unlock()
@@ -43,7 +44,7 @@ func (s *Service) checkHiddenInputs(ctx context.Context, reqs []Request, now tim
 		d, err := s.t3.Request(budget, r.ThreadID, r.RequestID)
 		s.mu.Lock()
 		state := s.hiddenInput(r)
-		if state == nil { // answered, removed or back in front during the read
+		if state != c.state { // answered, removed, selected or reconnected during the read
 			s.mu.Unlock()
 			continue
 		}
@@ -58,6 +59,64 @@ func (s *Service) checkHiddenInputs(ctx context.Context, reqs []Request, now tim
 			s.pageRequest(ctx, r, &d)
 		}
 	}
+}
+
+// summaryRequests rechecks delivered cards hidden by a newer selection.
+// Tick owns their initial delivery, including the grace period and urgency
+// filter. Summary reads never count toward closing an omitted request.
+func (s *Service) summaryRequests(ctx context.Context, reqs []Request) ([]Request, bool) {
+	budget, cancel := context.WithTimeout(ctx, tickInterval/2)
+	defer cancel()
+	var open []Request
+	uncertain := false
+	remaining := maxHiddenChecks
+	for _, r := range reqs {
+		s.mu.Lock()
+		state := s.open[r.ThreadID][r.RequestID]
+		ready := s.ready
+		selected := s.threads[r.ThreadID].Pending
+		s.mu.Unlock()
+		if state == nil {
+			continue
+		}
+		if !ready {
+			uncertain = true
+			continue
+		}
+		if selected != nil && selected.ID == r.RequestID {
+			open = append(open, r)
+			continue
+		}
+		if r.Status != ReqPaged || !state.runtimeInput {
+			continue
+		}
+		if remaining == 0 || budget.Err() != nil {
+			uncertain = true
+			continue
+		}
+		remaining--
+		d, err := s.t3.Request(budget, r.ThreadID, r.RequestID)
+		s.mu.Lock()
+		current := s.open[r.ThreadID][r.RequestID]
+		ready = s.ready
+		s.mu.Unlock()
+		if current == nil {
+			continue
+		}
+		if !ready || current != state || err != nil {
+			uncertain = true
+			continue
+		}
+		switch d.Status {
+		case requestStatusPending:
+			open = append(open, r)
+		case "resolved", "cancelled", "expired":
+			// Tick owns terminal edits.
+		default:
+			uncertain = true
+		}
+	}
+	return open, uncertain
 }
 
 // Lock held.

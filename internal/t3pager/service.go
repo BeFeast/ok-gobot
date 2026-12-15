@@ -313,6 +313,12 @@ func (s *Service) HandleEvent(ev ShellEvent) {
 			}
 			for threadID, reqs := range s.open {
 				if present[threadID] {
+					// A new subscription starts a fresh observation window.
+					// Replace the state so in-flight reads from the old one
+					// cannot contribute an omission after reconnect.
+					for id, state := range reqs {
+						reqs[id] = &openRequest{runtimeInput: state.runtimeInput}
+					}
 					continue
 				}
 				for id := range reqs {
@@ -462,7 +468,7 @@ func (s *Service) shellSelected(r Request) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	t, ok := s.threads[r.ThreadID]
-	return ok && t.Pending != nil && t.Pending.ID == r.RequestID && s.open[r.ThreadID][r.RequestID] != nil
+	return s.ready && ok && t.Pending != nil && t.Pending.ID == r.RequestID && s.open[r.ThreadID][r.RequestID] != nil
 }
 
 func (s *Service) threadLabel(threadID, fallback string) string {
@@ -1408,25 +1414,23 @@ func (s *Service) SendSummary(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	var open []Request
-	for _, r := range reqs {
-		if s.shellSelected(r) {
-			open = append(open, r)
-		}
-	}
+	open, uncertain := s.summaryRequests(ctx, reqs)
 	pages, err := s.store.Pages(now.Add(-24*time.Hour), "")
 	if err != nil {
 		return err
 	}
 	var lines []string
 	lines = append(lines, "<b>📟 Сводка за сутки</b>", "")
-	if len(open) == 0 {
+	if len(open) == 0 && !uncertain {
 		lines = append(lines, "<b>Ждут ответа</b>: нет")
 	} else {
 		lines = append(lines, "<b>Ждут ответа</b>")
 	}
 	for _, r := range open {
 		lines = append(lines, fmt.Sprintf("• %s — с %s", esc(s.threadLabel(r.ThreadID, "")), r.CreatedAt.In(s.cfg.Location).Format("02.01 15:04")))
+	}
+	if uncertain {
+		lines = append(lines, "Не удалось проверить часть вопросов в T3.")
 	}
 	lines = append(lines, "")
 	if len(pages) == 0 {
@@ -1476,7 +1480,7 @@ func (s *Service) resendCards(r Request) {
 	unlock := s.lockRequest(r.RequestID)
 	defer unlock()
 	cur, err := s.store.Request(r.RequestID)
-	if err != nil || !cur.Open() {
+	if err != nil || cur.Status != ReqPaged || !s.isOpen(r.ThreadID, r.RequestID) {
 		return
 	}
 	cards, err := s.store.Cards(r.RequestID)
