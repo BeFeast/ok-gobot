@@ -27,8 +27,17 @@ owner's answers back.
 - **Pages.** Agents send milestones, artifacts and showstoppers to the page endpoint. Showstoppers
   are sent at once and never capped. Milestones and artifacts of one thread closer than
   `milestone_interval` are merged into one message; beyond `max_per_hour` they are held for the
-  daily summary. Pages may carry up to four action buttons: a press becomes a message in the
-  page's thread («… pressed “Merge” …»); the agent there performs the action with its own rights.
+  daily summary. Pages may carry up to four action buttons. A press relays the choice and
+  page ID to the originating thread. The agent there acts with its own permissions.
+- **Manual page actions.** A compatible running turn gets a targeted steer. An idle thread
+  gets one new turn. While native steering is unsafe or unavailable, the pager retains the
+  choice in SQLite and checks again on its regular tick. It never requests an interrupt or
+  restart. If another run starts during dispatch, the pager can promote its own queued message
+  into that run. Retries reuse the same message ID. Only a confirmed refusal permits a new
+  dispatch command ID. The original page and summary show the choice and status instead of
+  repeating the instruction. A queued message or an RPC acknowledgement alone leaves the
+  choice pending. Confirmation means T3 started the turn or acknowledged the steer, without
+  implying that the requested work is complete.
 - **Stall watchdog** (`watchdog: true`). Agents often end a turn with a request written as prose
   («Что от тебя: сыграй…») or with a promise of more work, and then nobody looks. For every
   top-level thread (not delegated children, scheduled `thread:` threads, settled or snoozed
@@ -90,7 +99,7 @@ curl -fsS -X POST "$PAGER_URL/t3pager/notify" \
 |---|---|
 | `thread_id` | The agent's T3 thread (T3 exports it as `T3CODE_THREAD_ID`). |
 | `level` | `showstopper`, `milestone` or `artifact`. |
-| `text` | Message text (plain text; longer than 2500 characters is cut). The shown text is exactly what an action relays. |
+| `text` | Message text (plain text; longer than 2500 characters is cut). Button replies identify this page by ID and omit its text. |
 | `link` | Optional URL shown under the text. When omitted, the pager uses the configured thread link. |
 | `actions` | Optional button labels (up to 4, 32 characters each). |
 | `key` | Optional idempotency key: a repeated key for the same thread is not sent again. |

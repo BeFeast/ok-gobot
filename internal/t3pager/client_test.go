@@ -23,6 +23,8 @@ type fakeServer struct {
 	t        *testing.T
 	mu       sync.Mutex
 	commands []map[string]any
+	bounded  func() string
+	exit     func(map[string]any) string
 	reject   bool
 	resync   bool
 	acks     int
@@ -50,6 +52,13 @@ func (f *fakeServer) handler() http.Handler {
 	mux.HandleFunc("/api/orchestration/threads/", func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer tok" || r.Header.Get(protocolHeader) != "2" {
 			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if f.bounded != nil {
+			f.mu.Lock()
+			data := f.bounded()
+			f.mu.Unlock()
+			_, _ = w.Write([]byte(data))
 			return
 		}
 		data, err := os.ReadFile(filepath.Join("testdata", "bounded.json"))
@@ -99,11 +108,16 @@ func (f *fakeServer) handler() http.Handler {
 				f.mu.Lock()
 				payload, _ := req["payload"].(map[string]any)
 				f.commands = append(f.commands, payload)
-				reject := f.reject
-				f.mu.Unlock()
 				exit := `{"_tag":"Success","value":{"sequence":7}}`
-				if reject {
+				if f.reject {
 					exit = `{"_tag":"Failure","cause":{"_tag":"Fail"}}`
+				}
+				if f.exit != nil {
+					exit = f.exit(payload)
+				}
+				f.mu.Unlock()
+				if exit == "" { // connection lost after dispatch
+					return
 				}
 				_ = wsutil.WriteServerText(conn, []byte(`{"_tag":"Chunk","requestId":"other","values":[]}`))
 				_ = wsutil.WriteServerText(conn, []byte(`{"_tag":"Exit","requestId":"`+id+`","exit":`+exit+`}`))
@@ -188,7 +202,7 @@ func TestClientRequestRespondAndMessage(t *testing.T) {
 	if len(cmds) != 3 || cmds[0]["type"] != "runtime-request.respond" || cmds[0]["requestId"] != "req-1" {
 		t.Fatalf("commands %+v", cmds)
 	}
-	if cmds[1]["type"] != "message.dispatch" || cmds[1]["commandId"] != cmds[2]["commandId"] || cmds[1]["messageId"] != cmds[2]["messageId"] {
+	if cmds[1]["dispatchMode"].(map[string]any)["type"] != "queue_after_active" || cmds[1]["type"] != "message.dispatch" || cmds[1]["commandId"] != cmds[2]["commandId"] || cmds[1]["messageId"] != cmds[2]["messageId"] {
 		t.Fatalf("message not idempotent: %+v", cmds[1:])
 	}
 	f.mu.Lock()
