@@ -58,7 +58,21 @@ jobs:
         run: go test ./internal/configschema -run TestGenerateMatchesCheckedInSchema -count=1
 
       - name: Stress ChatGPT auth refresh coordination
-        run: go test ./internal/ai -run '^TestChatGPTConcurrentRefreshIsSharedAcrossManagers$' -count=100
+        run: |
+          name=TestChatGPTConcurrentRefreshRecoveryIsSharedAcrossManagers
+          output=$(go test -v ./internal/ai -run "^${name}$" -count=100 2>&1) || {
+            status=$?
+            printf '%s\n' "$output"
+            exit "$status"
+          }
+          printf '%s\n' "$output" | awk -v name="$name" '
+            /^--- PASS: / && $3 == name { passed++; next }
+            !/^=== RUN/ { print }
+            END {
+              printf "%s: %d/100 passed\n", name, passed
+              exit (passed != 100)
+            }
+          '
 
       - name: Race-check AI, bot, agent, runtime, and cron
         run: go test -race -timeout 20m ./internal/ai ./internal/bot ./internal/agent ./internal/runtime ./internal/cron -count=1
