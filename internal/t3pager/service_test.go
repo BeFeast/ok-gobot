@@ -105,6 +105,7 @@ type fakeTG struct {
 	failOn  map[int]bool // fail the n-th Send (1-based)
 	sendNum int
 	editNum int
+	editErr error
 }
 
 func (f *fakeTG) Send(_ int64, text string, rows [][]Button) (int, error) {
@@ -123,6 +124,9 @@ func (f *fakeTG) Edit(_ int64, id int, text string, rows [][]Button) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.editNum++
+	if f.editErr != nil {
+		return f.editErr
+	}
 	if f.edits == nil {
 		f.edits = map[int]sent{}
 	}
@@ -603,6 +607,25 @@ func TestPendingActionRetriedByTick(t *testing.T) {
 	h.advance(10 * time.Second)
 	if len(h.t3.actions) != 3 || h.tg.editNum != 2 {
 		t.Fatalf("delivered action retried: %v, edits: %d", h.t3.actions, h.tg.editNum)
+	}
+}
+
+func TestManualActionRetriesOnlyTheFailedCardEdit(t *testing.T) {
+	h := newHarness(t)
+	page, err := h.svc.Notify(NotifyRequest{ThreadID: "t", Level: LevelShowstopper, Text: "Instruction", Actions: []string{"Done"}})
+	if err != nil || page.Status != PageSent {
+		t.Fatalf("notify: %+v %v", page, err)
+	}
+	card := h.tg.sent[0]
+	h.tg.editErr = errors.New("temporarily unavailable")
+	h.press(card.Rows[0][0].Args)
+	h.tg.editErr = nil
+	h.advance(10 * time.Second)
+	h.advance(10 * time.Second)
+	edit := h.tg.edits[card.ID]
+	if h.tg.editNum != 2 || len(h.tg.sent) != 1 || len(h.t3.actions) != 1 || len(edit.Rows) != 0 ||
+		!strings.Contains(edit.Text, "T3 принял ответ «Done»") || strings.Contains(edit.Text, "Instruction") {
+		t.Fatalf("edits %d, card %+v, sends %d, actions %v", h.tg.editNum, edit, len(h.tg.sent), h.t3.actions)
 	}
 }
 

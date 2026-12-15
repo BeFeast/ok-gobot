@@ -26,7 +26,7 @@ const (
 
 func placedAction(id, intent string) string {
 	initial := "initial"
-	if intent == "turn_start" {
+	if intent == "turn_start" || intent == "queued_turn" {
 		initial = id
 	}
 	return fmt.Sprintf(`{"projection":{"thread":{"id":"t"},"runs":[{"id":"run","status":"running","userMessageId":%q}],
@@ -80,6 +80,7 @@ func TestManualActionWaitsForSafeTarget(t *testing.T) {
 		"unsupported":            {`"supportsActiveSteering":true`, `"supportsActiveSteering":false,"supportsSteeringByInterruptRestart":true`},
 		"interrupts tools":       {`"supportsActiveSteering":true`, `"supportsActiveSteering":true,"activeSteeringInterruptsTools":true`},
 		"wrong provider session": {`"providerSessionId":"session"`, `"providerSessionId":"other"`},
+		"provider not ready":     {`"id":"session","status":"running"`, `"id":"session","status":"starting"`},
 		"starting":               {`"status":"running"`, `"status":"starting"`},
 		"waiting":                {`"status":"running"`, `"status":"waiting"`},
 		"other attempt":          {`"runAttemptId":"attempt"`, `"runAttemptId":"other"`},
@@ -103,6 +104,37 @@ func TestManualActionWaitsForSafeTarget(t *testing.T) {
 				t.Fatalf("sent %v", f.commands)
 			}
 		})
+	}
+}
+
+func TestManualActionUnsupportedTurnThenIdle(t *testing.T) {
+	state := strings.Replace(runningAction, `"supportsActiveSteering":true`, `"supportsActiveSteering":false,"supportsSteeringByInterruptRestart":true`, 1)
+	f := &fakeServer{bounded: func() string { return state }}
+	f.exit = func(cmd map[string]any) string {
+		state = placedAction(cmd["messageId"].(string), "turn_start")
+		return acceptedAction
+	}
+	h := newHarness(t)
+	h.svc.t3 = actionClient(t, f)
+	res, err := h.svc.Notify(NotifyRequest{ThreadID: "t", Level: LevelShowstopper, Text: "Instruction", Actions: []string{"Done"}})
+	if err != nil || res.Status != PageSent {
+		t.Fatalf("notify: %+v %v", res, err)
+	}
+	h.press(h.tg.sent[0].Rows[0][0].Args)
+	h.svc.retryActions(t.Context())
+	if p, _ := h.store.Page(res.ID); p.ActionState != ActionPending || p.Attempt != 1 {
+		t.Fatalf("premature delivery %+v", p)
+	}
+	f.mu.Lock()
+	state = idleAction
+	f.mu.Unlock()
+	h.svc.retryActions(t.Context())
+	h.svc.retryActions(t.Context())
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if p, _ := h.store.Page(res.ID); p.ActionState != ActionDelivered || p.Attempt != 1 ||
+		len(f.commands) != 1 || f.commands[0]["dispatchMode"].(map[string]any)["type"] != "start_immediately" {
+		t.Fatalf("expected one start after idle, page %+v, commands %v", p, f.commands)
 	}
 }
 
@@ -163,7 +195,7 @@ func TestManualActionPromotesOnlyItsOwnRacedQueueEntry(t *testing.T) {
 		if len(f.commands) == 1 {
 			id = cmd["messageId"].(string)
 			state = strings.Replace(runningAction, `"runs":[`, fmt.Sprintf(`"runs":[{"id":"q","status":"queued","userMessageId":%q},`, id), 1)
-			state = strings.Replace(state, `"messages":[`, fmt.Sprintf(`"messages":[{"id":%q,"runId":"q","role":"user"},`, id), 1)
+			state = strings.Replace(state, `"messages":[`, fmt.Sprintf(`"messages":[{"id":%q,"runId":"q","role":"user","followsThreadSelection":true},`, id), 1)
 		} else {
 			state = placedAction(id, "promoted_queued_to_steer")
 		}
@@ -178,6 +210,37 @@ func TestManualActionPromotesOnlyItsOwnRacedQueueEntry(t *testing.T) {
 	if len(f.commands) != 2 || f.commands[1]["type"] != "queued-message.promote-to-steer" ||
 		f.commands[1]["queuedRunId"] != "q" || f.commands[1]["targetRunId"] != "run" {
 		t.Fatalf("commands %v", f.commands)
+	}
+}
+
+func TestManualActionWaitsForQueuedTurnToStart(t *testing.T) {
+	id := messageCommand("t", "Yes", actionKey, nil)["messageId"].(string)
+	state := strings.Replace(runningAction, `"runs":[`, fmt.Sprintf(`"runs":[{"id":"q","status":"queued","userMessageId":%q,"modelSelection":{"instanceId":"provider","model":"b"}},`, id), 1)
+	state = strings.Replace(state, `"messages":[`, fmt.Sprintf(`"messages":[{"id":%q,"runId":"q","role":"user"},`, id), 1)
+	f := &fakeServer{bounded: func() string { return state }}
+	c := actionClient(t, f)
+	// A pinned selection must never restart the current turn via promotion.
+	if err := c.Action(t.Context(), "t", "Yes", actionKey); !errors.Is(err, errActionPending) {
+		t.Fatalf("queued: %v", err)
+	}
+	placed := strings.ReplaceAll(placedAction(id, "queued_turn"), `"run"`, `"q"`)
+	for _, status := range []string{"queued", "starting", "running", "completed"} {
+		f.mu.Lock()
+		state = strings.Replace(placed, `"status":"running"`, fmt.Sprintf(`"status":%q`, status), 1)
+		f.mu.Unlock()
+		err := c.Action(t.Context(), "t", "Yes", actionKey)
+		if status == "queued" || status == "starting" {
+			if !errors.Is(err, errActionPending) {
+				t.Fatalf("%s: %v", status, err)
+			}
+		} else if err != nil {
+			t.Fatalf("%s: %v", status, err)
+		}
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.commands) != 0 {
+		t.Fatalf("redispatched or changed the active model: %v", f.commands)
 	}
 }
 

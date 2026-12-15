@@ -46,8 +46,11 @@ type actionProjection struct {
 			}
 		}
 	}
-	ProviderTurns    []struct{ RunAttemptID, Status string }
-	Messages         []struct{ ID, RunID, Role, Text string }
+	ProviderTurns []struct{ RunAttemptID, Status string }
+	Messages      []struct {
+		ID, RunID, Role, Text  string
+		FollowsThreadSelection bool
+	}
 	RuntimeRequests  []struct{ Status string }
 	TurnItems        []actionItem
 	VisibleTurnItems []struct{ Item actionItem }
@@ -137,7 +140,7 @@ func (p *actionProjection) target() (*actionRun, error) {
 	}
 	for _, session := range p.ProviderSessions {
 		turns := session.Capabilities.Turns
-		if sessionID != "" && session.ID == sessionID && session.Status != "stopped" && session.Status != "error" &&
+		if sessionID != "" && session.ID == sessionID && (session.Status == "ready" || session.Status == "running") &&
 			turns.SupportsActiveSteering && !turns.ActiveSteeringInterruptsTools {
 			return active, nil
 		}
@@ -157,6 +160,11 @@ func (p *actionProjection) actionState(id string) (known, confirmed bool, queued
 				continue
 			}
 			if r.Status == "queued" && r.UserMessageID == id && !r.QueueHeld && r.SteerWhenReadyRunID == "" {
+				// Promoting a pinned model into a different model's turn can
+				// force an interrupt and restart even for a native steer.
+				if !msg.FollowsThreadSelection && !reflect.DeepEqual(r.ModelSelection, p.Thread.ModelSelection) {
+					return true, false, ""
+				}
 				return true, false, r.ID
 			}
 			if r.Status != "running" && r.Status != "waiting" && r.Status != "completed" {
@@ -167,7 +175,9 @@ func (p *actionProjection) actionState(id string) (known, confirmed bool, queued
 					continue
 				}
 				switch item.InputIntent {
-				case "turn_start":
+				case "turn_start", "queued_turn":
+					// T3 keeps queued_turn when the queue drains. The
+					// run status above must show that it actually started.
 					return true, r.UserMessageID == id, ""
 				case "steer", "promoted_queued_to_steer":
 					// Dispatch sets both times to now. A later provider

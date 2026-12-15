@@ -65,6 +65,7 @@ type Service struct {
 	open        map[string]map[string]bool // thread -> open request IDs (T3 still waits)
 	watch       map[string]bool
 	reqLocks    map[string]*reqLock // serializes everything done to one request
+	editRetries map[int64]int       // failed receipt edits, independent of T3 delivery
 	overflow    time.Time           // start of the hour whose cap overflow was already reported
 
 	// Stall watchdog.
@@ -422,6 +423,7 @@ func (s *Service) Tick(ctx context.Context) {
 	if err := s.store.RequeueStale(now.Add(-30 * time.Minute)); err != nil {
 		log.Printf("[t3_pager] requeue stale pages: %v", err)
 	}
+	s.retryActionEdits()
 	s.retryActions(ctx)
 	s.flushQueued(now)
 	if ready {
@@ -1237,8 +1239,43 @@ func (s *Service) editAction(p Page) {
 	if p.ActionState == ActionRejected {
 		rows = actionButtons(p)
 	}
-	if err := s.msg.Edit(p.ChatID, p.MessageID, text, rows); err != nil {
-		log.Printf("[t3_pager] edit action receipt: %v", err)
+	err := s.msg.Edit(p.ChatID, p.MessageID, text, rows)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err == nil {
+		delete(s.editRetries, p.ID)
+		return
+	}
+	log.Printf("[t3_pager] failed to edit action receipt for page %d", p.ID)
+	if s.editRetries == nil {
+		s.editRetries = make(map[int64]int)
+	}
+	s.editRetries[p.ID]++
+	if s.editRetries[p.ID] >= maxPageAttempts {
+		delete(s.editRetries, p.ID)
+	}
+}
+
+// A transient Telegram failure must not replay the choice or create a new
+// card. Re-read under the page lock so a late edit cannot undo confirmation.
+func (s *Service) retryActionEdits() {
+	s.mu.Lock()
+	ids := make([]int64, 0, len(s.editRetries))
+	for id := range s.editRetries {
+		ids = append(ids, id)
+	}
+	s.mu.Unlock()
+	for _, id := range ids {
+		unlock := s.lockRequest(fmt.Sprintf("page:%d", id))
+		s.mu.Lock()
+		pending := s.editRetries[id] > 0
+		s.mu.Unlock()
+		if pending {
+			if p, err := s.store.Page(id); err == nil {
+				s.editAction(p)
+			}
+		}
+		unlock()
 	}
 }
 
