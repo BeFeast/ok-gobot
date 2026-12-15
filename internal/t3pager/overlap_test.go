@@ -263,6 +263,40 @@ func TestHiddenInputSummaryChecksBothRequests(t *testing.T) {
 	}
 }
 
+func TestHiddenInputSummaryBreaksOmissionStreak(t *testing.T) {
+	h := newHarness(t)
+	a := live(question("a", false, "First"))
+	h.t3.details["a"] = a
+	h.t3.details["b"] = live(question("b", false, "Second"))
+	h.snapshot(thread("assistant", "Questions", pending("a", h.now)))
+	h.advance(3 * time.Minute)
+	h.update(thread("assistant", "Questions", pending("b", h.now)))
+	h.advance(3 * time.Minute)
+	reads := 0
+	h.svc.t3 = requestProbe{h.t3, func(_ context.Context, _, id string) (RequestDetail, error) {
+		if id != "a" {
+			t.Fatalf("unexpected lookup of %q", id)
+		}
+		reads++
+		if reads == 2 {
+			return a, nil // The summary confirms A between two tick omissions.
+		}
+		return RequestDetail{}, errRequestAbsent
+	}}
+	h.advance(tickInterval)
+	if err := h.svc.SendSummary(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	h.advance(tickInterval)
+	if reads != 3 || h.tg.editNum != 0 || !h.svc.isOpen("assistant", "a") {
+		t.Fatalf("nonconsecutive omissions closed A: reads=%d edits=%+v", reads, h.tg.edits)
+	}
+	h.advance(2 * tickInterval)
+	if reads != 4 || h.svc.isOpen("assistant", "a") {
+		t.Fatalf("two subsequent omissions failed to close A: reads=%d", reads)
+	}
+}
+
 func TestHiddenInputDueDuringOverlap(t *testing.T) {
 	h := newHarness(t)
 	if _, err := h.svc.Notify(NotifyRequest{ThreadID: "w", Level: LevelShowstopper, Text: "incident"}); err != nil {

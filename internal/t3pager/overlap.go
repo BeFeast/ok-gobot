@@ -99,6 +99,11 @@ func (s *Service) summaryRequests(ctx context.Context, reqs []Request) ([]Reques
 		s.mu.Lock()
 		current := s.open[r.ThreadID][r.RequestID]
 		ready = s.ready
+		// A confirmed pending input breaks the sequence of omissions,
+		// even when the confirmation came from the daily summary.
+		if ready && current == state && err == nil && d.Status == requestStatusPending {
+			current.missing = false
+		}
 		s.mu.Unlock()
 		if current == nil {
 			continue
