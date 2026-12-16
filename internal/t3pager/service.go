@@ -527,20 +527,35 @@ func (s *Service) threadLabel(threadID, fallback string) string {
 func (s *Service) pageRequest(ctx context.Context, id string, detail *RequestDetail) {
 	unlock := s.lockRequest(id)
 	defer unlock()
-	r, err := s.store.Request(id)
-	if err != nil || r.Status != ReqWaiting || !s.isOpen(r.ThreadID, id) {
+	r, cards, ok := s.loadWaiting(id)
+	if !ok || !s.isOpen(r.ThreadID, id) {
 		return
 	}
 	// Only a confirmed hidden input can proceed without the shell selection.
 	if detail == nil && !s.shellSelected(r) {
 		return
 	}
+	s.deliverWaiting(ctx, r, cards, detail)
+}
+
+// Request lock held.
+func (s *Service) loadWaiting(id string) (Request, []QuestionCard, bool) {
+	r, err := s.store.Request(id)
+	if err != nil || r.Status != ReqWaiting {
+		return Request{}, nil, false
+	}
 	cards, err := s.store.Cards(r.RequestID)
 	if err != nil {
 		log.Printf("[t3_pager] load cards: %v", err)
-		return
+		return Request{}, nil, false
 	}
+	return r, cards, true
+}
+
+// Request lock held.
+func (s *Service) deliverWaiting(ctx context.Context, r Request, cards []QuestionCard, detail *RequestDetail) {
 	if len(cards) == 0 {
+		var err error
 		cards, err = s.buildCards(ctx, r, detail)
 		if err != nil || len(cards) == 0 {
 			return

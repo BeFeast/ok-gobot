@@ -173,6 +173,55 @@ func TestPagerDeadlineOverlapsMaintenance(t *testing.T) {
 	})
 }
 
+func TestPagerDeadlineLosesSelectionBeforeAttempt(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		disconnect, tickFirst bool
+	}{
+		{name: "hidden"},
+		{name: "disconnected", disconnect: true},
+		{name: "hidden tick wins", tickFirst: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			h.t3.details["a"] = live(question("first", false, "A"))
+			h.advance(time.Second)
+			a := thread("assistant", "Questions", pending("a", h.now))
+			h.snapshot(a)
+			h.now = h.now.Add(DefaultDelay)
+			threadID, id, _ := h.svc.nextDeadline()
+			if id != "a" {
+				t.Fatalf("timer selected %q, want a", id)
+			}
+
+			// Reproduce the gap between finding A and acquiring its lock.
+			// The next regular tick is nine seconds away, at t=190s.
+			if tc.disconnect {
+				h.svc.ready, h.svc.fullPending = false, true
+			} else {
+				h.update(thread("assistant", "Questions", pending("b", h.now)))
+			}
+			if tc.tickFirst {
+				h.advance(tickInterval - time.Second)
+			}
+			h.svc.pageDeadline(t.Context(), threadID, id)
+			if tc.disconnect {
+				h.snapshot(a)
+			}
+			if !tc.tickFirst {
+				if len(h.tg.sent) != 0 {
+					t.Fatal("timer sent without a current selection")
+				}
+				h.advance(tickInterval - time.Second)
+			}
+			r, err := h.store.Request("a")
+			if err != nil || r.Status != ReqPaged || !r.PagedAt.Equal(h.now) || len(h.tg.sent) != 1 {
+				t.Fatalf("expected one delivery on the first tick: %+v, %v, sent=%d", r, err, len(h.tg.sent))
+			}
+		})
+	}
+}
+
 func TestPagerDeadlineDoesNotRetryOtherRequests(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h := newHarness(t)
