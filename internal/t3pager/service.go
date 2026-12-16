@@ -63,6 +63,7 @@ type Service struct {
 	threads     map[string]Thread
 	projects    map[string]string
 	open        map[string]map[string]*openRequest // thread -> request ID -> tracking state
+	reschedule  chan struct{}                      // a new first delivery may be due sooner
 	watch       map[string]bool
 	reqLocks    map[string]*reqLock // serializes everything done to one request
 	editRetries map[int64]int       // failed receipt edits, independent of T3 delivery
@@ -88,6 +89,8 @@ type reqLock struct {
 // the shell. User-only notices represent secret or link items instead.
 type openRequest struct {
 	runtimeInput bool
+	firstDue     time.Time // cleared when either worker claims the first attempt
+	retryAfter   time.Time // keep the next tick from repeating a timer attempt
 	nextCheck    time.Time
 	backoff      time.Duration
 	missing      bool
@@ -102,7 +105,7 @@ func New(cfg *Settings, store *Store, t3 T3, msg Messenger) (*Service, error) {
 		cfg: cfg, store: store, t3: t3, msg: msg, now: time.Now, async: func(f func()) { f() },
 		threads: map[string]Thread{}, projects: map[string]string{}, open: map[string]map[string]*openRequest{},
 		watch: map[string]bool{}, reqLocks: map[string]*reqLock{}, fullPending: true,
-		lastBusy: map[string]time.Time{},
+		lastBusy: map[string]time.Time{}, reschedule: make(chan struct{}, 1),
 	}
 	s.started = s.now()
 	reqs, err := store.OpenRequests()
@@ -130,7 +133,17 @@ func (s *Service) markOpen(r Request) {
 		m = map[string]*openRequest{}
 		s.open[r.ThreadID] = m
 	}
-	m[r.RequestID] = &openRequest{runtimeInput: r.Kind == KindUserInput && !r.UserOnly}
+	state := &openRequest{runtimeInput: r.Kind == KindUserInput && !r.UserOnly}
+	m[r.RequestID] = state
+	// Leave overdue requests restored at startup to normal reconciliation.
+	// A short delay may already have elapsed while recording a new request.
+	if due := r.CreatedAt.Add(s.cfg.Delay); r.Status == ReqWaiting && !due.Before(s.started) {
+		state.firstDue = due
+		select {
+		case s.reschedule <- struct{}{}:
+		default:
+		}
+	}
 }
 
 func (s *Service) unmarkOpen(threadID, requestID string) {
@@ -206,6 +219,7 @@ func (s *Service) Run(ctx context.Context) {
 			}
 		}
 	}()
+	go s.runDeadlines(ctx)
 	backoff := reconnectMin
 	for ctx.Err() == nil {
 		s.mu.Lock()
@@ -317,7 +331,11 @@ func (s *Service) HandleEvent(ev ShellEvent) {
 					// Replace the state so in-flight reads from the old one
 					// cannot contribute an omission after reconnect.
 					for id, state := range reqs {
-						reqs[id] = &openRequest{runtimeInput: state.runtimeInput}
+						reqs[id] = &openRequest{
+							runtimeInput: state.runtimeInput,
+							firstDue:     state.firstDue,
+							retryAfter:   state.retryAfter,
+						}
 					}
 					continue
 				}
@@ -382,6 +400,10 @@ func (s *Service) applyThread(t Thread) []string {
 		if created.IsZero() {
 			created = s.now()
 		}
+		// SQLite stores milliseconds. Rounding down could page before the delay.
+		if rem := created.Nanosecond() % int(time.Millisecond); rem != 0 {
+			created = created.Add(time.Millisecond - time.Duration(rem))
+		}
 		r, err := s.store.SeeRequest(Request{RequestID: current, ThreadID: t.ID, Kind: t.Pending.Kind, UserOnly: t.Pending.UserOnly, CreatedAt: created}, s.now())
 		if err != nil {
 			log.Printf("[t3_pager] store request: %v", err)
@@ -435,10 +457,10 @@ func (s *Service) Tick(ctx context.Context) {
 				s.async(func() { s.finishClosed(id) })
 				continue
 			}
-			if r.Status != ReqWaiting || now.Sub(r.CreatedAt) < s.cfg.Delay || !s.shellSelected(r) {
+			if r.Status != ReqWaiting || !s.claimSelected(r, now) {
 				continue
 			}
-			s.pageRequest(ctx, r, nil)
+			s.pageRequest(ctx, r.RequestID, nil)
 		}
 		s.checkHiddenInputs(ctx, reqs, now)
 	}
@@ -467,8 +489,16 @@ func (s *Service) knownClosed(r Request) bool {
 func (s *Service) shellSelected(r Request) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	t, ok := s.threads[r.ThreadID]
-	return s.ready && ok && t.Pending != nil && t.Pending.ID == r.RequestID && s.open[r.ThreadID][r.RequestID] != nil
+	return s.selectedRequest(r.ThreadID, r.RequestID) != nil
+}
+
+// Lock held.
+func (s *Service) selectedRequest(threadID, requestID string) *openRequest {
+	p := s.threads[threadID].Pending
+	if !s.ready || p == nil || p.ID != requestID {
+		return nil
+	}
+	return s.open[threadID][requestID]
 }
 
 func (s *Service) threadLabel(threadID, fallback string) string {
@@ -493,20 +523,39 @@ func (s *Service) threadLabel(threadID, fallback string) string {
 
 // pageRequest delivers every undelivered card of a due request; the request
 // becomes paged only when all of them reached Telegram, so a failed send is
-// retried by the next tick.
-func (s *Service) pageRequest(ctx context.Context, r Request, detail *RequestDetail) {
-	unlock := s.lockRequest(r.RequestID)
+// retried on a maintenance tick.
+func (s *Service) pageRequest(ctx context.Context, id string, detail *RequestDetail) {
+	unlock := s.lockRequest(id)
 	defer unlock()
-	cur, err := s.store.Request(r.RequestID)
-	if err != nil || cur.Status != ReqWaiting || !s.isOpen(r.ThreadID, r.RequestID) {
+	r, cards, ok := s.loadWaiting(id)
+	if !ok || !s.isOpen(r.ThreadID, id) {
 		return
+	}
+	// Only a confirmed hidden input can proceed without the shell selection.
+	if detail == nil && !s.shellSelected(r) {
+		return
+	}
+	s.deliverWaiting(ctx, r, cards, detail)
+}
+
+// Request lock held.
+func (s *Service) loadWaiting(id string) (Request, []QuestionCard, bool) {
+	r, err := s.store.Request(id)
+	if err != nil || r.Status != ReqWaiting {
+		return Request{}, nil, false
 	}
 	cards, err := s.store.Cards(r.RequestID)
 	if err != nil {
 		log.Printf("[t3_pager] load cards: %v", err)
-		return
+		return Request{}, nil, false
 	}
+	return r, cards, true
+}
+
+// Request lock held.
+func (s *Service) deliverWaiting(ctx context.Context, r Request, cards []QuestionCard, detail *RequestDetail) {
 	if len(cards) == 0 {
+		var err error
 		cards, err = s.buildCards(ctx, r, detail)
 		if err != nil || len(cards) == 0 {
 			return
@@ -1468,7 +1517,9 @@ func (s *Service) SendSummary(ctx context.Context) error {
 	// Re-send open questions with their buttons; every copy keeps working.
 	for _, r := range open {
 		if r.Status == ReqWaiting {
-			s.pageRequest(ctx, r, nil)
+			if s.claimSelected(r, s.now()) {
+				s.pageRequest(ctx, r.RequestID, nil)
+			}
 			continue
 		}
 		s.resendCards(r)

@@ -24,9 +24,14 @@ func (s *Service) checkHiddenInputs(ctx context.Context, reqs []Request, now tim
 		if r.Status == ReqWaiting && now.Sub(r.CreatedAt) < s.cfg.Delay {
 			continue
 		}
-		if state := s.hiddenInput(r); state != nil && !state.nextCheck.After(now) {
-			due = append(due, check{r, state.nextCheck, state})
+		state := s.hiddenInput(r)
+		if state == nil || state.nextCheck.After(now) || (r.Status == ReqWaiting && state.retryAfter.After(now)) {
+			continue
 		}
+		if r.Status == ReqWaiting {
+			state.firstDue = time.Time{}
+		}
+		due = append(due, check{r, state.nextCheck, state})
 	}
 	s.mu.Unlock()
 	if len(due) == 0 {
@@ -56,7 +61,7 @@ func (s *Service) checkHiddenInputs(ctx context.Context, reqs []Request, now tim
 		if closed {
 			s.async(func() { s.finishClosed(r.RequestID) })
 		} else if pending && r.Status == ReqWaiting {
-			s.pageRequest(ctx, r, &d)
+			s.pageRequest(ctx, r.RequestID, &d)
 		}
 	}
 }
