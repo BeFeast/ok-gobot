@@ -155,6 +155,9 @@ func (b *Bot) registerMediaHandlers(ctx context.Context) {
 // pipeline for. Priority one is visibility: log it, acknowledge it.
 func (b *Bot) handleUnsupportedMessage(ctx context.Context, c telebot.Context) error {
 	msg := c.Message()
+	if (msg.Video != nil || msg.Audio != nil) && b.respondsTo(msg) {
+		b.autoFileMedia(msg, "")
+	}
 	// Videos and video notes get a real pipeline: Scribe transcription with a
 	// summary delivered back to the chat (same flow as /video_summary).
 	if msg.Video != nil || msg.VideoNote != nil {
@@ -241,6 +244,7 @@ func (b *Bot) handlePhotoMessage(ctx context.Context, c telebot.Context) error {
 	if !respond {
 		return nil
 	}
+	b.autoFileMedia(msg, "")
 
 	input, _, err := b.photoInput(msg, maxMediaSize)
 	if err != nil {
@@ -258,6 +262,7 @@ func (b *Bot) processPhotoAlbum(ctx context.Context, photos []*telebot.Message, 
 		if ctx.Err() != nil {
 			return
 		}
+		b.autoFileMedia(msg, "")
 		input, size, err := b.photoInput(msg, remaining)
 		if err != nil {
 			log.Printf("[photo] skipped album photo: %v", err)
@@ -539,6 +544,7 @@ func (b *Bot) handleDocumentMessage(ctx context.Context, c telebot.Context) erro
 	if audioDocument(doc) && b.scribeAudioSkillName() != "" {
 		log.Printf("[recv] document kind=%s chat=%d size=%dB — routing to scribe audio skill",
 			doc.MIME, chatID, doc.FileSize)
+		b.autoFileMedia(msg, "")
 		return b.handleScribeAudio(ctx, c)
 	}
 
@@ -548,6 +554,7 @@ func (b *Bot) handleDocumentMessage(ctx context.Context, c telebot.Context) erro
 	if transcribableDocument(doc) {
 		log.Printf("[recv] document kind=%s chat=%d size=%dB — routing to scribe upload",
 			doc.MIME, chatID, doc.FileSize)
+		b.autoFileMedia(msg, "")
 		return b.handleForwardedVideo(ctx, c)
 	}
 
@@ -571,6 +578,8 @@ func (b *Bot) handleDocumentMessage(ctx context.Context, c telebot.Context) erro
 		log.Printf("[document] chat=%d name=%q saved=%s size=%dB inline=%t", chatID, doc.FileName, saved.path, saved.size, saved.inline != "")
 		content = describeSavedDocument(doc.FileName, caption, saved)
 	}
+
+	b.autoFileMedia(msg, saved.path)
 
 	if err := b.store.SaveMessage(chatID, int64(msg.ID), userID, msg.Sender.Username, content); err != nil {
 		log.Printf("Failed to save message: %v", err)

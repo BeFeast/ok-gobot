@@ -212,6 +212,8 @@ Core commands are registered with BotFather for slash autocomplete. `/commands` 
 | `/clear` | Clear conversation history |
 | `/new` | Full session reset (history + model + agent) |
 | `/note <text>` | Quick-capture note to today's memory file |
+| `/artifacts [query]` | List or search saved links, images and files |
+| `/save <url or note> [#tag]` | Save a link or note with tags |
 | `/stop` | Cancel active AI request |
 | `/abort` | Abort active AI request |
 | `/memory` | Show today's memory |

@@ -36,6 +36,10 @@ func (b *Bot) handleMigration(c telebot.Context) error {
 		log.Printf("Failed to migrate session data: %v", err)
 	}
 
+	if err := b.store.MigrateInboxArtifacts(oldChatID, newChatID); err != nil {
+		log.Printf("Failed to migrate artifact inbox: %v", err)
+	}
+
 	// Migrate group mode
 	mode, err := b.store.GetGroupMode(oldChatID)
 	if err == nil && mode != "" {

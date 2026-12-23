@@ -341,6 +341,43 @@ List recent job runs with role, model/tier, and tool call counts.
 - `status` (optional): filter by status
 - `limit` (optional): max results (default 50, max 200)
 
+### GET /api/mission/artifacts
+
+Search the artifact inbox, newest first. Without `chat_id` the result covers
+every chat.
+
+**Requires authentication**
+
+**Query parameters:**
+- `q` (optional): words that must all match the title, URI, source, tags or note
+- `kind` (optional): `link`, `image`, `file` or `note`
+- `source` (optional): domain such as `reddit.com` (includes subdomains) or `telegram`
+- `tag` (optional): one exact tag
+- `chat_id` (optional): only this chat
+- `limit` (optional): max results (default 50, max 200)
+
+### POST /api/mission/artifacts
+
+Save an item, or add tags to a saved one: posting a `uri` the chat already has
+merges the tags and moves the item to the top.
+
+**Requires authentication**
+
+**Request body:** `chat_id` is required. `kind` defaults to `link` when `uri` is
+set and to `note` otherwise.
+```json
+{
+  "chat_id": 123456789,
+  "uri": "https://example.com/article",
+  "title": "Article",
+  "tags": ["reading"],
+  "note": "why it matters"
+}
+```
+
+Returns the stored item. Credentials in the URI, title and note are removed
+before the write.
+
 ### GET /api/mission/stats
 
 Daily aggregate statistics (tokens, messages, job counts).

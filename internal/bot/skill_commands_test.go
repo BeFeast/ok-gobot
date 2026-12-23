@@ -24,6 +24,7 @@ var builtinCommandOrder = []string{
 	"tools", "model", "agent", "usage", "context", "compact", "think", "verbose",
 	"active_memory", "queue", "steer", "tts", "estop", "task", "btw", "activate",
 	"standby", "pair", "auth", "reload", "restart",
+	"artifacts", "save",
 }
 
 func TestBuiltinCommandOrderUnchanged(t *testing.T) {

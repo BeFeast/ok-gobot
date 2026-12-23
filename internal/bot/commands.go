@@ -222,6 +222,8 @@ func (b *Bot) handleCommandsCommand(c telebot.Context) error {
 		{"auth", "Authorization management (admin)"},
 		{"reload", "Reload configuration (admin)"},
 		{"restart", "Restart the bot (admin)"},
+		{"artifacts", "List or search saved links, images and files"},
+		{"save", "Save a link or note with tags"},
 	}
 
 	var sb strings.Builder

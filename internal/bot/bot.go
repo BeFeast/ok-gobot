@@ -419,6 +419,8 @@ func (b *Bot) builtinCommands() []telebot.Command {
 		{Text: "auth", Description: "Authorization management"},
 		{Text: "reload", Description: "Reload configuration"},
 		{Text: "restart", Description: "Restart the bot"},
+		{Text: "artifacts", Description: "List or search saved links, images and files"},
+		{Text: "save", Description: "Save a link or note with tags"},
 	}
 
 	if b.tessera != nil {
@@ -493,6 +495,7 @@ func (b *Bot) Start(ctx context.Context) error {
 	b.registerTesseraHandlers(ctx)
 	b.registerGmailTriageHandlers()
 	b.registerT3PagerHandlers()
+	b.registerArtifactInboxHandlers()
 
 	// Register media handlers (photo, voice, sticker, document)
 	b.registerMediaHandlers(ctx)
@@ -524,6 +527,8 @@ func (b *Bot) Start(ctx context.Context) error {
 /note <text> - Quick note to today's memory
 /memory - Show today's memory
 /memory_status - Show memory index health
+/artifacts [query] - List or search saved links, images and files
+/save <url or note> [#tag] - Save a link or note
 /video_summary <url> - Summarize a video URL into Obsidian
 /youtube_karaoke <youtube_url> - Generate a karaoke LRC artifact
 /memory_curate - Review memory curation drafts (admin only)
@@ -647,6 +652,7 @@ func (b *Bot) handleMessage(ctx context.Context, c telebot.Context) error {
 		if !b.groupManager.ShouldRespond(chatID, msg, b.api.Me.Username) {
 			return nil
 		}
+		b.autoFileLinks(msg)
 		content = forwardedText(msg, content)
 		if err := b.store.SaveMessage(chatID, int64(msg.ID), userID, username, content); err != nil {
 			log.Printf("Failed to save message: %v", err)
@@ -681,6 +687,10 @@ func (b *Bot) handleMessage(ctx context.Context, c telebot.Context) error {
 		logger.Debugf("Bot: skipping message in group chat=%d (standby)", chatID)
 		return nil // Ignore message in standby mode without mention
 	}
+
+	// File links before any routing, so a link handed to a native workflow is
+	// saved too. This never answers or consumes the message.
+	b.autoFileLinks(msg)
 
 	// Command-menu selections are sent immediately by Telegram clients. If a
 	// command requires an argument, consume the guided ForceReply response here

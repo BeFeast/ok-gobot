@@ -515,6 +515,9 @@ Beyond the core commands (`/start`, `/help`, `/status`, `/clear`, `/model`), the
 | `/whoami` | Show your user ID, username, and chat ID |
 | `/new` | Reset session (clear history + model override + agent) |
 | `/note <text>` | Append a quick note directly to today's memory file |
+| `/artifacts` | Show the 10 latest items of this chat's artifact inbox |
+| `/artifacts search <query>` | Search by text; filters: `kind:link`, `source:reddit.com`, `tag:go` or `#go` |
+| `/save <url or note> [#tag ...]` | Save an item with tags (also `/artifacts save ...`) |
 | `/stop` | Cancel the currently running AI request |
 | `/abort` | Abort the currently running AI request |
 | `/commands` | List all registered commands |

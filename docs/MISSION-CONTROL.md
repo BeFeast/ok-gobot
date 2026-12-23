@@ -33,6 +33,7 @@ api:
 | `/api/mission/memory` | GET | Memory health: enabled state, backend, watcher, counts, freshness, and last error |
 | `/api/mission/evidence?session_key=...` | GET | Concise structured evidence timeline for a session, including Markdown rendering |
 | `/api/mission/supervisor` | GET | Current supervisor recovery decision, stale PR blockers, and last safe action |
+| `/api/mission/artifacts` | GET, POST | Artifact inbox: search saved links, images, files and notes, or save one (`api` server) |
 | `/api/mission/hygiene` | GET | Read-only Maestro stale-state hygiene summary with safe and approval-required recommendations |
 
 Job detail responses from `/api/jobs/{id}` include proof artifacts with `type`,

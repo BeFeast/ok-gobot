@@ -20,6 +20,8 @@ import (
 // Store provides data persistence
 type Store struct {
 	db *sql.DB
+
+	inboxFTS bool // the artifact inbox has a usable FTS5 index
 }
 
 const (
@@ -341,6 +343,9 @@ func (s *Store) migrate() error {
 		return err
 	}
 	if err := s.migrateTessera(); err != nil {
+		return err
+	}
+	if err := s.migrateArtifactInbox(); err != nil {
 		return err
 	}
 
