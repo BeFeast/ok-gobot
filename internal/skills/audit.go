@@ -124,6 +124,7 @@ var (
 	escapingLink     = regexp.MustCompile(`\]\(\s*\.\.(?:/|\))`)
 	lineContinuation = regexp.MustCompile(`\\\r?\n`)
 	docExtensions    = []string{".md", ".txt", ".rst", ".adoc"}
+	mediaExtensions  = []string{".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".pdf", ".ttf", ".otf", ".woff", ".woff2", ".mp3", ".ogg", ".wav"}
 	binaryMagic      = [][]byte{[]byte("\x7fELF"), []byte("MZ"), []byte("\xcf\xfa\xed\xfe"), []byte("\xca\xfe\xba\xbe")}
 )
 
@@ -271,11 +272,12 @@ func auditFile(skill *Skill, name, rel string, report *AuditReport) error {
 	}
 
 	ext := strings.ToLower(path.Ext(rel))
-	_, isScript := interpreters[ext]
+	// Text we cannot scan could still be sourced by a script, so only known
+	// media files may be opaque.
 	if bytes.IndexByte(data, 0) >= 0 || !utf8.Valid(data) {
 		isProgram := slices.ContainsFunc(binaryMagic, func(magic []byte) bool { return bytes.HasPrefix(data, magic) })
-		if isProgram || isScript || info.Mode()&0o111 != 0 {
-			report.fail(rel, 0, "binary or non-UTF-8 program cannot be audited")
+		if isProgram || !slices.Contains(mediaExtensions, ext) || info.Mode()&0o111 != 0 {
+			report.fail(rel, 0, "binary or non-UTF-8 file cannot be audited")
 		}
 		return nil
 	}

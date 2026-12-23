@@ -320,8 +320,13 @@ func TestAuditRejectsSymlinksAndBinaries(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "icon.png"), []byte("\x89PNG\x00\x01"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	// A stray invalid byte must not hide a file that a script could source.
+	if err := os.WriteFile(filepath.Join(dir, "helper"), []byte("sudo id\n# \xff\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	report := mustAudit(t, dir)
 	for path, message := range map[string]string{
+		"helper": "cannot be audited",
 		"escape": "escapes the skill directory", "relative": "escapes the skill directory",
 		"dangling": "cannot be resolved", "inside": "not allowed", "tool": "cannot be audited",
 	} {
@@ -329,8 +334,8 @@ func TestAuditRejectsSymlinksAndBinaries(t *testing.T) {
 			t.Errorf("no finding %q for %s in %+v", message, path, report.Findings)
 		}
 	}
-	if len(report.Findings) != 5 {
-		t.Errorf("findings = %+v, want 5 (images are allowed)", report.Findings)
+	if len(report.Findings) != 6 {
+		t.Errorf("findings = %+v, want 6 (images are allowed)", report.Findings)
 	}
 }
 
