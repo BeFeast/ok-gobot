@@ -39,6 +39,7 @@ type APIServer struct {
 	bot     *bot.Bot
 	data    DataProvider
 	hygiene HygieneProvider
+	skills  SkillsProvider
 	server  *http.Server
 	uptime  time.Time
 	roots   []string
@@ -100,6 +101,7 @@ func (s *APIServer) Start(ctx context.Context) error {
 	mux.HandleFunc("/api/mission/evidence", s.handleMissionEvidence)
 	mux.HandleFunc("/api/mission/supervisor", s.handleMissionSupervisor)
 	mux.HandleFunc("/api/mission/hygiene", s.handleMissionHygiene)
+	s.registerSkillRoutes(mux)
 
 	// Apply middleware
 	handler := loggingMiddleware(mux)

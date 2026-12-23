@@ -529,6 +529,12 @@ func (s *Store) migrateCanonicalSchema() error {
 		}
 	}
 
+	for _, stmt := range skillMigrations() {
+		if _, err := s.db.Exec(stmt); err != nil {
+			return fmt.Errorf("skill schema migration failed: %w", err)
+		}
+	}
+
 	// Job budget columns.
 	for _, stmt := range []string{
 		`ALTER TABLE jobs ADD COLUMN max_tool_calls INTEGER NOT NULL DEFAULT 0;`,

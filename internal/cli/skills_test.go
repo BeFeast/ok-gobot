@@ -308,6 +308,10 @@ func TestSkillsSuggestCommand_CreatesReviewOnlyDraft(t *testing.T) {
 	if len(entries) != 1 {
 		t.Fatalf("draft entries = %d, want 1", len(entries))
 	}
+	proposals, err := store.ListSkillProposals(storage.SkillProposalPending, 0)
+	if err != nil || len(proposals) != 1 || proposals[0].Source != "job:job-cli-success" {
+		t.Fatalf("proposals = %+v, %v; want one pending", proposals, err)
+	}
 }
 
 func TestSkillsSuggestCommand_RequiresSuccessfulJob(t *testing.T) {

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -79,6 +80,9 @@ type LoaderOptions struct {
 	// <basePath>/skills to be routed as trusted workspace skills. Installs still
 	// use the strict markdown-only audit path.
 	TrustWorkspaceScripts bool
+	// DisabledSkills returns the names of skills an operator turned off. Nil
+	// means none are.
+	DisabledSkills func() map[string]bool
 }
 
 // Loader loads and exposes bootstrap context files.
@@ -488,6 +492,16 @@ func (l *Loader) ApplyScores(scores map[string]int) {
 			l.Skills[i].UtilityScore = score
 		}
 	}
+}
+
+// HideDisabledSkills drops the skills an operator turned off, so they are
+// neither listed to the model nor offered as commands.
+func (l *Loader) HideDisabledSkills() {
+	if l == nil || l.Options.DisabledSkills == nil {
+		return
+	}
+	disabled := l.Options.DisabledSkills()
+	l.Skills = slices.DeleteFunc(l.Skills, func(s SkillEntry) bool { return disabled[s.Name] })
 }
 
 // FileContent returns the raw content of a loaded file.

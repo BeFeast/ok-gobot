@@ -159,6 +159,43 @@ Skills are tracked by utility score. The skill router selects relevant skills pe
 
 **Files:** `internal/bootstrap/skills.go`, `internal/bootstrap/skills_test.go`
 
+### Executable Skills
+A skill becomes executable when its `SKILL.md` frontmatter or a `skill.yaml`
+beside it declares an entrypoint. Skills without one stay markdown-only.
+
+```yaml
+entrypoint: run.sh            # .sh, .bash, .py or .js, inside the skill
+capabilities: [shell]         # read_only, workspace_write, network, shell
+timeout: 45s                  # default 30s, at most 5m
+args_schema:                  # optional; without it no arguments are accepted
+  type: object
+  properties:
+    city: {type: string}
+  required: [city]
+```
+
+- **Audit:** rejects symlinks, parent-directory paths, credential paths, `sudo`,
+  destructive commands, downloads piped into an interpreter, and network, process
+  or delete calls whose capability is not declared. It matches known patterns and
+  does not prove a script safe, so read a skill before approving it.
+- **Approval:** an executable skill is off until an operator approves it. The
+  approval covers the exact files; any later change turns the skill off again.
+- **Runner:** refuses to start unless the audit passes, the skill is enabled and
+  every declared capability is granted. The entrypoint gets its arguments as JSON
+  on stdin, a minimal environment, a time limit and capped output. Files written
+  to `$SKILL_OUTPUT_DIR` are returned as artifacts. `args_schema` supports flat
+  properties with `type` and `enum`; unknown arguments are refused unless
+  `additionalProperties` is true.
+
+Capabilities are a permission check, not an operating-system sandbox: a running
+skill has the bot user's file and network access. The runner is a library for now;
+no agent tool or command starts it.
+
+Every skill can be enabled or disabled through the Mission Control API. A disabled
+skill is left out of the prompt and the command menu.
+
+**Files:** `internal/skills/`, `internal/storage/skill_proposals.go`, `internal/api/skills.go`
+
 ### Skill Commands in the Telegram Menu
 Every installed skill is exposed as a Telegram slash command next to the
 built-in menu. The command name is derived from the skill directory name with
@@ -198,7 +235,9 @@ Skills support version history with rollback. Each modification creates a versio
 Distill a reviewable `SKILL.md` draft from a successful durable job. The draft
 is written under `<soul>/skill-drafts/<id>/<skill-name>/`, runs the same static
 safety audit installs run, and is never installed automatically — an admin must
-explicitly approve installation via `ok-gobot skills install <draft-dir>`.
+explicitly approve it. Each draft is recorded as a pending proposal that can be
+approved or rejected through the Mission Control API; `ok-gobot skills install
+<draft-dir>` still works for markdown-only drafts.
 
 **Commands:** `/skill_suggest <job-id>` (Telegram, admin-only)
 **Files:** `internal/bootstrap/skill_suggest.go`, `internal/bot/skill_suggest.go`

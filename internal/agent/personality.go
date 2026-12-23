@@ -73,7 +73,8 @@ func (p *Personality) SetScoreProvider(sp SkillScoreProvider) {
 	p.scoreProvider = sp
 }
 
-// Loader exposes the canonical bootstrap loader snapshot, with scores applied.
+// Loader exposes the canonical bootstrap loader snapshot, with scores applied
+// and disabled skills left out.
 func (p *Personality) Loader() *bootstrap.Loader {
 	if p == nil {
 		return nil
@@ -82,6 +83,7 @@ func (p *Personality) Loader() *bootstrap.Loader {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	snap := p.loaderSnapshotLocked()
+	snap.HideDisabledSkills()
 	if p.scoreProvider != nil {
 		if scores, err := p.scoreProvider.GetSkillScores(); err == nil {
 			snap.ApplyScores(scores)

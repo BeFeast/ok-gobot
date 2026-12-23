@@ -40,6 +40,11 @@ func TestSkillSuggestCommand_AdminCreatesConciseDraftHint(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(soul, "skills")); !os.IsNotExist(err) {
 		t.Fatalf("skill_suggest must not install skills: %v", err)
 	}
+	proposals, err := store.ListSkillProposals("", 0)
+	if err != nil || len(proposals) != 1 || proposals[0].Status != storage.SkillProposalPending || proposals[0].Source != "job:job-tg-success" {
+		t.Fatalf("proposals = %+v, %v; want one pending", proposals, err)
+	}
+	assertSentContains(t, ctx, "pending review")
 }
 
 func TestSkillSuggestCommand_NonAdminCannotSuggest(t *testing.T) {

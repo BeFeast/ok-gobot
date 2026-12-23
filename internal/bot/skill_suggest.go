@@ -3,12 +3,14 @@ package bot
 import (
 	"errors"
 	"fmt"
+	"log"
 	"path/filepath"
 	"strings"
 
 	"gopkg.in/telebot.v4"
 
 	"ok-gobot/internal/bootstrap"
+	"ok-gobot/internal/skills"
 )
 
 // handleSkillSuggestCommand handles /skill_suggest <job-id>.
@@ -36,7 +38,14 @@ func (b *Bot) handleSkillSuggestCommand(c telebot.Context) error {
 
 	suggestion, err := bootstrap.SuggestSkillFromJob(soul, b.store, jobID)
 	if suggestion != nil {
-		return c.Send(formatSkillSuggestionTelegram(suggestion, err), &telebot.SendOptions{ParseMode: telebot.ModeMarkdown})
+		text := formatSkillSuggestionTelegram(suggestion, err)
+		proposals := skills.NewManager(soul, bootstrap.LoaderOptions{}, b.store, nil)
+		if id, err := proposals.Propose(suggestion.DraftDir, "job:"+suggestion.JobID, ""); err != nil {
+			log.Printf("[skills] could not record proposal for job %s: %v", suggestion.JobID, err)
+		} else {
+			text += fmt.Sprintf("\nProposal: #%d (pending review in Mission Control)", id)
+		}
+		return c.Send(text, &telebot.SendOptions{ParseMode: telebot.ModeMarkdown})
 	}
 	if err != nil {
 		return c.Send(fmt.Sprintf("❌ %v", err))

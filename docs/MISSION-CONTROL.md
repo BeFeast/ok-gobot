@@ -34,6 +34,11 @@ api:
 | `/api/mission/evidence?session_key=...` | GET | Concise structured evidence timeline for a session, including Markdown rendering |
 | `/api/mission/supervisor` | GET | Current supervisor recovery decision, stale PR blockers, and last safe action |
 | `/api/mission/hygiene` | GET | Read-only Maestro stale-state hygiene summary with safe and approval-required recommendations |
+| `/api/mission/skills` | GET | Installed skills with enabled state, capabilities, audit result, and estimated context tokens |
+| `/api/mission/skills/{name}/toggle` | POST | Enable or disable a skill |
+| `/api/mission/skill-proposals` | GET | Proposed skills with status and a live audit of pending drafts |
+| `/api/mission/skill-proposals/{id}/approve` | POST | Audit, install, and enable a proposed skill |
+| `/api/mission/skill-proposals/{id}/reject` | POST | Close a proposal without installing it |
 
 Job detail responses from `/api/jobs/{id}` include proof artifacts with `type`,
 `label`, `path` or `url`, `created_at`, and `display` metadata. Mission Control
@@ -62,7 +67,7 @@ Run query parameters: `limit` (1-200), `status` (filter by run status). Stats qu
 
 ## Architecture
 
-Mission Control is a read-only API layer over existing runtime data. It does not introduce a separate data store or orchestration system.
+Mission Control is an API layer over existing runtime data. Apart from the skill decisions above, it is read-only. It does not introduce a separate data store or orchestration system.
 
 ```
 ┌─────────────┐    ┌─────────────┐    ┌─────────────┐

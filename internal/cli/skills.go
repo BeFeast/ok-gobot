@@ -11,6 +11,7 @@ import (
 
 	"ok-gobot/internal/bootstrap"
 	"ok-gobot/internal/config"
+	"ok-gobot/internal/skills"
 	"ok-gobot/internal/storage"
 )
 
@@ -51,6 +52,15 @@ explicit admin action with ok-gobot skills install <draft-dir>.`,
 
 			suggestion, err := bootstrap.SuggestSkillFromJob(cfg.GetSoulPath(), store, args[0])
 			printSkillSuggestion(cmd.OutOrStdout(), suggestion)
+			if suggestion != nil {
+				proposals := skills.NewManager(cfg.GetSoulPath(), skillLoaderOptions(cfg), store, nil)
+				id, proposeErr := proposals.Propose(suggestion.DraftDir, "job:"+suggestion.JobID, "")
+				if proposeErr != nil {
+					fmt.Fprintf(cmd.ErrOrStderr(), "Warning: could not record the skill proposal: %v\n", proposeErr)
+				} else {
+					fmt.Fprintf(cmd.OutOrStdout(), "Proposal: #%d (pending review)\n", id)
+				}
+			}
 			if err != nil {
 				if errors.Is(err, bootstrap.ErrSkillSuggestionUnsafe) {
 					return fmt.Errorf("generated skill draft is unsafe; fix audit errors before installing")

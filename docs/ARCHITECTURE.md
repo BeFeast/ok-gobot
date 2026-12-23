@@ -75,7 +75,12 @@ skills only when `skills.trust_workspace_scripts` or
 `OKGOBOT_SKILLS_TRUST_WORKSPACE_SCRIPTS` is explicitly enabled. Runtime routing
 labels every discovered skill as `native`, `trusted_workspace`, or `blocked`.
 
-**Files:** `internal/bootstrap/skills.go`
+`internal/skills` adds executable skills: a manifest with declared capabilities, a
+stricter audit, a runner that fails closed, and operator decisions stored in
+`skill_state` and `skill_proposals`. Proposed skills are never activated without an
+explicit approval, and an approval covers only the files that were approved.
+
+**Files:** `internal/bootstrap/skills.go`, `internal/skills/`
 
 ## 3. Session Model
 

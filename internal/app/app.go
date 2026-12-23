@@ -25,6 +25,7 @@ import (
 	"ok-gobot/internal/role"
 	"ok-gobot/internal/rolejob"
 	"ok-gobot/internal/runtime"
+	"ok-gobot/internal/skills"
 	"ok-gobot/internal/storage"
 	"ok-gobot/internal/supervisor"
 	"ok-gobot/internal/tools"
@@ -213,7 +214,10 @@ func (a *App) Start(ctx context.Context) error {
 
 	// Load personality from configured directory
 	soulPath := a.config.GetSoulPath()
-	loaderOptions := bootstrap.LoaderOptions{TrustWorkspaceScripts: a.config.TrustWorkspaceScripts()}
+	loaderOptions := bootstrap.LoaderOptions{
+		TrustWorkspaceScripts: a.config.TrustWorkspaceScripts(),
+		DisabledSkills:        skills.DisabledLookup(a.store),
+	}
 	log.Printf("🧠 Loading personality from %s...", soulPath)
 	personality, err := agent.NewPersonalityWithOptions(soulPath, loaderOptions)
 	if err != nil {
@@ -632,6 +636,15 @@ func (a *App) Start(ctx context.Context) error {
 		a.apiServer.SetDataProvider(&dataProvider{store: a.store, bot: a.bot})
 		a.apiServer.SetHygieneProvider(&stateAdapter{b: a.bot, cfg: a.config})
 		a.apiServer.SetArtifactRoots(a.config.Artifacts.Roots)
+		a.apiServer.SetSkillsProvider(skills.NewManager(soulPath, loaderOptions, a.store, func() {
+			// Reloading talks to Telegram; do not hold up the API response.
+			go func() {
+				if err := personality.Reload(); err != nil {
+					log.Printf("[skills] reload after skill change failed: %v", err)
+				}
+				b.RefreshCommands()
+			}()
+		}))
 
 		// Start API server in goroutine
 		go func() {

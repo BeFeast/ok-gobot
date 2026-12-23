@@ -363,6 +363,69 @@ Get the current emergency stop state.
 }
 ```
 
+### GET /api/mission/skills
+
+List the skills installed in the default workspace.
+
+**Requires authentication**
+
+**Response:**
+```json
+[
+  {
+    "name": "city-report",
+    "description": "Write a city report",
+    "enabled": false,
+    "disabled_reason": "skill is not enabled: executable skill was never approved",
+    "compatibility": "blocked",
+    "entrypoint": "run.sh",
+    "timeout_seconds": 30,
+    "passed": true,
+    "executable": true,
+    "findings": [],
+    "capabilities": ["shell"],
+    "estimated_context_tokens": 180,
+    "digest": "sha256:..."
+  }
+]
+```
+
+`passed` and `findings` are the safety audit. `estimated_context_tokens`
+approximates what reading `SKILL.md` adds to the context.
+
+### POST /api/mission/skills/{name}/toggle
+
+Enable or disable a skill. Body: `{"enabled": true}`.
+
+**Requires authentication**
+
+A disabled skill is left out of the prompt and the Telegram command menu of
+every agent. Enabling an executable skill approves its current files and returns
+422 if the audit fails.
+
+### GET /api/mission/skill-proposals
+
+List proposals, newest first. Optional query: `status` (`pending`, `approved`,
+`rejected`). Pending proposals include `audit`, a live audit of the draft.
+
+**Requires authentication**
+
+### POST /api/mission/skill-proposals/{id}/approve
+
+Audit the draft, install it and enable it. Optional body: `{"digest": "sha256:..."}`
+with the `audit.digest` you reviewed; the request fails if the draft has changed.
+
+**Requires authentication**
+
+Errors: 404 unknown proposal, 409 already decided, already installed, changed or
+missing draft, 422 failed audit. A failed approval leaves the proposal pending.
+
+### POST /api/mission/skill-proposals/{id}/reject
+
+Close a proposal. Optional body: `{"reason": "..."}`. The draft stays on disk.
+
+**Requires authentication**
+
 ### GET /api/mission/providers
 
 Get the active AI provider and model.
