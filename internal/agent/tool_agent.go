@@ -13,6 +13,7 @@ import (
 	"ok-gobot/internal/ai"
 	"ok-gobot/internal/bootstrap"
 	"ok-gobot/internal/delegation"
+	"ok-gobot/internal/gateway"
 	"ok-gobot/internal/logger"
 	"ok-gobot/internal/memory"
 	"ok-gobot/internal/tools"
@@ -75,6 +76,9 @@ type ToolCallingAgent struct {
 	memoryContextScope   memory.ContextPackScope
 	memoryContextBudget  memory.ContextPackBudget
 	memoryPolicy         *memory.RecallPolicy
+
+	gateway      *gateway.Gateway // optional; nil = no budget or policy checks
+	gatewayScope gateway.Scope
 }
 
 // SetToolEventCallback sets a callback that fires on tool lifecycle events.
@@ -252,6 +256,8 @@ func (a *ToolCallingAgent) ProcessRequestWithContent(
 
 	// Get tool definitions
 	toolDefinitions := tools.ToOpenAITools(a.tools.List())
+	budget := a.newBudgetRun(toolDefinitions)
+	defer budget.end()
 
 	// The model loop is a second budget besides MaxToolCalls. A browser_task
 	// job advertises 150 calls / 10 minutes; a hardcoded 50-iteration cap
@@ -286,12 +292,37 @@ func (a *ToolCallingAgent) ProcessRequestWithContent(
 		streamClient = nil
 	}
 
+	// stopForBudget ends the run but keeps the work the tools already did.
+	stopForBudget := func(cause error) (*AgentResponse, error) {
+		finalResponse = budgetStopMessage(cause, toolResults)
+		return &AgentResponse{
+			Message:          finalResponse,
+			ToolUsed:         len(usedTools) > 0,
+			ToolName:         strings.Join(usedTools, ", "),
+			ToolResult:       strings.Join(toolResults, "\n\n"),
+			PromptTokens:     lastPromptTokens,
+			CompletionTokens: totalCompletionTokens,
+			TotalTokens:      lastTotalTokens,
+			UsageReported:    usageReported,
+			IsFallback:       true,
+			BudgetExceeded:   errors.Is(cause, gateway.ErrBudgetExceeded),
+			ToolCallsUsed:    toolCallsUsed,
+			MemoryContext:    memoryPack,
+		}, budgetStopError(cause, toolCallsUsed, maxToolCalls)
+	}
+
 iterationLoop:
 	for iteration := 0; iteration < maxIterations; iteration++ {
 		if ctx.Err() != nil {
 			return nil, context.Cause(ctx)
 		}
 		logger.Debugf("ToolAgent: iteration %d/%d", iteration+1, maxIterations)
+		if err := budget.check(ctx); err != nil {
+			if ctx.Err() != nil {
+				return nil, context.Cause(ctx)
+			}
+			return stopForBudget(err)
+		}
 		response, err := a.completeWithTools(ctx, streamClient, messages, toolDefinitions)
 
 		if ctx.Err() != nil {
@@ -322,7 +353,7 @@ iterationLoop:
 				return nil, err
 			}
 			// First iteration — fallback to legacy
-			legacyResp, legacyErr := a.processLegacyToolCall(ctx, messages)
+			legacyResp, legacyErr := a.processLegacyToolCall(ctx, messages, budget)
 			if legacyResp != nil {
 				legacyResp.MemoryContext = memoryPack
 			}
@@ -336,6 +367,7 @@ iterationLoop:
 			totalCompletionTokens += response.Usage.CompletionTokens
 			lastTotalTokens = response.Usage.TotalTokens
 		}
+		budgetErr := budget.recordResponse(messages, response)
 
 		if len(response.Choices) == 0 {
 			return nil, fmt.Errorf("no response from model")
@@ -354,6 +386,11 @@ iterationLoop:
 			incomplete = true
 			logger.Warnf("ToolAgent: model stream ended incomplete after %d chars", len(finalResponse))
 			break
+		}
+
+		// A final answer that crosses a cap is still delivered; more work is not.
+		if budgetErr != nil && len(message.ToolCalls) > 0 {
+			return stopForBudget(budgetErr)
 		}
 
 		// Check if model wants to call tools
@@ -389,11 +426,17 @@ iterationLoop:
 					a.onToolEvent(ToolEvent{ToolName: functionName, Type: ToolEventStarted, Input: arguments})
 				}
 
-				// Fire PreToolUse lifecycle hook.
-				a.hookRunner.RunPreToolUse(ctx, functionName, arguments)
+				var result string
+				var err error
+				if blocked := budget.checkTool(ctx, functionName, arguments); blocked != nil {
+					err = blocked
+				} else {
+					// Fire PreToolUse lifecycle hook.
+					a.hookRunner.RunPreToolUse(ctx, functionName, arguments)
 
-				// Execute tool with optional background handoff.
-				result, err := a.executeToolWithTimeout(ctx, functionName, arguments)
+					// Execute tool with optional background handoff.
+					result, err = a.executeToolWithTimeout(ctx, functionName, arguments)
+				}
 
 				// Check for structured denial (estop / policy block).
 				var denial *tools.ToolDenial
@@ -491,11 +534,18 @@ iterationLoop:
 	// A worker that only emitted tool calls until the loop cap still holds
 	// the extracted pages. Ask once for a written answer before we give up.
 	if finalResponse == "" && len(toolResults) > 0 && !completed && !incomplete && ctx.Err() == nil {
+		if err := budget.check(ctx); err != nil && ctx.Err() == nil {
+			return stopForBudget(err)
+		}
 		messages = append(messages, ai.ChatMessage{
 			Role:    ai.RoleUser,
 			Content: iterationBudgetRetryPrompt,
 		})
 		response, synthErr := a.completeWithTools(ctx, streamClient, messages, toolDefinitions)
+		if synthErr == nil {
+			// The run ends here either way; record logs a crossed cap.
+			_ = budget.recordResponse(messages, response)
+		}
 		if synthErr == nil && response != nil && len(response.Choices) > 0 {
 			choice := response.Choices[0]
 			// The retry turn can answer with a picture too, and it is the last
@@ -850,7 +900,7 @@ func reportDroppedContent(result *AgentResponse, dropped int, reason string) {
 }
 
 // processLegacyToolCall handles the old text-based tool calling format as fallback.
-func (a *ToolCallingAgent) processLegacyToolCall(ctx context.Context, messages []ai.ChatMessage) (result *AgentResponse, err error) {
+func (a *ToolCallingAgent) processLegacyToolCall(ctx context.Context, messages []ai.ChatMessage, budget *budgetRun) (result *AgentResponse, err error) {
 	legacyMessages := make([]ai.Message, len(messages))
 	dropped := 0
 	for i, msg := range messages {
@@ -869,6 +919,8 @@ func (a *ToolCallingAgent) processLegacyToolCall(ctx context.Context, messages [
 		return nil, err
 	}
 
+	budgetErr := budget.recordText(legacyMessages, response)
+
 	// Check if response contains a tool call
 	toolCall := a.parseToolCall(response)
 	if toolCall == nil {
@@ -879,8 +931,29 @@ func (a *ToolCallingAgent) processLegacyToolCall(ctx context.Context, messages [
 		}, nil
 	}
 
-	// Execute tool
-	toolResult, err := a.executeTool(ctx, toolCall)
+	stopForBudget := func(cause error, toolResults []string) (*AgentResponse, error) {
+		return &AgentResponse{
+			Message:        budgetStopMessage(cause, toolResults),
+			ToolUsed:       len(toolResults) > 0,
+			ToolName:       toolCall.Name,
+			ToolResult:     strings.Join(toolResults, "\n\n"),
+			IsFallback:     true,
+			BudgetExceeded: errors.Is(cause, gateway.ErrBudgetExceeded),
+			ToolCallsUsed:  len(toolResults),
+		}, budgetStopError(cause, len(toolResults), a.MaxToolCalls)
+	}
+	if budgetErr != nil {
+		return stopForBudget(budgetErr, nil)
+	}
+
+	// Execute tool. Legacy arguments reach the tool as unordered key/value
+	// pairs, so the gateway judges the call by the tool's worst case.
+	var toolResult string
+	if blocked := budget.checkTool(ctx, toolCall.Name, ""); blocked != nil {
+		err = blocked
+	} else {
+		toolResult, err = a.executeTool(ctx, toolCall)
+	}
 	if err != nil {
 		return &AgentResponse{
 			Message:  fmt.Sprintf("❌ Tool execution failed: %v", err),
@@ -895,7 +968,17 @@ func (a *ToolCallingAgent) processLegacyToolCall(ctx context.Context, messages [
 		ai.Message{Role: ai.RoleSystem, Content: fmt.Sprintf("Tool %s returned: %s", toolCall.Name, modelToolResult(ctx, toolCall.Name, toolResult, false))},
 	)
 
+	if err := budget.check(ctx); err != nil {
+		if ctx.Err() != nil {
+			return nil, context.Cause(ctx)
+		}
+		return stopForBudget(err, []string{toolResult})
+	}
 	finalResponse, err := a.aiClient.Complete(ctx, finalMessages)
+	if err == nil {
+		// The run ends here either way; record logs a crossed cap.
+		_ = budget.recordText(finalMessages, finalResponse)
+	}
 	if err != nil {
 		return &AgentResponse{
 			Message:    toolResult, // Return raw tool result if AI fails

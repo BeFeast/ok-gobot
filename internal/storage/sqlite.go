@@ -343,6 +343,9 @@ func (s *Store) migrate() error {
 	if err := s.migrateTessera(); err != nil {
 		return err
 	}
+	if err := s.migrateBudgetUsage(); err != nil {
+		return err
+	}
 
 	return nil
 }
