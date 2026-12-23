@@ -21,6 +21,7 @@ const (
 	commandInputVideoSummary   commandInputKind = "video_summary"
 	commandInputYouTubeKaraoke commandInputKind = "youtube_karaoke"
 	commandInputSkill          commandInputKind = "skill"
+	commandInputReverse        commandInputKind = "reverse"
 )
 
 type commandInputKey struct {
@@ -56,6 +57,11 @@ func commandInputSpecForPending(pending pendingCommandInput) commandInputSpec {
 		return commandInputSpec{
 			prompt:      "Send the YouTube URL for karaoke.",
 			placeholder: "Paste a YouTube URL",
+		}
+	case commandInputReverse:
+		return commandInputSpec{
+			prompt:      reverseUsage,
+			placeholder: "Goal, workflow, constraints, assets",
 		}
 	default:
 		return commandInputSpec{}
@@ -155,9 +161,12 @@ func (b *Bot) handlePendingCommandInput(ctx context.Context, c telebot.Context) 
 	}
 
 	rawInput := strings.TrimSpace(c.Message().Text)
-	if pending.kind == commandInputSkill {
+	if pending.kind == commandInputSkill || pending.kind == commandInputReverse {
 		if rawInput == "" || strings.HasPrefix(rawInput, "/") {
 			return true, b.promptForPendingCommandInput(c, pending)
+		}
+		if pending.kind == commandInputReverse {
+			return true, b.runReverse(ctx, c, rawInput)
 		}
 		return true, b.dispatchAgentTurn(ctx, c, skillCommandPrompt(pending.skill, rawInput), nil)
 	}

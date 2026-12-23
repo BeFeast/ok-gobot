@@ -3,6 +3,7 @@ package role
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 )
 
@@ -18,6 +19,8 @@ func TestBundledNames(t *testing.T) {
 		"release-watch":     false,
 		"homelab-runbook":   false,
 		"prototype-builder": false,
+		"opportunity-scout": false,
+		"prompt-smith":      false,
 	}
 	for _, n := range names {
 		want[n] = true
@@ -213,6 +216,42 @@ func TestLoadBundled_ToolRestrictions(t *testing.T) {
 	}
 }
 
+func TestLoadBundled_ResearchAndDraftingRolesAreReadOnly(t *testing.T) {
+	manifests, err := LoadBundled()
+	if err != nil {
+		t.Fatalf("LoadBundled() failed: %v", err)
+	}
+	byName := make(map[string]*Manifest, len(manifests))
+	for _, m := range manifests {
+		byName[m.Name] = m
+	}
+
+	want := map[string][]string{
+		"opportunity-scout": {"search", "web_fetch", "memory_get", "memory_search", "grep"},
+		"prompt-smith":      {"memory_get", "memory_search", "grep"},
+	}
+	for name, tools := range want {
+		m := byName[name]
+		if m == nil {
+			t.Errorf("bundled role %q not found", name)
+			continue
+		}
+		// An exact match keeps shell, file-write and messaging tools out.
+		if !slices.Equal(m.Tools, tools) {
+			t.Errorf("%s.Tools = %v, want %v", name, m.Tools, tools)
+		}
+		if m.MemoryPolicy != "read_only" {
+			t.Errorf("%s.MemoryPolicy = %q, want read_only", name, m.MemoryPolicy)
+		}
+		if m.Approval != ApprovalAuto {
+			t.Errorf("%s.Approval = %q, want %q", name, m.Approval, ApprovalAuto)
+		}
+		if m.HasSchedule() {
+			t.Errorf("%s should be manual-only (no schedule)", name)
+		}
+	}
+}
+
 func TestLoadBundled_ReportTemplatesRender(t *testing.T) {
 	manifests, err := LoadBundled()
 	if err != nil {
@@ -252,6 +291,8 @@ func TestLoadBundled_DisabledByDefault(t *testing.T) {
 		"researcher":        true,
 		"homelab-runbook":   true,
 		"prototype-builder": true,
+		"opportunity-scout": true,
+		"prompt-smith":      true,
 	}
 	for _, m := range manifests {
 		if manualOnly[m.Name] && m.HasSchedule() {

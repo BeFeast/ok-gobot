@@ -3,6 +3,7 @@ package bot
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -23,7 +24,7 @@ var builtinCommandOrder = []string{
 	"memory", "memory_status", "video_summary", "youtube_karaoke", "memory_curate", "qmd",
 	"tools", "model", "agent", "usage", "context", "compact", "think", "verbose",
 	"active_memory", "queue", "steer", "tts", "estop", "task", "btw", "activate",
-	"standby", "pair", "auth", "reload", "restart",
+	"standby", "pair", "auth", "reload", "restart", "reverse",
 }
 
 func TestBuiltinCommandOrderUnchanged(t *testing.T) {
@@ -303,8 +304,9 @@ func TestReloadCommand_ReregistersSkillCommands(t *testing.T) {
 	if _, ok := b.lookupSkillCommand("stem_separation"); !ok {
 		t.Fatalf("stem_separation not registered after /reload: %+v", b.skillCommandList())
 	}
-	if !strings.Contains(ctx.sent[0], "38 commands registered") {
-		t.Fatalf("expected 36 built-in + 2 skill commands in reply, got %q", ctx.sent[0])
+	wantCount := fmt.Sprintf(" %d commands registered", len(builtinCommandOrder)+2)
+	if !strings.Contains(ctx.sent[0], wantCount) {
+		t.Fatalf("expected %d built-in + 2 skill commands in reply, got %q", len(builtinCommandOrder), ctx.sent[0])
 	}
 
 	nonAdmin := dmContext(101, "/reload")

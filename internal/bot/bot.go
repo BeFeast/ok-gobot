@@ -419,6 +419,7 @@ func (b *Bot) builtinCommands() []telebot.Command {
 		{Text: "auth", Description: "Authorization management"},
 		{Text: "reload", Description: "Reload configuration"},
 		{Text: "restart", Description: "Restart the bot"},
+		{Text: "reverse", Description: "Turn a brain-dump into a prompt, role or cron draft"},
 	}
 
 	if b.tessera != nil {
@@ -533,6 +534,7 @@ func (b *Bot) Start(ctx context.Context) error {
 /model - Manage AI model (list/set/clear)
 /agent - Manage agents (list/switch)
 /steer <text> - Add steering input to active work
+/reverse <goal or brain-dump> - Draft a prompt, role or cron task
 /auth - Authorization management (admin only)
 /pair <code> - Pair with bot using pairing code
 /estop on|off|status - Toggle dangerous tool families (admin only)

@@ -95,6 +95,10 @@ func (b *Bot) registerExtraHandlers() {
 		return b.handleBtwCommand(c)
 	}))
 
+	b.api.Handle("/reverse", b.guardUnauthorizedDM(false, func(c telebot.Context) error {
+		return b.handleReverseCommand(c)
+	}))
+
 	b.api.Handle("/roles", b.guardUnauthorizedDM(false, func(c telebot.Context) error {
 		return b.handleRolesCommand(c)
 	}))
@@ -208,6 +212,7 @@ func (b *Bot) handleCommandsCommand(c telebot.Context) error {
 		{"estop", "Emergency stop for dangerous tools (admin)"},
 		{"task", "Spawn a sub-agent task"},
 		{"btw", "Ask a side question while task runs"},
+		{"reverse", "Turn a brain-dump into a prompt, role or cron draft"},
 		{"roles", "List available roles"},
 		{"role", "Show role details"},
 		{"role_run", "Run a role as a durable job (admin)"},
