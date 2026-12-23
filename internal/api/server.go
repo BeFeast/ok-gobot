@@ -35,15 +35,16 @@ type HygieneProvider interface {
 
 // APIServer handles HTTP API requests
 type APIServer struct {
+	// sessions overrides the bot's session directory.
+	sessions *bot.SessionDirectory
+
 	config  config.APIConfig
 	bot     *bot.Bot
 	data    DataProvider
 	hygiene HygieneProvider
-	// sessions overrides the bot's session directory.
-	sessions *bot.SessionDirectory
-	server   *http.Server
-	uptime   time.Time
-	roots    []string
+	server  *http.Server
+	uptime  time.Time
+	roots   []string
 }
 
 // NewAPIServer creates a new API server instance
