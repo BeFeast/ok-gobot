@@ -2,6 +2,7 @@ package bot
 
 import (
 	"context"
+	"fmt"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -303,8 +304,9 @@ func TestReloadCommand_ReregistersSkillCommands(t *testing.T) {
 	if _, ok := b.lookupSkillCommand("stem_separation"); !ok {
 		t.Fatalf("stem_separation not registered after /reload: %+v", b.skillCommandList())
 	}
-	if !strings.Contains(ctx.sent[0], "38 commands registered") {
-		t.Fatalf("expected 36 built-in + 2 skill commands in reply, got %q", ctx.sent[0])
+	wantCount := fmt.Sprintf(" %d commands registered", len(builtinCommandOrder)+2)
+	if !strings.Contains(ctx.sent[0], wantCount) {
+		t.Fatalf("expected %d built-in + 2 skill commands in reply, got %q", len(builtinCommandOrder), ctx.sent[0])
 	}
 
 	nonAdmin := dmContext(101, "/reload")
