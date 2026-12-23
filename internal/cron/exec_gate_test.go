@@ -16,7 +16,7 @@ func TestStoredExecJobFiresOnlyForOperatorChat(t *testing.T) {
 	defer store.Close() //nolint:errcheck
 
 	sched := NewScheduler(store, nil)
-	sched.SetNotifier(func(int64, string) {})
+	sched.SetNotifier(func(int64, string) error { return nil })
 	sched.SetExecAllowedForChat(func(chatID int64) bool { return chatID == 42 })
 
 	dir := t.TempDir()

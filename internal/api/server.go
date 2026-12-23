@@ -92,6 +92,7 @@ func (s *APIServer) Start(ctx context.Context) error {
 	// Mission control routes
 	mux.HandleFunc("/api/mission/roles", s.handleMissionRoles)
 	mux.HandleFunc("/api/mission/schedules", s.handleMissionSchedules)
+	mux.HandleFunc("/api/mission/schedules/", s.handleMissionScheduleRuns)
 	mux.HandleFunc("/api/mission/runs", s.handleMissionRuns)
 	mux.HandleFunc("/api/mission/stats", s.handleMissionStats)
 	mux.HandleFunc("/api/mission/estop", s.handleMissionEstop)

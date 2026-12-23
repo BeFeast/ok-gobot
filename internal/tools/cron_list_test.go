@@ -22,6 +22,14 @@ func (s *stubCronListScheduler) RemoveJob(int64) error                          
 func (s *stubCronListScheduler) ToggleJob(int64, bool) error                          { return nil }
 func (s *stubCronListScheduler) ListJobs() ([]storage.CronJob, error)                 { return s.jobs, nil }
 func (s *stubCronListScheduler) ListAllJobs() ([]storage.CronJob, error)              { return s.jobs, nil }
+func (s *stubCronListScheduler) GetCronRuns(int64, int) ([]storage.CronRun, error) {
+	return nil, nil
+}
+
+func (s *stubCronListScheduler) GetLatestCronRunsByJob() (map[int64]storage.CronRun, error) {
+	return nil, nil
+}
+
 func (s *stubCronListScheduler) GetNextRun(jobID int64) (time.Time, error) {
 	if err, ok := s.nextErr[jobID]; ok {
 		return time.Time{}, err

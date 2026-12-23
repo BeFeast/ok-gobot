@@ -30,14 +30,21 @@ var ErrNoFutureRun = errors.New("cron expression has no future run time")
 // JobExecutor is called when an LLM-type cron job fires.
 // budget is non-nil when the cron job originates from a role manifest with
 // budget fields; the executor should pass it through to the agent runtime.
+//
+// A nil error means the run finished and its output reached the chat. When the
+// run finished but its output did not, the executor returns an
+// *OutputDeliveryError, or ErrNoOutput if there was nothing to send. Both count
+// as a successful run in the durable job; any other error is a failed run.
 type JobExecutor func(ctx context.Context, job storage.CronJob, budget *delegation.Job) error
 
 // ExecResultNotifier is called after an exec-type job finishes to deliver results.
-// Retained for legacy mode when no JobService is configured.
-type ExecResultNotifier func(chatID int64, message string)
+// Retained for legacy mode when no JobService is configured. It returns an error
+// when the message did not reach the chat.
+type ExecResultNotifier func(chatID int64, message string) error
 
 // ReportDeliverer sends a standardized report to a chat after a job completes.
-type ReportDeliverer func(chatID int64, report JobReport)
+// It returns an error when the report did not reach the chat.
+type ReportDeliverer func(chatID int64, report JobReport) error
 
 // Scheduler manages cron jobs.
 type Scheduler struct {
@@ -66,6 +73,8 @@ type Scheduler struct {
 	// scheduleParser and now are optional test hooks; nil uses nativeParser.Parse and time.Now.
 	scheduleParser func(string) (cron.Schedule, error)
 	now            func() time.Time
+	// receiptRecorded is an optional test hook called after each receipt write.
+	receiptRecorded func()
 }
 
 // NewScheduler creates a new cron scheduler.
@@ -343,6 +352,7 @@ func (s *Scheduler) scheduleJobLocked(job storage.CronJob) error {
 	scheduledID = s.cron.Schedule(schedule, cron.FuncJob(func() {
 		if s.estopBlocksFire() {
 			log.Printf("cron job %d skipped: estop active or unreadable", jobCopy.ID)
+			s.recordSkip(jobCopy, skipEstop)
 			return
 		}
 		// Rows of type exec run a shell command. They may have been stored
@@ -350,6 +360,7 @@ func (s *Scheduler) scheduleJobLocked(job storage.CronJob) error {
 		// on both the durable and the legacy path.
 		if jobCopy.Type == "exec" && !s.execAllowed(jobCopy.ChatID) {
 			log.Printf("cron job %d (exec) skipped: exec jobs run only for the operator's chat", jobCopy.ID)
+			s.recordSkip(jobCopy, skipExecDenied)
 			return
 		}
 		logCronFire(jobCopy)
@@ -449,11 +460,14 @@ func (s *Scheduler) fireDurable(cronJob storage.CronJob, timeout time.Duration) 
 		}
 	}
 
+	// output holds the LLM executor's own delivery outcome; it stays empty for
+	// exec jobs, whose output travels in the report.
+	output := &outputOutcome{}
 	runner := func(ctx context.Context, job *storage.Job, svc *runtime.JobService) (runtime.JobRunResult, error) {
 		if cronJob.Type == "exec" {
 			return s.runExec(ctx, cronJob)
 		}
-		return s.runLLM(ctx, cronJob)
+		return s.runLLM(ctx, cronJob, output)
 	}
 
 	start := time.Now()
@@ -474,7 +488,7 @@ func (s *Scheduler) fireDurable(cronJob storage.CronJob, timeout time.Duration) 
 	}
 
 	// Wait for the durable job to reach a terminal state, then deliver the report.
-	go s.waitAndDeliver(cronJob, job.JobID, start, roleManifest)
+	go s.waitAndDeliver(cronJob, job.JobID, start, roleManifest, output)
 }
 
 // fireRoleDurable runs a scheduled role through the shared rolejob.AgentJobRunner
@@ -523,7 +537,7 @@ func (s *Scheduler) fireRoleDurable(cronJob storage.CronJob, timeout time.Durati
 		return
 	}
 
-	go s.waitAndDeliver(cronJob, job.JobID, start, manifest)
+	go s.waitAndDeliver(cronJob, job.JobID, start, manifest, &outputOutcome{})
 }
 
 // Recheck estop after the job has registered with JobService. A fire that
@@ -540,15 +554,20 @@ func (s *Scheduler) guardDurableFire(runner runtime.JobRunner) runtime.JobRunner
 	}
 }
 
-// waitAndDeliver polls for the durable job to complete and delivers a report.
+// waitAndDeliver polls for the durable job to complete, delivers a report and
+// records the delivery receipt.
 // manifest is non-nil when the cron task originates from a role; the report
 // template is then applied so scheduled role deliveries match manual runs.
-func (s *Scheduler) waitAndDeliver(cronJob storage.CronJob, jobID string, start time.Time, manifest *role.Manifest) {
+func (s *Scheduler) waitAndDeliver(cronJob storage.CronJob, jobID string, start time.Time, manifest *role.Manifest, output *outputOutcome) {
 	var finished *storage.Job
 	for {
 		j, err := s.store.GetJob(jobID)
 		if err != nil {
 			log.Printf("Cron job %d: failed to poll durable job %s: %v", cronJob.ID, jobID, err)
+			s.recordRun(cronJob, start, time.Now(), storage.CronRun{
+				Status: storage.CronRunError,
+				Error:  fmt.Sprintf("result unknown: polling durable job %s failed: %v", jobID, err),
+			})
 			return
 		}
 		if j != nil && isTerminal(j.Status) {
@@ -557,6 +576,8 @@ func (s *Scheduler) waitAndDeliver(cronJob storage.CronJob, jobID string, start 
 		}
 		time.Sleep(500 * time.Millisecond)
 	}
+
+	finishedAt := time.Now()
 
 	summary := finished.Summary
 	if rendered := renderRoleReport(manifest, finished, start); rendered != "" {
@@ -583,7 +604,8 @@ func (s *Scheduler) waitAndDeliver(cronJob storage.CronJob, jobID string, start 
 		report.JobType = "role"
 	}
 
-	s.deliver(cronJob.ChatID, report)
+	reportErr := s.deliver(cronJob.ChatID, report)
+	s.recordRun(cronJob, start, finishedAt, durableReceipt(report, output, reportErr))
 }
 
 // renderRoleReport applies the manifest's report_template to a finished role job.
@@ -632,30 +654,30 @@ func renderRoleReport(manifest *role.Manifest, finished *storage.Job, start time
 func (s *Scheduler) fireLegacy(cronJob storage.CronJob, timeout time.Duration) {
 	if s.estopBlocksFire() {
 		log.Printf("cron job %d skipped: estop active or unreadable", cronJob.ID)
+		s.recordSkip(cronJob, skipEstop)
 		return
 	}
+	start := time.Now()
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
 	if cronJob.Type == "exec" {
-		s.executeExecJob(ctx, cronJob)
-	} else {
-		if s.executor != nil {
-			var budget *delegation.Job
-			if name := roleNameFromTask(cronJob.Task); name != "" {
-				s.mu.RLock()
-				m := s.manifests[name]
-				s.mu.RUnlock()
-				if m != nil {
-					j := m.ToDelegationJob()
-					budget = &j
-				}
-			}
-			if err := s.executor(ctx, cronJob, budget); err != nil {
-				log.Printf("Cron job %d failed: %v", cronJob.ID, err)
-			}
-		}
+		result, runErr, deliveryErr := s.executeExecJob(ctx, cronJob)
+		s.recordRun(cronJob, start, time.Now(), legacyReceipt(ctx, result, runErr, deliveryErr))
+		return
 	}
+
+	output := &outputOutcome{}
+	result, err := s.runLLM(ctx, cronJob, output)
+	if err != nil {
+		log.Printf("Cron job %d failed: %v", cronJob.ID, err)
+	}
+	// This path sends no failure report, so only the run's own output counts.
+	deliveryErr, sent := output.get()
+	if !sent {
+		deliveryErr = errNoFailureReport
+	}
+	s.recordRun(cronJob, start, time.Now(), legacyReceipt(ctx, result.Summary, err, deliveryErr))
 }
 
 // runExec wraps shell execution as a JobRunner for durable jobs.
@@ -682,8 +704,9 @@ func (s *Scheduler) runExec(ctx context.Context, cronJob storage.CronJob) (runti
 	}, nil
 }
 
-// runLLM wraps LLM execution as a JobRunner for durable jobs.
-func (s *Scheduler) runLLM(ctx context.Context, cronJob storage.CronJob) (runtime.JobRunResult, error) {
+// runLLM runs the LLM executor. When the run itself finished, output receives
+// the delivery outcome of its message.
+func (s *Scheduler) runLLM(ctx context.Context, cronJob storage.CronJob, output *outputOutcome) (runtime.JobRunResult, error) {
 	if s.executor == nil {
 		return runtime.JobRunResult{}, fmt.Errorf("no LLM executor configured")
 	}
@@ -700,8 +723,21 @@ func (s *Scheduler) runLLM(ctx context.Context, cronJob storage.CronJob) (runtim
 		}
 	}
 
-	if err := s.executor(ctx, cronJob, budget); err != nil {
+	err := s.executor(ctx, cronJob, budget)
+	var deliveryErr *OutputDeliveryError
+	switch {
+	case errors.As(err, &deliveryErr):
+		log.Printf("Cron job %d: output not delivered: %v", cronJob.ID, redactCronText(deliveryErr.Error()))
+		output.set(deliveryErr)
+		return runtime.JobRunResult{
+			Summary: fmt.Sprintf("ran task, but its output was not delivered: %s", cronJob.Task),
+		}, nil
+	case errors.Is(err, ErrNoOutput):
+		output.set(ErrNoOutput)
+	case err != nil:
 		return runtime.JobRunResult{}, err
+	default:
+		output.set(nil)
 	}
 
 	return runtime.JobRunResult{
@@ -710,21 +746,28 @@ func (s *Scheduler) runLLM(ctx context.Context, cronJob storage.CronJob) (runtim
 }
 
 // deliver sends a report through the configured deliverer, falling back to the
-// legacy notifier.
-func (s *Scheduler) deliver(chatID int64, report JobReport) {
+// legacy notifier. It returns nil only when the report reached the chat.
+func (s *Scheduler) deliver(chatID int64, report JobReport) error {
 	if chatID == 0 {
-		return
+		return errNoTargetChat
 	}
 
 	if s.deliverer != nil {
-		s.deliverer(chatID, report)
-		return
+		return s.deliverer(chatID, report)
 	}
 
 	// Fall back to legacy notifier with formatted message
-	if s.notifier != nil {
-		s.notifier(chatID, report.FormatTelegram())
+	return s.notify(chatID, report.FormatTelegram())
+}
+
+func (s *Scheduler) notify(chatID int64, message string) error {
+	if chatID == 0 {
+		return errNoTargetChat
 	}
+	if s.notifier == nil {
+		return errNoDeliverer
+	}
+	return s.notifier(chatID, message)
 }
 
 // logCronFire logs that a cron job fired. Only id and type: the task may carry
@@ -756,29 +799,28 @@ func runExecCommand(ctx context.Context, task string) (string, error) {
 	return result, err
 }
 
-// executeExecJob runs a shell command directly without LLM (legacy path).
-func (s *Scheduler) executeExecJob(ctx context.Context, job storage.CronJob) {
+// executeExecJob runs a shell command directly without LLM (legacy path). It
+// returns the command output, the run error and the delivery error.
+func (s *Scheduler) executeExecJob(ctx context.Context, job storage.CronJob) (result string, runErr, deliveryErr error) {
 	result, err := runExecCommand(ctx, job.Task)
 	if err != nil {
 		log.Printf("Cron exec job %d failed: %v\nOutput: %s", job.ID, err, redactCronText(result))
-		if s.notifier != nil && job.ChatID != 0 {
-			msg := fmt.Sprintf("Cron job #%d failed: %v\n\n%s", job.ID, err, result)
-			if len(msg) > 4000 {
-				msg = msg[:4000] + "\n...(truncated)"
-			}
-			s.notifier(job.ChatID, msg)
-		}
-		return
-	}
-
-	log.Printf("Cron exec job %d completed. Output: %d bytes", job.ID, len(result))
-	if s.notifier != nil && job.ChatID != 0 && result != "" {
-		msg := fmt.Sprintf("Cron job #%d completed:\n\n%s", job.ID, result)
+		msg := fmt.Sprintf("Cron job #%d failed: %v\n\n%s", job.ID, err, result)
 		if len(msg) > 4000 {
 			msg = msg[:4000] + "\n...(truncated)"
 		}
-		s.notifier(job.ChatID, msg)
+		return result, err, s.notify(job.ChatID, msg)
 	}
+
+	log.Printf("Cron exec job %d completed. Output: %d bytes", job.ID, len(result))
+	if result == "" {
+		return "", nil, ErrNoOutput
+	}
+	msg := fmt.Sprintf("Cron job #%d completed:\n\n%s", job.ID, result)
+	if len(msg) > 4000 {
+		msg = msg[:4000] + "\n...(truncated)"
+	}
+	return result, nil, s.notify(job.ChatID, msg)
 }
 
 // AddJob creates and schedules a new job.
@@ -927,6 +969,16 @@ func (s *Scheduler) ListAllJobs() ([]storage.CronJob, error) {
 	return s.store.GetAllCronJobs()
 }
 
+// GetCronRuns returns a job's delivery receipts, newest first.
+func (s *Scheduler) GetCronRuns(jobID int64, limit int) ([]storage.CronRun, error) {
+	return s.store.GetCronRuns(jobID, limit)
+}
+
+// GetLatestCronRunsByJob returns the newest delivery receipt of each job.
+func (s *Scheduler) GetLatestCronRunsByJob() (map[int64]storage.CronRun, error) {
+	return s.store.GetLatestCronRunsByJob()
+}
+
 // GetNextRun returns the next run time for a job.
 func (s *Scheduler) GetNextRun(jobID int64) (time.Time, error) {
 	s.mu.RLock()
@@ -946,7 +998,7 @@ func (s *Scheduler) GetNextRun(jobID int64) (time.Time, error) {
 
 func isTerminal(status string) bool {
 	switch status {
-	case "succeeded", "failed", "cancelled", "timed_out", "budget_exceeded":
+	case "succeeded", "failed", "cancelled", "timed_out", "budget_exceeded", "preflight_failed":
 		return true
 	}
 	return false

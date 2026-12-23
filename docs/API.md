@@ -327,9 +327,39 @@ List registered agent roles/profiles.
 
 ### GET /api/mission/schedules
 
-List cron schedules with next-run times.
+List cron schedules with next-run times. `last_run` holds the latest delivery
+receipt and is absent until the job has run.
 
 **Requires authentication**
+
+### GET /api/mission/schedules/{id}/runs
+
+List the delivery receipts of one schedule, newest first. Returns 404 for an
+unknown schedule.
+
+**Requires authentication**
+
+**Query parameters:**
+- `limit` (optional): max results (default 20, max 200)
+
+**Response:**
+```json
+[
+  {
+    "id": 12,
+    "job_id": 3,
+    "chat_id": 123456789,
+    "started_at": "2026-01-02T09:00:00Z",
+    "finished_at": "2026-01-02T09:00:04Z",
+    "status": "ok",
+    "delivered": true,
+    "summary": "completed task: morning report"
+  }
+]
+```
+
+`status` is `ok`, `error`, `timeout` or `skipped`. `delivered` is true only when
+Telegram accepted the output (or the failure report) for the target chat.
 
 ### GET /api/mission/runs
 

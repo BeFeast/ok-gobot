@@ -669,6 +669,12 @@ type stubAPICronScheduler struct {
 	jobs    []storage.CronJob
 	nextRun map[int64]time.Time
 	nextErr map[int64]error
+
+	runs      map[int64][]storage.CronRun
+	runsErr   error
+	runsLimit int
+	latest    map[int64]storage.CronRun
+	latestErr error
 }
 
 var _ tools.CronScheduler = (*stubAPICronScheduler)(nil)
@@ -679,6 +685,15 @@ func (s *stubAPICronScheduler) RemoveJob(int64) error                           
 func (s *stubAPICronScheduler) ToggleJob(int64, bool) error                          { return nil }
 func (s *stubAPICronScheduler) ListJobs() ([]storage.CronJob, error)                 { return s.jobs, nil }
 func (s *stubAPICronScheduler) ListAllJobs() ([]storage.CronJob, error)              { return s.jobs, nil }
+func (s *stubAPICronScheduler) GetCronRuns(jobID int64, limit int) ([]storage.CronRun, error) {
+	s.runsLimit = limit
+	return s.runs[jobID], s.runsErr
+}
+
+func (s *stubAPICronScheduler) GetLatestCronRunsByJob() (map[int64]storage.CronRun, error) {
+	return s.latest, s.latestErr
+}
+
 func (s *stubAPICronScheduler) GetNextRun(jobID int64) (time.Time, error) {
 	if err, ok := s.nextErr[jobID]; ok {
 		return time.Time{}, err
@@ -723,5 +738,97 @@ func TestHandleMissionSchedulesOmitsJobsWithoutNextRun(t *testing.T) {
 	}
 	if len(got) != 1 || got[0].ID != 1 || !got[0].Enabled || got[0].NextRun != next.Format(time.RFC3339) {
 		t.Fatalf("schedules = %+v, want only active job #1 with next_run=%s", got, next.Format(time.RFC3339))
+	}
+}
+
+func newScheduleTestServer(stub *stubAPICronScheduler) *APIServer {
+	b := &bot.Bot{}
+	b.SetScheduler(stub)
+	return NewAPIServer(config.APIConfig{Enabled: true, Port: 8080, APIKey: "test-key"}, b)
+}
+
+func TestHandleMissionSchedulesIncludesLastRun(t *testing.T) {
+	at := time.Date(2026, 1, 2, 9, 0, 0, 0, time.UTC)
+	stub := &stubAPICronScheduler{
+		jobs:    []storage.CronJob{{ID: 1, Enabled: true}, {ID: 2, Enabled: true}},
+		nextRun: map[int64]time.Time{1: at, 2: at},
+		latest: map[int64]storage.CronRun{
+			1: {ID: 9, JobID: 1, Status: storage.CronRunError, StartedAt: at, FinishedAt: at, Error: "model down"},
+		},
+	}
+	srv := newScheduleTestServer(stub)
+	get := func() *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		srv.handleMissionSchedules(w, httptest.NewRequest(http.MethodGet, "/api/mission/schedules", nil))
+		return w
+	}
+	w := get()
+	var got []map[string]any
+	if err := json.NewDecoder(w.Body).Decode(&got); err != nil || len(got) != 2 {
+		t.Fatalf("schedules = %+v, %v", got, err)
+	}
+	run, _ := got[0]["last_run"].(map[string]any)
+	if run["status"] != "error" || run["delivered"] != false || run["error"] != "model down" || run["started_at"] != "2026-01-02T09:00:00Z" {
+		t.Fatalf("last_run = %+v", run)
+	}
+	if _, present := got[1]["last_run"]; present {
+		t.Fatalf("a job without runs has last_run: %+v", got[1])
+	}
+
+	stub.latestErr = errors.New("disk error")
+	if w := get(); w.Code != http.StatusInternalServerError {
+		t.Fatalf("receipt lookup failure = %d, want 500", w.Code)
+	}
+}
+
+func TestHandleMissionScheduleRuns(t *testing.T) {
+	stub := &stubAPICronScheduler{
+		jobs: []storage.CronJob{{ID: 1, Enabled: true}, {ID: 2}},
+		runs: map[int64][]storage.CronRun{1: {
+			{ID: 12, JobID: 1, Status: storage.CronRunOK, Delivered: true},
+			{ID: 11, JobID: 1, Status: storage.CronRunSkipped},
+		}},
+	}
+	srv := newScheduleTestServer(stub)
+	do := func(method, path string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		srv.handleMissionScheduleRuns(w, httptest.NewRequest(method, path, nil))
+		return w
+	}
+	const base = "/api/mission/schedules/"
+	for _, tc := range []struct {
+		query string
+		limit int
+	}{{"", 20}, {"?limit=5", 5}, {"?limit=200", 200}, {"?limit=201", 20}, {"?limit=x", 20}} {
+		w := do(http.MethodGet, base+"1/runs"+tc.query)
+		var runs []storage.CronRun
+		if err := json.NewDecoder(w.Body).Decode(&runs); err != nil || w.Code != http.StatusOK {
+			t.Fatalf("%q: code %d, %v", tc.query, w.Code, err)
+		}
+		if len(runs) != 2 || runs[0].ID != 12 || !runs[0].Delivered || runs[1].Status != storage.CronRunSkipped || stub.runsLimit != tc.limit {
+			t.Fatalf("%q: runs = %+v, limit = %d, want limit %d", tc.query, runs, stub.runsLimit, tc.limit)
+		}
+	}
+	if w := do(http.MethodGet, base+"2/runs"); w.Code != http.StatusOK || strings.TrimSpace(w.Body.String()) != "[]" {
+		t.Fatalf("disabled job without runs = %d %s, want an empty array", w.Code, w.Body)
+	}
+	for _, tc := range []struct {
+		method, path string
+		code         int
+	}{
+		{http.MethodPost, "1/runs", http.StatusMethodNotAllowed},
+		{http.MethodGet, "99/runs", http.StatusNotFound},
+		{http.MethodGet, "1", http.StatusNotFound},
+		{http.MethodGet, "1/other", http.StatusNotFound},
+		{http.MethodGet, "abc/runs", http.StatusBadRequest},
+		{http.MethodGet, "0/runs", http.StatusBadRequest},
+	} {
+		if w := do(tc.method, base+tc.path); w.Code != tc.code {
+			t.Errorf("%s %s = %d, want %d", tc.method, tc.path, w.Code, tc.code)
+		}
+	}
+	stub.runsErr = errors.New("disk error")
+	if w := do(http.MethodGet, base+"1/runs"); w.Code != http.StatusInternalServerError {
+		t.Fatalf("store failure = %d, want 500", w.Code)
 	}
 }

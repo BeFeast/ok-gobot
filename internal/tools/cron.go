@@ -20,6 +20,10 @@ type CronScheduler interface {
 	// ListAllJobs returns every stored job, paused ones included.
 	ListAllJobs() ([]storage.CronJob, error)
 	GetNextRun(jobID int64) (time.Time, error)
+	// GetCronRuns returns a job's delivery receipts, newest first.
+	GetCronRuns(jobID int64, limit int) ([]storage.CronRun, error)
+	// GetLatestCronRunsByJob returns the newest receipt of each job that has one.
+	GetLatestCronRunsByJob() (map[int64]storage.CronRun, error)
 }
 
 // CronTool manages scheduled tasks

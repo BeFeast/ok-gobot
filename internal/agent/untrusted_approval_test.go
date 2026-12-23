@@ -206,6 +206,14 @@ func (cron *approvalTestCron) AddExecJob(_, _ string, _ int64, _ int) (int64, er
 	return 1, nil
 }
 
+func (*approvalTestCron) GetCronRuns(int64, int) ([]storage.CronRun, error) {
+	return nil, nil
+}
+
+func (*approvalTestCron) GetLatestCronRunsByJob() (map[int64]storage.CronRun, error) {
+	return nil, nil
+}
+
 func (*approvalTestCron) GetNextRun(_ int64) (time.Time, error) {
 	return time.Time{}, nil
 }

@@ -141,7 +141,9 @@ Scheduled roles create durable jobs tracked by the runtime. Jobs produce standar
 
 **CLI:** `ok-gobot jobs list|inspect|cancel|retry|tail|export` -- manage job history, events, and artifacts.
 
-**Telegram:** `/jobs`, `/job <id>`, `/job_cancel <id>`.
+**Telegram:** `/jobs`, `/job <id>`, `/job_cancel <id>`, `/crons [id]`.
+
+**Delivery receipts:** every fire of a stored cron job writes a receipt to the `cron_runs` table: status (`ok`, `error`, `timeout`, `skipped`), start and finish time, redacted summary and error, and whether Telegram accepted the output. `/crons` shows the latest receipt of each job in the chat; `/crons <id>` shows the last five. The 200 newest receipts per job are kept, and removing a job removes its receipts. In-memory schedules (Gmail digest, T3 pager summary) have no cron job row and no receipts.
 
 **Files:** `internal/cron/scheduler.go`, `internal/cron/roles.go`, `internal/cron/report.go`
 

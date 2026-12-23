@@ -25,7 +25,8 @@ api:
 | Endpoint | Method | Description |
 |----------|--------|-------------|
 | `/api/mission/roles` | GET | Registered agent profiles with metadata (name, display name, model, tools) |
-| `/api/mission/schedules` | GET | Scheduled jobs with cron expression, next run time, timeout |
+| `/api/mission/schedules` | GET | Scheduled jobs with cron expression, next run time, timeout, and latest delivery receipt (`last_run`) |
+| `/api/mission/schedules/{id}/runs` | GET | Delivery receipts of one scheduled job, newest first |
 | `/api/mission/runs` | GET | Recent job runs with status, summary, errors, attempt count, and preflight refusal reasons |
 | `/api/mission/stats` | GET | Daily and total statistics (tokens, messages, sessions) |
 | `/api/mission/estop` | GET | Current emergency-stop state |

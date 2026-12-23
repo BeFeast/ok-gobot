@@ -316,6 +316,19 @@ func (s *Store) migrate() error {
 		`ALTER TABLE cron_jobs ADD COLUMN type TEXT NOT NULL DEFAULT 'llm';`,
 		// Cron job timeout in seconds (0 = use default)
 		`ALTER TABLE cron_jobs ADD COLUMN timeout_seconds INTEGER NOT NULL DEFAULT 0;`,
+		// Delivery receipts: one row per scheduled cron execution.
+		`CREATE TABLE IF NOT EXISTS cron_runs (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			job_id INTEGER NOT NULL,
+			chat_id INTEGER NOT NULL DEFAULT 0,
+			started_at DATETIME NOT NULL,
+			finished_at DATETIME NOT NULL,
+			status TEXT NOT NULL,
+			delivered BOOLEAN NOT NULL DEFAULT 0,
+			summary TEXT NOT NULL DEFAULT '',
+			error TEXT NOT NULL DEFAULT ''
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_cron_runs_job_started ON cron_runs(job_id, started_at DESC);`,
 		// Skill utility scores table — tracks per-skill success/failure counters.
 		`CREATE TABLE IF NOT EXISTS skill_scores (
 			name       TEXT PRIMARY KEY,
@@ -1077,10 +1090,20 @@ func (s *Store) GetAllCronJobs() ([]CronJob, error) {
 	return jobs, nil
 }
 
-// DeleteCronJob removes a cron job
+// DeleteCronJob removes a cron job and its delivery receipts.
 func (s *Store) DeleteCronJob(id int64) error {
-	_, err := s.db.Exec("DELETE FROM cron_jobs WHERE id = ?", id)
-	return err
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if _, err := tx.Exec("DELETE FROM cron_jobs WHERE id = ?", id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("DELETE FROM cron_runs WHERE job_id = ?", id); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // ToggleCronJob enables or disables a cron job. Disabling clears next_run so

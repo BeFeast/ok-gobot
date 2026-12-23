@@ -2,6 +2,7 @@ package api
 
 import (
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -61,7 +62,8 @@ func (s *APIServer) handleMissionRoles(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, roles)
 }
 
-// handleMissionSchedules returns all cron jobs with next-run times.
+// handleMissionSchedules returns all cron jobs with next-run times and the
+// latest delivery receipt of each.
 func (s *APIServer) handleMissionSchedules(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeJSONError(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -84,6 +86,12 @@ func (s *APIServer) handleMissionSchedules(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	latest, err := scheduler.GetLatestCronRunsByJob()
+	if err != nil {
+		writeJSONError(w, "Failed to load delivery receipts: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+
 	type scheduleEntry struct {
 		ID             int64  `json:"id"`
 		Expression     string `json:"expression"`
@@ -94,6 +102,8 @@ func (s *APIServer) handleMissionSchedules(w http.ResponseWriter, r *http.Reques
 		TimeoutSeconds int    `json:"timeout_seconds"`
 		NextRun        string `json:"next_run"`
 		CreatedAt      string `json:"created_at"`
+		// LastRun is absent until the job has a recorded run.
+		LastRun *storage.CronRun `json:"last_run,omitempty"`
 	}
 
 	result := make([]scheduleEntry, 0, len(jobs))
@@ -113,10 +123,66 @@ func (s *APIServer) handleMissionSchedules(w http.ResponseWriter, r *http.Reques
 			NextRun:        nextRun.Format(time.RFC3339),
 			CreatedAt:      job.CreatedAt,
 		}
+		if run, ok := latest[job.ID]; ok {
+			entry.LastRun = &run
+		}
 		result = append(result, entry)
 	}
 
 	writeJSON(w, result)
+}
+
+// handleMissionScheduleRuns returns a schedule's delivery receipts, newest first:
+//
+//	GET /api/mission/schedules/{id}/runs?limit=20
+func (s *APIServer) handleMissionScheduleRuns(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSONError(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	idText, ok := strings.CutSuffix(strings.TrimPrefix(r.URL.Path, "/api/mission/schedules/"), "/runs")
+	if !ok {
+		writeJSONError(w, "Not found", http.StatusNotFound)
+		return
+	}
+	jobID, err := strconv.ParseInt(idText, 10, 64)
+	if err != nil || jobID <= 0 {
+		writeJSONError(w, "Invalid schedule ID", http.StatusBadRequest)
+		return
+	}
+	if s.bot == nil {
+		writeJSONError(w, "Bot not available", http.StatusInternalServerError)
+		return
+	}
+	scheduler := s.bot.GetScheduler()
+	if scheduler == nil {
+		writeJSONError(w, "Schedule not found", http.StatusNotFound)
+		return
+	}
+
+	jobs, err := scheduler.ListAllJobs()
+	if err != nil {
+		writeJSONError(w, "Failed to list schedules: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if !slices.ContainsFunc(jobs, func(job storage.CronJob) bool { return job.ID == jobID }) {
+		writeJSONError(w, "Schedule not found", http.StatusNotFound)
+		return
+	}
+
+	limit := 20
+	if n, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil && n > 0 && n <= storage.MaxCronRunsPerJob {
+		limit = n
+	}
+	runs, err := scheduler.GetCronRuns(jobID, limit)
+	if err != nil {
+		writeJSONError(w, "Failed to load delivery receipts: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if runs == nil {
+		runs = []storage.CronRun{} // JSON [] instead of null
+	}
+	writeJSON(w, runs)
 }
 
 // handleMissionRuns returns recent durable job runs.

@@ -8,6 +8,7 @@ import (
 
 	"ok-gobot/internal/agent"
 	"ok-gobot/internal/control"
+	"ok-gobot/internal/cron"
 	"ok-gobot/internal/delegation"
 )
 
@@ -69,6 +70,7 @@ func (b *Bot) GetStatusText(sessionID string) string {
 // The result is sent to the job's associated chat.
 // budget is optional; when non-nil it carries role/subagent budget constraints
 // (max tool calls, duration, memory policy, etc.) that the agent runtime enforces.
+// It follows the cron.JobExecutor contract: nil means the result reached the chat.
 func (b *Bot) RunCronTask(ctx context.Context, chatID int64, task string, budget *delegation.Job) error {
 	subKey := agent.SessionKey(fmt.Sprintf("cron:%d:%d", chatID, time.Now().UnixNano()))
 
@@ -85,16 +87,19 @@ func (b *Bot) RunCronTask(ctx context.Context, chatID int64, task string, budget
 		ExecAllowed: b.ScheduledOperatorChat(chatID),
 	})
 
+	outcome := cron.ErrNoOutput
 	for ev := range events {
 		switch ev.Type {
 		case agent.RunEventDone:
-			msg := ev.Result.Message
-			if msg != "" {
-				b.SendMessage(chatID, msg) //nolint:errcheck
+			if msg := ev.Result.Message; msg != "" {
+				outcome = nil
+				if err := b.SendMessage(chatID, msg); err != nil {
+					outcome = &cron.OutputDeliveryError{Err: err}
+				}
 			}
 		case agent.RunEventError:
 			return ev.Err
 		}
 	}
-	return nil
+	return outcome
 }

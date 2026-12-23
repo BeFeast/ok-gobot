@@ -380,16 +380,18 @@ func (a *App) Start(ctx context.Context) error {
 	a.scheduler.SetExecAllowedForChat(func(chatID int64) bool {
 		return bot.ScheduledOperatorChat(adminID, chatID)
 	})
-	a.scheduler.SetNotifier(func(chatID int64, message string) {
-		if a.bot != nil {
-			a.bot.SendMessage(chatID, message) //nolint:errcheck
+	a.scheduler.SetNotifier(func(chatID int64, message string) error {
+		if a.bot == nil {
+			return fmt.Errorf("bot not initialized")
 		}
+		return a.bot.SendMessage(chatID, message)
 	})
 	a.scheduler.SetJobService(jobService)
-	a.scheduler.SetReportDeliverer(func(chatID int64, report cron.JobReport) {
-		if a.bot != nil {
-			a.bot.SendMessage(chatID, report.FormatTelegram()) //nolint:errcheck
+	a.scheduler.SetReportDeliverer(func(chatID int64, report cron.JobReport) error {
+		if a.bot == nil {
+			return fmt.Errorf("bot not initialized")
 		}
+		return a.bot.SendMessage(chatID, report.FormatTelegram())
 	})
 
 	// Start cron scheduler

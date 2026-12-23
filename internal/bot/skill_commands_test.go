@@ -23,7 +23,7 @@ var builtinCommandOrder = []string{
 	"memory", "memory_status", "video_summary", "youtube_karaoke", "memory_curate", "qmd",
 	"tools", "model", "agent", "usage", "context", "compact", "think", "verbose",
 	"active_memory", "queue", "steer", "tts", "estop", "task", "btw", "activate",
-	"standby", "pair", "auth", "reload", "restart",
+	"standby", "pair", "auth", "reload", "restart", "crons",
 }
 
 func TestBuiltinCommandOrderUnchanged(t *testing.T) {

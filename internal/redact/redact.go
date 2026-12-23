@@ -28,8 +28,10 @@ var (
 	bearerPattern = regexp.MustCompile(`\bBearer\s+[a-zA-Z0-9_\-\.]+`)
 
 	// Bot tokens (digits:alphanumeric)
-	// Capture first 6 digits, then colon, then match remaining chars
-	botTokenPattern = regexp.MustCompile(`\b(\d{6})\d*:[a-zA-Z0-9_-]{10,}\b`)
+	// Capture first 6 digits, then colon, then match remaining chars. The
+	// optional "bot" prefix covers API URLs (/bot<token>/method), which HTTP
+	// client errors quote in full.
+	botTokenPattern = regexp.MustCompile(`\b(bot)?(\d{6})\d*:[a-zA-Z0-9_-]{10,}\b`)
 
 	// Generic long hex/base64 strings that look like secrets
 	// Match strings that are 32+ chars of alphanumeric/base64 chars
@@ -61,7 +63,7 @@ func Redact(s string) string {
 	})
 
 	// Bot tokens
-	s = botTokenPattern.ReplaceAllString(s, "$1***")
+	s = botTokenPattern.ReplaceAllString(s, "$1$2***")
 
 	// Generic secrets - only if they look like secrets (all one case, no obvious words)
 	s = secretPattern.ReplaceAllStringFunc(s, func(match string) string {

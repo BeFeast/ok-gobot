@@ -275,6 +275,14 @@ func (s *stubMissionScheduler) RemoveJob(int64) error                           
 func (s *stubMissionScheduler) ToggleJob(int64, bool) error                          { return nil }
 func (s *stubMissionScheduler) ListJobs() ([]storage.CronJob, error)                 { return s.jobs, nil }
 func (s *stubMissionScheduler) ListAllJobs() ([]storage.CronJob, error)              { return s.jobs, nil }
+func (s *stubMissionScheduler) GetCronRuns(int64, int) ([]storage.CronRun, error) {
+	return nil, nil
+}
+
+func (s *stubMissionScheduler) GetLatestCronRunsByJob() (map[int64]storage.CronRun, error) {
+	return nil, nil
+}
+
 func (s *stubMissionScheduler) GetNextRun(jobID int64) (time.Time, error) {
 	if err, ok := s.nextErr[jobID]; ok {
 		return time.Time{}, err

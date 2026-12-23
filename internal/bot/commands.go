@@ -119,6 +119,10 @@ func (b *Bot) registerExtraHandlers() {
 		return b.handleTGJobCancelCommand(c)
 	}))
 
+	b.api.Handle("/crons", b.guardUnauthorizedDM(false, func(c telebot.Context) error {
+		return b.handleCronsCommand(c)
+	}))
+
 	b.api.Handle("/active_memory", b.guardUnauthorizedDM(false, func(c telebot.Context) error {
 		return b.handleActiveMemoryCommand(c)
 	}))
@@ -214,6 +218,7 @@ func (b *Bot) handleCommandsCommand(c telebot.Context) error {
 		{"jobs", "List recent durable jobs"},
 		{"job", "Show job details"},
 		{"job_cancel", "Cancel a durable job (admin)"},
+		{"crons", "List scheduled jobs and delivery receipts"},
 		{"memory_curate", "Curate daily notes into auditable durable-memory drafts (admin)"},
 		{"skill_suggest", "Draft a skill from a successful job (admin)"},
 		{"activate", "Activate bot in group"},

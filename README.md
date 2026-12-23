@@ -234,6 +234,7 @@ Core commands are registered with BotFather for slash autocomplete. `/commands` 
 | `/jobs` | List recent durable jobs |
 | `/job <id>` | Show job details |
 | `/job_cancel <id>` | Cancel a durable job (admin) |
+| `/crons [id]` | List this chat's scheduled jobs with the last delivery receipt, or the recent runs of one job |
 | `/skill_suggest <job-id>` | Draft a skill from a successful job (admin) |
 | `/triage [status]` | Check Gmail now and send the digest (shown when `gmail_triage` is enabled) |
 | `/<skill_command> [request]` | Run an installed skill (one command per skill, e.g. `/media_request Dune 2024`); without a request the bot asks for it |

@@ -25,8 +25,7 @@ func TestEstopSkipsExecFire(t *testing.T) {
 			defer store.Close() //nolint:errcheck
 			sched := NewScheduler(store, nil)
 			sched.SetExecAllowedForChat(func(chatID int64) bool { return chatID == 42 })
-			reports := make(chan JobReport, 1)
-			sched.SetReportDeliverer(func(_ int64, report JobReport) { reports <- report })
+			reports := captureJobReport(sched)
 			if mode == "durable" {
 				sched.SetJobService(runtime.NewJobService(store))
 			}
@@ -88,8 +87,7 @@ func TestDurableFireRechecksEstopAfterScheduleGuard(t *testing.T) {
 		return fmt.Errorf("executor ran while estop was enabled")
 	})
 	sched.SetJobService(runtime.NewJobService(store))
-	reports := make(chan JobReport, 1)
-	sched.SetReportDeliverer(func(_ int64, report JobReport) { reports <- report })
+	reports := captureJobReport(sched)
 	if err := store.SetEmergencyStopEnabled(true); err != nil {
 		t.Fatal(err)
 	}

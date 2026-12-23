@@ -47,9 +47,26 @@ func fireRegisteredRole(t *testing.T, sched *Scheduler, manifest *role.Manifest,
 	fireScheduledJob(t, sched, jobs[0].ID)
 }
 
+// captureJobReport emits each report only after its delivery receipt is stored,
+// so a test that has the report can read the receipt or close the store.
 func captureJobReport(sched *Scheduler) <-chan JobReport {
+	return captureJobReportWithResult(sched, nil)
+}
+
+func captureJobReportWithResult(sched *Scheduler, deliveryErr error) <-chan JobReport {
+	delivered := make(chan JobReport, 1)
 	reports := make(chan JobReport, 1)
-	sched.SetReportDeliverer(func(_ int64, report JobReport) { reports <- report })
+	sched.SetReportDeliverer(func(_ int64, report JobReport) error {
+		delivered <- report
+		return deliveryErr
+	})
+	sched.receiptRecorded = func() {
+		select {
+		case report := <-delivered:
+			reports <- report
+		default:
+		}
+	}
 	return reports
 }
 
@@ -234,8 +251,9 @@ func TestSchedulerLegacyFallback(t *testing.T) {
 	sched := NewScheduler(store, nil)
 	sched.SetExecAllowedForChat(func(int64) bool { return true })
 	// No JobService set — should use legacy path
-	sched.SetNotifier(func(_ int64, message string) {
+	sched.SetNotifier(func(_ int64, message string) error {
 		notified <- message
+		return nil
 	})
 
 	cronID, err := sched.AddExecJob(cronTestSchedule, "echo legacy-path", 42, int(cronTestWait.Seconds()))
