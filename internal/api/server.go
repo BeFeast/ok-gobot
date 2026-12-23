@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"time"
 
+	"ok-gobot/internal/agent"
 	artifactview "ok-gobot/internal/artifacts"
 	"ok-gobot/internal/bot"
 	"ok-gobot/internal/config"
@@ -39,9 +40,11 @@ type APIServer struct {
 	bot     *bot.Bot
 	data    DataProvider
 	hygiene HygieneProvider
-	server  *http.Server
-	uptime  time.Time
-	roots   []string
+	// profiles overrides the bot's profile switcher.
+	profiles *agent.ProfileSwitcher
+	server   *http.Server
+	uptime   time.Time
+	roots    []string
 }
 
 // NewAPIServer creates a new API server instance
@@ -61,6 +64,19 @@ func (s *APIServer) SetDataProvider(dp DataProvider) {
 // SetHygieneProvider attaches the read-only stale-state report provider.
 func (s *APIServer) SetHygieneProvider(provider HygieneProvider) {
 	s.hygiene = provider
+}
+
+// SetProfileSwitcher attaches the profile switcher used by the profile
+// endpoints. Without one they use the bot's.
+func (s *APIServer) SetProfileSwitcher(switcher *agent.ProfileSwitcher) {
+	s.profiles = switcher
+}
+
+func (s *APIServer) profileSwitcher() *agent.ProfileSwitcher {
+	if s.profiles != nil || s.bot == nil {
+		return s.profiles
+	}
+	return s.bot.ProfileSwitcher()
 }
 
 // SetArtifactRoots configures local roots that artifact file previews may read from.
@@ -91,6 +107,8 @@ func (s *APIServer) Start(ctx context.Context) error {
 
 	// Mission control routes
 	mux.HandleFunc("/api/mission/roles", s.handleMissionRoles)
+	mux.HandleFunc("/api/mission/profiles", s.handleMissionProfiles)
+	mux.HandleFunc("/api/mission/profiles/select", s.handleMissionProfileSelect)
 	mux.HandleFunc("/api/mission/schedules", s.handleMissionSchedules)
 	mux.HandleFunc("/api/mission/runs", s.handleMissionRuns)
 	mux.HandleFunc("/api/mission/stats", s.handleMissionStats)

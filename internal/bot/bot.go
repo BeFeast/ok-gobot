@@ -400,7 +400,7 @@ func (b *Bot) builtinCommands() []telebot.Command {
 		{Text: "qmd", Description: "Show QMD sidecar status"},
 		{Text: "tools", Description: "List available tools"},
 		{Text: "model", Description: "Show or set AI model"},
-		{Text: "agent", Description: "Manage agents (list/switch)"},
+		{Text: "agent", Description: "Show and switch agent profiles"},
 		{Text: "usage", Description: "Usage footer control"},
 		{Text: "context", Description: "Explain how context is built"},
 		{Text: "compact", Description: "Compact session context"},
@@ -493,6 +493,7 @@ func (b *Bot) Start(ctx context.Context) error {
 	b.registerTesseraHandlers(ctx)
 	b.registerGmailTriageHandlers()
 	b.registerT3PagerHandlers()
+	b.registerAgentHandlers()
 
 	// Register media handlers (photo, voice, sticker, document)
 	b.registerMediaHandlers(ctx)
@@ -531,7 +532,7 @@ func (b *Bot) Start(ctx context.Context) error {
 /qmd - Show QMD sidecar status
 /tools - List available tools
 /model - Manage AI model (list/set/clear)
-/agent - Manage agents (list/switch)
+/agent - Show and switch agent profiles
 /steer <text> - Add steering input to active work
 /auth - Authorization management (admin only)
 /pair <code> - Pair with bot using pairing code
@@ -1055,6 +1056,15 @@ func (b *Bot) GetStore() *storage.Store { return b.store }
 
 // GetAgentRegistry returns the agent registry.
 func (b *Bot) GetAgentRegistry() *agent.AgentRegistry { return b.agentRegistry }
+
+// ProfileSwitcher returns the shared profile switcher, or nil when the bot has
+// no agent registry or store.
+func (b *Bot) ProfileSwitcher() *agent.ProfileSwitcher {
+	if b.agentRegistry == nil || b.store == nil {
+		return nil
+	}
+	return &agent.ProfileSwitcher{Registry: b.agentRegistry, Store: b.store}
+}
 
 // GetScheduler returns the cron scheduler.
 func (b *Bot) GetScheduler() tools.CronScheduler { return b.scheduler }

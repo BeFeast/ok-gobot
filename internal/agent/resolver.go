@@ -173,6 +173,7 @@ func (r *RunResolver) resolve(ctx context.Context, chatID int64, overrides *RunO
 
 	ta := NewToolCallingAgent(aiClient, toolReg, profile.Personality)
 	ta.SetModel(model)
+	ta.SetRoleSummary(profile.RoleSummary)
 	ta.SetModelAliases(aliases)
 	if memoryPolicy != nil {
 		ta.SetMemoryRecallPolicy(memoryPolicy)
@@ -323,13 +324,13 @@ func (r *RunResolver) resolveModel(chatID int64, profile *AgentProfile, override
 }
 
 // interactionLaneModel returns the alias-resolved fast-lane model, or ""
-// when the lane is unset or the profile carries its own specialized model.
+// when the lane is unset or the profile owns its settings (laneAppliesTo).
 func (r *RunResolver) interactionLaneModel(profile *AgentProfile) string {
 	lane := strings.TrimSpace(r.AIConfig.InteractionModel)
 	if lane == "" {
 		return ""
 	}
-	if profile != nil && profile.Model != "" && profile.Model != r.AIConfig.Model {
+	if !r.laneAppliesTo(profile) {
 		return ""
 	}
 	aliases := r.AIConfig.ModelAliases
@@ -343,9 +344,13 @@ func (r *RunResolver) interactionLaneModel(profile *AgentProfile) string {
 }
 
 // laneAppliesTo reports whether the interaction fast lane may touch this
-// profile at all (profiles with a specialized model own their settings).
+// profile at all (profiles with a specialized model or their own think level
+// own their settings).
 func (r *RunResolver) laneAppliesTo(profile *AgentProfile) bool {
-	return profile == nil || profile.Model == "" || profile.Model == r.AIConfig.Model
+	if profile == nil {
+		return true
+	}
+	return profile.Think == "" && (profile.Model == "" || profile.Model == r.AIConfig.Model)
 }
 
 func (r *RunResolver) resolveThinkLevel(chatID int64, profile *AgentProfile, overrides *RunOverrides) string {
@@ -373,6 +378,10 @@ func (r *RunResolver) resolveThinkLevel(chatID int64, profile *AgentProfile, ove
 		if lane := strings.TrimSpace(r.AIConfig.InteractionThinking); lane != "" {
 			return lane
 		}
+	}
+
+	if profile != nil && profile.Think != "" {
+		return profile.Think
 	}
 
 	return r.AIConfig.DefaultThinking

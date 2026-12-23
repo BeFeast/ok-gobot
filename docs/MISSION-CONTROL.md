@@ -10,7 +10,7 @@ The goal is not a full dashboard product. It is the minimum monitoring surface a
 
 The Mission Control API exists on the authenticated HTTP API server. The local web UI provides a read-only jobs/workers view over the loopback control server.
 
-All ten endpoints in the table below were verified present in `internal/api` at the time of this update. The dashboard page is still the gap: everything here is an API and a read-only jobs/workers view, not the single-view surface described under Planned.
+The endpoints in the table below are served by `internal/api`; the profile endpoints were added in December 2026. The dashboard page is still the gap: everything here is an API and a read-only jobs/workers view, not the single-view surface described under Planned.
 
 ### API Endpoints
 
@@ -25,6 +25,8 @@ api:
 | Endpoint | Method | Description |
 |----------|--------|-------------|
 | `/api/mission/roles` | GET | Registered agent profiles with metadata (name, display name, model, tools) |
+| `/api/mission/profiles` | GET | Configured and built-in profiles: description, model, think level, tools, active and blessed flags. `chat_id` marks that chat's active profile |
+| `/api/mission/profiles/select` | POST | Switch a chat to a profile (`chat_id`, `profile`) |
 | `/api/mission/schedules` | GET | Scheduled jobs with cron expression, next run time, timeout |
 | `/api/mission/runs` | GET | Recent job runs with status, summary, errors, attempt count, and preflight refusal reasons |
 | `/api/mission/stats` | GET | Daily and total statistics (tokens, messages, sessions) |
@@ -62,7 +64,7 @@ Run query parameters: `limit` (1-200), `status` (filter by run status). Stats qu
 
 ## Architecture
 
-Mission Control is a read-only API layer over existing runtime data. It does not introduce a separate data store or orchestration system.
+Mission Control is an API layer over existing runtime data. It is read-only except for profile selection. It does not introduce a separate data store or orchestration system.
 
 ```
 ┌─────────────┐    ┌─────────────┐    ┌─────────────┐

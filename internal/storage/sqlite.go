@@ -1464,6 +1464,22 @@ func (s *Store) SetVerbose(chatID int64, verbose bool) error {
 	return err
 }
 
+// SwitchActiveAgent sets the active agent for a chat session and, when
+// resetThink is true, clears the session's think level in the same write.
+func (s *Store) SwitchActiveAgent(chatID int64, agentName string, resetThink bool) error {
+	_, err := s.db.Exec(`
+		INSERT INTO sessions (chat_id, state, active_agent, queue_mode) VALUES (?, '', ?, ?)
+		ON CONFLICT(chat_id) DO UPDATE SET
+			active_agent = excluded.active_agent,
+			think_level = CASE WHEN ? THEN '' ELSE think_level END
+	`, chatID, agentName, defaultQueueMode, resetThink)
+	if err != nil {
+		return err
+	}
+	_, err = s.syncSessionV2ByChatID(chatID)
+	return err
+}
+
 // SetActiveAgent sets the active agent for a chat session
 func (s *Store) SetActiveAgent(chatID int64, agentName string) error {
 	// Ensure session exists first

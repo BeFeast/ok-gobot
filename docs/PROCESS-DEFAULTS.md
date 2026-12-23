@@ -46,6 +46,8 @@ All configurable options with modes/enums as of the canonical config in
 | `session.dm_scope` | `main` | main, per_user | Single shared session matches single-operator use case |
 | `groups.default_mode` | `standby` | active, standby | Bot should not speak in groups unless explicitly activated |
 | `tts.provider` | `openai` | openai, edge | Higher voice quality out of the box |
+| Agent profile | `default` | default, strategist, coder, free-local-researcher, configured agents | Existing chats keep their behavior; the built-in profiles apply only after a switch and never exceed the default agent's tools |
+| Built-in profile think level | strategist `high`, coder `medium`, free-local-researcher `low` | off, low, medium, high, adaptive | Matches the reasoning depth each role needs; `/think` overrides it per chat |
 | `log_level` | `info` | debug, info, warn, error | Standard observability level |
 | Queue mode | `interrupt` | collect, steer, interrupt | Most responsive UX — new message cancels stale run (fixed from original `collect` default) |
 | estop | off (all tools enabled) | on, off | Operator starts with full capability; kill-switch is opt-in |

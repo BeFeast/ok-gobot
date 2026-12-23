@@ -52,7 +52,8 @@ func (s *APIServer) handleMissionRoles(w http.ResponseWriter, r *http.Request) {
 			entry.DisplayName = profile.Personality.GetName()
 			entry.Emoji = profile.Personality.GetEmoji()
 		}
-		if entry.DisplayName == "" {
+		if entry.DisplayName == "" || profile.Blessed {
+			// Presets share the default agent's personality.
 			entry.DisplayName = name
 		}
 		roles = append(roles, entry)

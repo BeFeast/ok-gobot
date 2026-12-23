@@ -226,27 +226,6 @@ func (a *App) Start(ctx context.Context) error {
 	log.Printf("🦞 Personality loaded: %s %s", personality.GetName(), personality.GetEmoji())
 	a.startBootstrapWatcher("default", personality)
 
-	// Initialize agent registry
-	var agentRegistry *agent.AgentRegistry
-	if len(a.config.Agents) > 0 {
-		log.Printf("🤖 Initializing agent registry with %d agents...", len(a.config.Agents))
-		agentRegistry, err = agent.NewAgentRegistryWithOptions(a.config.Agents, a.config.AI.Model, soulPath, loaderOptions)
-		if err != nil {
-			return fmt.Errorf("failed to initialize agent registry: %w", err)
-		}
-		log.Printf("✅ Agent registry initialized with agents: %v", agentRegistry.List())
-		for _, name := range agentRegistry.List() {
-			profile := agentRegistry.Get(name)
-			if profile == nil || profile.Personality == nil {
-				continue
-			}
-			profile.Personality.SetScoreProvider(a.store)
-			a.startBootstrapWatcher(name, profile.Personality)
-		}
-	} else {
-		log.Println("🤖 No agents configured, using single default personality")
-	}
-
 	// Initialize memory system
 	a.memory = agent.NewMemory(soulPath)
 	a.memoryStatus = memory.NewStatusReporter(nil, memory.StatusOptions{
@@ -502,6 +481,33 @@ func (a *App) Start(ctx context.Context) error {
 	}
 
 	a.startMemoryMCP(ctx)
+
+	// Initialize agent registry. Without configured agents every profile uses
+	// the model selected by the startup preflight, like the single default agent.
+	registryModel := a.config.AI.Model
+	if len(a.config.Agents) == 0 {
+		registryModel = activeAIModel
+	}
+	agentRegistry, err := agent.NewProfileRegistry(agent.RegistryOptions{
+		Agents:             a.config.Agents,
+		Model:              registryModel,
+		SoulPath:           soulPath,
+		Loader:             loaderOptions,
+		DefaultPersonality: a.personality,
+		BlessedProfiles:    true,
+	})
+	if err != nil {
+		return fmt.Errorf("failed to initialize agent registry: %w", err)
+	}
+	log.Printf("✅ Agent registry initialized with agents: %v", agentRegistry.List())
+	for _, name := range agentRegistry.List() {
+		profile := agentRegistry.Get(name)
+		if profile == nil || profile.Personality == nil {
+			continue
+		}
+		profile.Personality.SetScoreProvider(a.store)
+		a.startBootstrapWatcher(name, profile.Personality)
+	}
 
 	// Initialize bot
 	aiCfg := bot.AIConfig{

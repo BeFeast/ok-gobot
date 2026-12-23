@@ -325,6 +325,48 @@ List registered agent roles/profiles.
 
 **Requires authentication**
 
+### GET /api/mission/profiles
+
+List configured and built-in agent profiles.
+
+**Requires authentication**
+
+**Query parameters:**
+- `chat_id` (optional): mark this chat's active profile; without it `active` marks the default profile
+
+**Response:** an array of
+```json
+{
+  "name": "strategist",
+  "description": "High-reasoning strategy and planning",
+  "role_summary": "You are working as a strategist. ...",
+  "model": "moonshotai/kimi-k2.5",
+  "think": "high",
+  "allowed_tools": ["file", "grep", "search"],
+  "toolset_summary": "file, grep, search; no shell; files read-only",
+  "active": false,
+  "blessed": true
+}
+```
+
+An empty `think` means the global default. `model` and `think` are the profile's own values; a chat's `/model` and `/think` overrides win over them.
+
+### POST /api/mission/profiles/select
+
+Switch a chat to a profile. The next run in that chat uses it.
+
+**Requires authentication**
+
+**Request:**
+```json
+{
+  "chat_id": 123456789,
+  "profile": "coder"
+}
+```
+
+**Response:** `success`, `chat_id` and the selected `profile` in the format above. Returns 404 for an unknown profile.
+
 ### GET /api/mission/schedules
 
 List cron schedules with next-run times.

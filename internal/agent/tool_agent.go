@@ -53,6 +53,7 @@ type ToolCallingAgent struct {
 	aiClient       ai.Client
 	tools          *tools.Registry
 	personality    *Personality
+	roleSummary    string // role instructions of the active profile
 	modelAliases   map[string]string
 	ThinkLevel     string      // "off", "low", "medium", "high" — controls extended thinking
 	PromptMode     string      // "full", "minimal", "none" — controls system prompt verbosity
@@ -137,6 +138,11 @@ func NewToolCallingAgent(aiClient ai.Client, toolRegistry *tools.Registry, perso
 // SetThinkLevel sets the thinking/reasoning level for the agent
 func (a *ToolCallingAgent) SetThinkLevel(level string) {
 	a.ThinkLevel = level
+}
+
+// SetRoleSummary adds the active profile's role instructions to the system prompt.
+func (a *ToolCallingAgent) SetRoleSummary(summary string) {
+	a.roleSummary = summary
 }
 
 // SetPromptMode sets the prompt verbosity mode ("full", "minimal", "none")
@@ -956,6 +962,7 @@ func (a *ToolCallingAgent) buildSystemPrompt() string {
 	prompt := bootstrap.BuildPrompt(a.personality.Loader(), a.tools, bootstrap.PromptOptions{
 		Mode:                   a.PromptMode,
 		ThinkLevel:             a.ThinkLevel,
+		RoleSummary:            a.roleSummary,
 		MemoryMode:             a.MemoryMode,
 		ModelAliases:           a.modelAliases,
 		MemorySourceAllowed:    allowMemory,

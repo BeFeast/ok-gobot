@@ -110,6 +110,8 @@ The active Mission Control endpoints are registered by the HTTP API server when
 `api.enabled` is true. They expose operational data for monitoring and dashboards:
 
 - `GET /api/mission/roles` -- registered agent profiles with metadata
+- `GET /api/mission/profiles` -- configured and built-in profiles with the active flag (HTTP API only)
+- `POST /api/mission/profiles/select` -- switch a chat's active profile (HTTP API only)
 - `GET /api/mission/schedules` -- scheduled jobs with next run time
 - `GET /api/mission/runs` -- recent job runs with status and summary
 - `GET /api/mission/stats` -- daily token/message/session statistics

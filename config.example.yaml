@@ -273,7 +273,12 @@ memory:
 
 # Multi-Agent Configuration (optional)
 # Configure multiple agents with different personalities, models, and tool restrictions
-# If empty/missing, the bot uses a single default agent with personality from soul_path
+# If empty/missing, the default agent uses the personality from soul_path
+# The built-in profiles strategist, coder and free-local-researcher are always
+# available; an entry with the same name replaces one. Without soul_path the
+# entry only overrides the fields it sets, e.g. the model:
+#   - name: "free-local-researcher"
+#     model: "qwen3:8b"
 agents: []
 # Example multi-agent configuration:
 # agents:
@@ -302,7 +307,7 @@ agents: []
 #       - "readability"
 #
 # Available commands with multi-agent mode:
-#   /agent - Show current agent
+#   /agent - Show agents with one-tap switch buttons
 #   /agent list - List all available agents
 #   /agent <name> - Switch to specified agent
 

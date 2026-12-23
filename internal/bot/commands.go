@@ -612,6 +612,9 @@ func (b *Bot) handleThinkCommand(c telebot.Context) error {
 		level, _ := b.store.GetSessionOption(chatID, "think_level")
 		if level == "" {
 			level = "(default)"
+			if profileLevel := b.profileThinkLevel(chatID); profileLevel != "" {
+				level = profileLevel + " (profile)"
+			}
 		}
 		return c.Send(fmt.Sprintf("🧠 Think level: `%s`\n\nOptions: `/think off` | `/think low` | `/think medium` | `/think high` | `/think adaptive`", level),
 			&telebot.SendOptions{ParseMode: telebot.ModeMarkdown})

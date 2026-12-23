@@ -12,16 +12,35 @@ import (
 // AgentProfile holds an agent's configuration and personality
 type AgentProfile struct {
 	Name         string
+	Description  string // one line for profile pickers
+	RoleSummary  string // role instructions added to the system prompt; empty = none
 	Personality  *Personality
 	Model        string
+	Think        string // default thinking level; empty = global default, /think overrides it
 	AllowedTools []string
 	Policy       *tools.CapabilityPolicy // nil = fully permissive (backward compatible)
+	Blessed      bool                    // built-in preset, possibly with configured overrides
 }
 
 // AgentRegistry manages multiple agent profiles
 type AgentRegistry struct {
 	agents       map[string]*AgentProfile
+	order        []string // registration order, for stable listings
 	defaultAgent string
+	globalModel  string
+}
+
+// RegistryOptions configures NewProfileRegistry.
+type RegistryOptions struct {
+	Agents   []config.AgentConfig
+	Model    string // model for profiles that do not set one
+	SoulPath string // personality directory of the implicit default agent
+	Loader   bootstrap.LoaderOptions
+	// DefaultPersonality, when set, is used by the implicit default agent
+	// instead of loading SoulPath again.
+	DefaultPersonality *Personality
+	// BlessedProfiles adds the built-in presets next to the configured agents.
+	BlessedProfiles bool
 }
 
 // NewAgentRegistry creates a new agent registry from configuration
@@ -32,41 +51,42 @@ func NewAgentRegistry(configs []config.AgentConfig, globalModel string, globalSo
 // NewAgentRegistryWithOptions creates an agent registry with explicit bootstrap
 // loader options, including trusted workspace skill compatibility.
 func NewAgentRegistryWithOptions(configs []config.AgentConfig, globalModel string, globalSoulPath string, loaderOptions bootstrap.LoaderOptions) (*AgentRegistry, error) {
+	return NewProfileRegistry(RegistryOptions{
+		Agents:   configs,
+		Model:    globalModel,
+		SoulPath: globalSoulPath,
+		Loader:   loaderOptions,
+	})
+}
+
+// NewProfileRegistry creates an agent registry from the configured agents,
+// an implicit default agent when none is fully configured, and optionally the
+// blessed profiles.
+func NewProfileRegistry(opts RegistryOptions) (*AgentRegistry, error) {
 	registry := &AgentRegistry{
 		agents:       make(map[string]*AgentProfile),
 		defaultAgent: "default",
-	}
-
-	// If no agents configured, create a default agent
-	if len(configs) == 0 {
-		log.Println("🤖 No agents configured, creating default agent")
-		personality, err := NewPersonalityWithOptions(globalSoulPath, loaderOptions)
-		if err != nil {
-			log.Printf("⚠️ Failed to load default personality: %v", err)
-			personality = &Personality{}
-		}
-
-		registry.agents["default"] = &AgentProfile{
-			Name:         "default",
-			Personality:  personality,
-			Model:        globalModel,
-			AllowedTools: []string{}, // Empty = all tools allowed
-		}
-		return registry, nil
+		globalModel:  opts.Model,
 	}
 
 	// Load each configured agent
-	for _, cfg := range configs {
+	var presetOverrides []config.AgentConfig
+	for _, cfg := range opts.Agents {
 		if cfg.Name == "" {
 			return nil, fmt.Errorf("agent name cannot be empty")
 		}
 
 		if cfg.SoulPath == "" {
+			if blessedProfile(cfg.Name) != nil {
+				// Registered below: it inherits from the default agent.
+				presetOverrides = append(presetOverrides, cfg)
+				continue
+			}
 			return nil, fmt.Errorf("agent %s: soul_path cannot be empty", cfg.Name)
 		}
 
 		log.Printf("🤖 Loading agent '%s' from %s...", cfg.Name, cfg.SoulPath)
-		personality, err := NewPersonalityWithOptions(cfg.SoulPath, loaderOptions)
+		personality, err := NewPersonalityWithOptions(cfg.SoulPath, opts.Loader)
 		if err != nil {
 			log.Printf("⚠️ Failed to load personality for agent '%s': %v", cfg.Name, err)
 			personality = &Personality{}
@@ -75,26 +95,59 @@ func NewAgentRegistryWithOptions(configs []config.AgentConfig, globalModel strin
 		// Use global model if agent doesn't specify one
 		model := cfg.Model
 		if model == "" {
-			model = globalModel
+			model = opts.Model
 		}
 
-		registry.agents[cfg.Name] = &AgentProfile{
+		registry.add(&AgentProfile{
 			Name:         cfg.Name,
 			Personality:  personality,
 			Model:        model,
 			AllowedTools: cfg.AllowedTools,
 			Policy:       resolveCapabilityPolicy(cfg.Capabilities),
-		}
+		})
 
 		log.Printf("✅ Agent '%s' loaded (model: %s)", cfg.Name, model)
 	}
 
-	// Set first agent as default if "default" doesn't exist
-	if _, ok := registry.agents["default"]; !ok && len(configs) > 0 {
-		registry.defaultAgent = configs[0].Name
+	if len(registry.order) == 0 {
+		// No fully configured agent: create the implicit default
+		log.Println("🤖 No agents configured, creating default agent")
+		personality := opts.DefaultPersonality
+		if personality == nil {
+			var err error
+			personality, err = NewPersonalityWithOptions(opts.SoulPath, opts.Loader)
+			if err != nil {
+				log.Printf("⚠️ Failed to load default personality: %v", err)
+				personality = &Personality{}
+			}
+		}
+		registry.add(&AgentProfile{
+			Name:         "default",
+			Personality:  personality,
+			Model:        opts.Model,
+			AllowedTools: []string{}, // Empty = all tools allowed
+		})
+	} else if registry.Get("default") == nil {
+		// Set first agent as default if "default" doesn't exist
+		registry.defaultAgent = registry.order[0]
+	}
+
+	for _, cfg := range presetOverrides {
+		registry.registerPresetOverride(cfg)
+	}
+	if opts.BlessedProfiles {
+		registry.RegisterBlessedProfiles()
 	}
 
 	return registry, nil
+}
+
+// add registers a profile, replacing an earlier one of the same name.
+func (r *AgentRegistry) add(profile *AgentProfile) {
+	if _, exists := r.agents[profile.Name]; !exists {
+		r.order = append(r.order, profile.Name)
+	}
+	r.agents[profile.Name] = profile
 }
 
 // Get returns an agent profile by name
@@ -105,13 +158,9 @@ func (r *AgentRegistry) Get(name string) *AgentProfile {
 	return nil
 }
 
-// List returns all agent names
+// List returns all agent names in registration order
 func (r *AgentRegistry) List() []string {
-	names := make([]string, 0, len(r.agents))
-	for name := range r.agents {
-		names = append(names, name)
-	}
-	return names
+	return append([]string{}, r.order...)
 }
 
 // Default returns the default agent profile

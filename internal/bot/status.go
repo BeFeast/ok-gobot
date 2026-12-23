@@ -150,6 +150,8 @@ func (b *Bot) buildStatusStringForScope(chatID, userID int64, chatType string) s
 	if chatID >= 0 {
 		if v, _ := b.store.GetSessionOption(chatID, "think_level"); v != "" {
 			thinkLevel = v
+		} else if v := b.profileThinkLevel(chatID); v != "" {
+			thinkLevel = v + " (profile)"
 		}
 		if v, _ := b.store.GetSessionOption(chatID, "queue_mode"); v != "" {
 			queueMode = v

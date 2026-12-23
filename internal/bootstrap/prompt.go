@@ -13,6 +13,7 @@ import (
 type PromptOptions struct {
 	Mode                   string
 	ThinkLevel             string
+	RoleSummary            string // role instructions of the active agent profile
 	MemoryMode             string // "eager" (default), "retrieval_first", or "startup_recent"
 	ModelAliases           map[string]string
 	Now                    func() time.Time
@@ -54,6 +55,12 @@ func BuildPrompt(loader *Loader, registry *tools.Registry, opts PromptOptions) s
 			prompt.WriteString(skillsSummary)
 			prompt.WriteString("\n")
 		}
+	}
+
+	if opts.RoleSummary != "" && mode != "none" {
+		prompt.WriteString("\n## Active Profile\n\n")
+		prompt.WriteString(opts.RoleSummary)
+		prompt.WriteString("\n")
 	}
 
 	prompt.WriteString("\nYou have access to the following tools:\n\n")

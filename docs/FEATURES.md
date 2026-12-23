@@ -68,7 +68,25 @@ Each chat can use a different model. The `/model` command sets, clears, or lists
 **Files:** `internal/bot/bot.go`, `internal/storage/sqlite.go`
 
 ### Multi-Agent System
-Multiple agent profiles can have separate personality files, models, and tool restrictions. A single default agent is used if no profiles are configured. Telegram profile switching is not shipped: `/agent` appears in the menu and help, but no handler is registered.
+Multiple agent profiles can have separate personality files, models, and tool restrictions. The default agent keeps its full toolset and the global model when no profiles are configured.
+
+**Built-in profiles** are available next to the configured ones:
+
+| Profile | Think | Tools | Use |
+|---|---|---|---|
+| `strategist` | `high` | Read-only files, web, memory and session search, `deep_think`; no shell | Strategy and planning |
+| `coder` | `medium` | Files, patch, grep, web, memory, host commands (operator's private chat only) | Engineering |
+| `free-local-researcher` | `low` | Read-only files, web, memory; no shell | Research on free or local models |
+
+They share the default agent's personality and use `ai.model`. Their tools and capabilities never exceed the default agent's. `/agent` shows all profiles with one-tap buttons; `/agent <name>` and `POST /api/mission/profiles/select` switch too. Switching to a profile with its own think level clears the chat's `/think` override; `/think` and `/model` set afterwards win over the profile.
+
+An `agents` entry with the same name replaces a built-in profile. Without `soul_path` the entry only overrides the fields it sets (`model`, `allowed_tools`, `capabilities`) and inherits the rest. All models go to the configured `ai.provider`, so running `free-local-researcher` on a local model needs an endpoint that serves it:
+```yaml
+agents:
+  - name: "free-local-researcher"
+    model: "qwen3:8b"
+```
+If a model rejects a reasoning effort, send `/think off` in that chat.
 
 **Config:**
 ```yaml
@@ -84,7 +102,7 @@ agents:
       network: false
       file_write_scope: "full"
 ```
-**Files:** `internal/agent/registry.go`, `internal/bot/agent_command.go`, `internal/bot/agent_handler.go`
+**Files:** `internal/agent/registry.go`, `internal/agent/profiles.go`, `internal/bot/agent_command.go`, `internal/api/profiles.go`
 
 ### Streaming Responses
 SSE streaming with rate-limited Telegram message editing (1 edit/second). Automatic fallback to non-streaming on failure.
@@ -364,6 +382,8 @@ See [API.md](API.md) for full reference.
 ### Mission Control API
 Monitoring endpoints for the operator dashboard, served by the authenticated HTTP API when `api.enabled` is true:
 - `GET /api/mission/roles` -- list registered agent profiles with metadata
+- `GET /api/mission/profiles` -- list configured and built-in profiles, with the active one marked
+- `POST /api/mission/profiles/select` -- switch a chat to a profile
 - `GET /api/mission/schedules` -- list scheduled jobs with next run time
 - `GET /api/mission/runs` -- recent job runs with status and summary
 - `GET /api/mission/stats` -- daily token/message/session statistics
