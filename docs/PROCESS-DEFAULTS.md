@@ -48,6 +48,7 @@ All configurable options with modes/enums as of the canonical config in
 | `tts.provider` | `openai` | openai, edge | Higher voice quality out of the box |
 | `log_level` | `info` | debug, info, warn, error | Standard observability level |
 | Queue mode | `interrupt` | collect, steer, interrupt | Most responsive UX — new message cancels stale run (fixed from original `collect` default) |
+| Session context budget (`/sessions budget`) | `default` (0: the model's context window) | default, 1–10000000 tokens | Keeps the existing trimming until a user sets a budget |
 | estop | off (all tools enabled) | on, off | Operator starts with full capability; kill-switch is opt-in |
 | `security.confirm_after_untrusted` | `true` | true, false | Untrusted content cannot trigger host actions without operator confirmation by default |
 | `control.enabled` | `false` | true, false | Security: no network listener unless operator enables it |

@@ -21,7 +21,7 @@ import (
 var builtinCommandOrder = []string{
 	"help", "commands", "status", "whoami", "new", "note", "clear", "stop", "abort",
 	"memory", "memory_status", "video_summary", "youtube_karaoke", "memory_curate", "qmd",
-	"tools", "model", "agent", "usage", "context", "compact", "think", "verbose",
+	"tools", "model", "agent", "usage", "context", "sessions", "compact", "think", "verbose",
 	"active_memory", "queue", "steer", "tts", "estop", "task", "btw", "activate",
 	"standby", "pair", "auth", "reload", "restart",
 }

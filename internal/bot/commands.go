@@ -51,6 +51,10 @@ func (b *Bot) registerExtraHandlers() {
 		return b.handleContextCommand(c)
 	}))
 
+	b.api.Handle("/sessions", b.guardUnauthorizedDM(false, func(c telebot.Context) error {
+		return b.handleSessionsCommand(c)
+	}))
+
 	b.api.Handle("/compact", b.guardUnauthorizedDM(false, func(c telebot.Context) error {
 		return b.handleCompactCommand(c)
 	}))
@@ -198,6 +202,7 @@ func (b *Bot) handleCommandsCommand(c telebot.Context) error {
 		{"agent", "Manage agents"},
 		{"usage", "Usage footer control (off/tokens/full)"},
 		{"context", "Explain how context is built"},
+		{"sessions", "List, pin, rename and budget sessions"},
 		{"compact", "Compact session context"},
 		{"think", "Set thinking level (off/low/medium/high/adaptive)"},
 		{"verbose", "Toggle verbose mode (on/off)"},
@@ -368,19 +373,31 @@ func (b *Bot) handleContextCommand(c telebot.Context) error {
 	sb.WriteString("• Memory recall: scoped by user/chat/session policy\n")
 
 	// Session info
-	sb.WriteString(fmt.Sprintf("\n*Session:*\n"))
+	sessionKey := sessionKeyForChat(c.Chat())
+	meta, err := b.store.GetSessionMeta(string(sessionKey))
+	if err != nil {
+		log.Printf("Failed to load session metadata: %v", err)
+	}
+	sb.WriteString("\n*Session:*\n")
+	sb.WriteString(formatContextSessionMeta(meta))
 	sb.WriteString(fmt.Sprintf("• Messages: %d\n", usage.MessageCount))
 	sb.WriteString(fmt.Sprintf("• Compactions: %d\n", usage.CompactionCount))
 
 	// Token budget
-	contextLimit := agent.ModelLimits(b.aiConfig.Model)
-	sb.WriteString(fmt.Sprintf("\n*Token Budget:*\n"))
+	modelLimit := agent.ModelLimits(b.getEffectiveModel(chatID))
+	contextLimit, budget := b.chatContextLimit(sessionKey, chatID)
+	sb.WriteString("\n*Token Budget:*\n")
 	if usage.TotalTokens > 0 {
 		pct := float64(usage.TotalTokens) / float64(contextLimit) * 100
 		sb.WriteString(fmt.Sprintf("• Used: %s / %s (%.0f%%)\n",
 			formatTokenCount(usage.TotalTokens), formatTokenCount(contextLimit), pct))
 	} else {
 		sb.WriteString(fmt.Sprintf("• Context limit: %s\n", formatTokenCount(contextLimit)))
+	}
+	if budget > 0 {
+		sb.WriteString(fmt.Sprintf("• Budget: %s (session override, model default %s)\n", formatTokenCount(budget), formatTokenCount(modelLimit)))
+	} else {
+		sb.WriteString(fmt.Sprintf("• Budget: %s (model default)\n", formatTokenCount(modelLimit)))
 	}
 
 	return c.Send(sb.String(), &telebot.SendOptions{ParseMode: telebot.ModeMarkdown})

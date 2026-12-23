@@ -30,22 +30,22 @@ type historyBranch struct {
 // When compaction summaries exist it searches both summaries and raw transcript
 // together, then expands only the best-matching branch instead of replaying
 // the full history. Falls back to simple token-budget trimming otherwise.
-func buildRunHistory(history []ai.ChatMessage, userMessage string, model string) []ai.ChatMessage {
+func buildRunHistory(history []ai.ChatMessage, userMessage string, contextLimit int) []ai.ChatMessage {
 	if len(history) == 0 {
 		return nil
 	}
 
 	if !hasCompactions(history) {
-		return trimHistoryToTokenBudget(history, model)
+		return trimHistoryToTokenBudget(history, contextLimit)
 	}
 
-	expanded := buildSearchExpandedHistory(history, userMessage, model)
+	expanded := buildSearchExpandedHistory(history, userMessage, contextLimit)
 	if expanded != nil {
 		return expanded
 	}
 
 	// Fallback: nothing scored well, use simple trim.
-	return trimHistoryToTokenBudget(history, model)
+	return trimHistoryToTokenBudget(history, contextLimit)
 }
 
 // hasCompactions returns true if any message in history is a compaction summary.
@@ -71,7 +71,7 @@ func isCompactionSummary(msg *ai.ChatMessage) bool {
 //  3. The tail of the most recent branch (to keep recency)
 //
 // The result is trimmed to the token budget before being returned.
-func buildSearchExpandedHistory(history []ai.ChatMessage, userMessage string, model string) []ai.ChatMessage {
+func buildSearchExpandedHistory(history []ai.ChatMessage, userMessage string, contextLimit int) []ai.ChatMessage {
 	branches := splitHistoryBranches(history)
 	if len(branches) == 0 {
 		return nil
@@ -164,7 +164,7 @@ func buildSearchExpandedHistory(history []ai.ChatMessage, userMessage string, mo
 	}
 
 	result = collapseConsecutiveSameRole(result)
-	return trimHistoryToTokenBudget(result, model)
+	return trimHistoryToTokenBudget(result, contextLimit)
 }
 
 // splitHistoryBranches splits history into branches separated by compaction

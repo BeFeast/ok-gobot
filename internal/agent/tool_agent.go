@@ -61,6 +61,7 @@ type ToolCallingAgent struct {
 	iterationLimit int         // test override for the model-loop cap; 0 = iterationBudget(MaxToolCalls)
 	contextMode    ContextMode // chat vs job context assembly strategy
 	model          string      // model name for token budget calculation
+	contextBudget  int         // per-session context limit in tokens (0 = model default)
 	onToolEvent    func(event ToolEvent)
 	onDelta        func(delta string) // fired for each streamed text token
 	onDeltaReset   func()             // fired when tool calls follow streaming text (content discarded)
@@ -166,6 +167,11 @@ func (a *ToolCallingAgent) SetModel(model string) {
 	a.model = model
 }
 
+// SetContextBudget overrides the model's context limit; 0 keeps the default.
+func (a *ToolCallingAgent) SetContextBudget(tokens int) {
+	a.contextBudget = tokens
+}
+
 // SetModelAliases sets the model alias map for system prompt generation.
 func (a *ToolCallingAgent) SetModelAliases(aliases map[string]string) {
 	a.modelAliases = aliases
@@ -238,7 +244,7 @@ func (a *ToolCallingAgent) ProcessRequestWithContent(
 		defer func() { reportDroppedContent(result, dropped, "the selected model does not support image inputs") }()
 	}
 
-	messages := AssembleContext(a.contextMode, systemPrompt, hist, userMsg, a.model)
+	messages := assembleContext(a.contextMode, systemPrompt, hist, userMsg, EffectiveContextLimit(a.model, a.contextBudget))
 	for _, message := range messages {
 		if untrusted.Present(message.Content) || strings.Contains(message.Content, ActiveMemoryOpenTag) {
 			untrusted.Mark(ctx)

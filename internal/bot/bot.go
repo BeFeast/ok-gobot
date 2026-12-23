@@ -403,6 +403,7 @@ func (b *Bot) builtinCommands() []telebot.Command {
 		{Text: "agent", Description: "Manage agents (list/switch)"},
 		{Text: "usage", Description: "Usage footer control"},
 		{Text: "context", Description: "Explain how context is built"},
+		{Text: "sessions", Description: "List, pin, rename and budget sessions"},
 		{Text: "compact", Description: "Compact session context"},
 		{Text: "think", Description: "Set thinking level"},
 		{Text: "verbose", Description: "Toggle verbose mode"},
@@ -533,6 +534,7 @@ func (b *Bot) Start(ctx context.Context) error {
 /model - Manage AI model (list/set/clear)
 /agent - Manage agents (list/switch)
 /steer <text> - Add steering input to active work
+/sessions - List sessions (pin/unpin/rename/budget)
 /auth - Authorization management (admin only)
 /pair <code> - Pair with bot using pairing code
 /estop on|off|status - Toggle dangerous tool families (admin only)

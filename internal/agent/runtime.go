@@ -109,6 +109,9 @@ type RunRequest struct {
 	// Default false.
 	ExecAllowed bool
 
+	// ContextBudget is the session's context limit in tokens (0 = model default).
+	ContextBudget int
+
 	// OnBackgroundToolResult delivers the result of a tool still running after
 	// the foreground wait. It runs independently of the foreground callbacks.
 	OnBackgroundToolResult func(toolName, output string, err error)
@@ -305,6 +308,7 @@ func (h *RuntimeHub) Submit(req RunRequest) <-chan RunEvent {
 	} else {
 		components.Agent.SetContextMode(ContextModeChat)
 	}
+	components.Agent.SetContextBudget(req.ContextBudget)
 
 	// Wire callbacks.
 	if req.OnToolEvent != nil {

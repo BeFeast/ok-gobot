@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"ok-gobot/internal/agent"
 	"ok-gobot/internal/ai"
 )
 
@@ -301,7 +302,7 @@ func TestCollapseConsecutiveSameRole_SingleMessage(t *testing.T) {
 // ---------- buildRunHistory ----------
 
 func TestBuildRunHistory_NoHistory(t *testing.T) {
-	result := buildRunHistory(nil, "hello", "gpt-4o")
+	result := buildRunHistory(nil, "hello", agent.ModelLimits("gpt-4o"))
 	if result != nil {
 		t.Errorf("expected nil, got %v", result)
 	}
@@ -312,7 +313,7 @@ func TestBuildRunHistory_NoCompactions_FallsBackToTrim(t *testing.T) {
 		msg("user", "hello"),
 		msg("assistant", "hi there"),
 	}
-	result := buildRunHistory(history, "hello again", "gpt-4o")
+	result := buildRunHistory(history, "hello again", agent.ModelLimits("gpt-4o"))
 	if len(result) == 0 {
 		t.Fatal("expected non-empty result")
 	}
@@ -337,7 +338,7 @@ func TestBuildRunHistory_WithCompactions_ExpandsRelevantBranch(t *testing.T) {
 	}
 
 	// Query about cooking should prefer the cooking branch.
-	result := buildRunHistory(history, "Tell me more about pasta recipes", "gpt-4o")
+	result := buildRunHistory(history, "Tell me more about pasta recipes", agent.ModelLimits("gpt-4o"))
 	if result == nil {
 		t.Fatal("expected non-nil result")
 	}
@@ -364,7 +365,7 @@ func TestBuildRunHistory_WithCompactions_IncludesRecentTail(t *testing.T) {
 
 	// Query targets the first branch (recipes), but result should also
 	// include the most recent branch tail for recency.
-	result := buildRunHistory(history, "Tell me about pasta spices", "gpt-4o")
+	result := buildRunHistory(history, "Tell me about pasta spices", agent.ModelLimits("gpt-4o"))
 	if result == nil {
 		t.Fatal("expected non-nil result")
 	}
@@ -394,7 +395,7 @@ func TestBuildRunHistory_QueryMatchesLastBranch_NoDuplicate(t *testing.T) {
 		msg("assistant", "Goroutines are lightweight threads managed by the Go runtime"),
 	}
 
-	result := buildRunHistory(history, "Tell me about goroutines", "gpt-4o")
+	result := buildRunHistory(history, "Tell me about goroutines", agent.ModelLimits("gpt-4o"))
 	if result == nil {
 		t.Fatal("expected non-nil result")
 	}
@@ -418,7 +419,7 @@ func TestBuildSearchExpandedHistory_NoTerms(t *testing.T) {
 		msg("user", "hello"),
 	}
 	// Empty query should return nil (no usable search terms).
-	result := buildSearchExpandedHistory(history, "", "gpt-4o")
+	result := buildSearchExpandedHistory(history, "", agent.ModelLimits("gpt-4o"))
 	if result != nil {
 		t.Errorf("expected nil for empty query, got %d messages", len(result))
 	}

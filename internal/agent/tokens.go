@@ -116,6 +116,15 @@ func ModelLimits(model string) int {
 	return limits["default"]
 }
 
+// EffectiveContextLimit returns the session's context budget when one is set,
+// otherwise the model's context window.
+func EffectiveContextLimit(model string, budget int) int {
+	if budget > 0 {
+		return budget
+	}
+	return ModelLimits(model)
+}
+
 // ShouldCompact returns true if the messages exceed the threshold
 func (tc *TokenCounter) ShouldCompact(messages []Message, model string, threshold float64) bool {
 	if threshold <= 0 || threshold > 1 {

@@ -28,7 +28,7 @@ func (b *Bot) handleBtwCommand(c telebot.Context) error {
 
 	chatID := c.Chat().ID
 	sessionKey := sessionKeyForChat(c.Chat())
-	model := b.getEffectiveModel(chatID)
+	contextLimit, contextBudget := b.chatContextLimit(sessionKey, chatID)
 
 	// Load current session history to give the side query access to context.
 	var history []ai.ChatMessage
@@ -36,7 +36,7 @@ func (b *Bot) handleBtwCommand(c telebot.Context) error {
 		for _, m := range v2Msgs {
 			history = append(history, ai.ChatMessage{Role: m.Role, Content: m.Content})
 		}
-		history = buildRunHistory(history, question, model)
+		history = buildRunHistory(history, question, contextLimit)
 	}
 
 	// Send an immediate acknowledgment so the user knows the query was received.
@@ -55,15 +55,16 @@ func (b *Bot) handleBtwCommand(c telebot.Context) error {
 
 		session, _ := b.store.GetSession(chatID)
 		events := b.hub.Submit(agent.RunRequest{
-			SessionKey:  btwKey,
-			ChatID:      chatID,
-			Content:     question,
-			Session:     session,
-			History:     history,
-			Context:     context.Background(),
-			Detached:    true,
-			MemoryScope: b.memoryRecallContext(chatID, senderIDFromMessage(c.Message()), string(chat.Type), btwKey),
-			ExecAllowed: b.operatorPrivateChat(senderIDFromMessage(c.Message()), string(chat.Type)),
+			SessionKey:    btwKey,
+			ChatID:        chatID,
+			Content:       question,
+			Session:       session,
+			History:       history,
+			Context:       context.Background(),
+			Detached:      true,
+			MemoryScope:   b.memoryRecallContext(chatID, senderIDFromMessage(c.Message()), string(chat.Type), btwKey),
+			ContextBudget: contextBudget,
+			ExecAllowed:   b.operatorPrivateChat(senderIDFromMessage(c.Message()), string(chat.Type)),
 		})
 
 		var result *agent.AgentResponse

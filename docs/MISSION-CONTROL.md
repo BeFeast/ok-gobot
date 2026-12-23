@@ -32,6 +32,7 @@ api:
 | `/api/mission/providers` | GET | Active AI provider, backend identity, model tier/effort, health, and fallback decision |
 | `/api/mission/memory` | GET | Memory health: enabled state, backend, watcher, counts, freshness, and last error |
 | `/api/mission/evidence?session_key=...` | GET | Concise structured evidence timeline for a session, including Markdown rendering |
+| `/api/mission/sessions` | GET, PATCH, POST | Sessions with name, pin, context budget and usage; PATCH or POST updates the metadata (HTTP API only) |
 | `/api/mission/supervisor` | GET | Current supervisor recovery decision, stale PR blockers, and last safe action |
 | `/api/mission/hygiene` | GET | Read-only Maestro stale-state hygiene summary with safe and approval-required recommendations |
 

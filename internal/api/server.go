@@ -39,9 +39,11 @@ type APIServer struct {
 	bot     *bot.Bot
 	data    DataProvider
 	hygiene HygieneProvider
-	server  *http.Server
-	uptime  time.Time
-	roots   []string
+	// sessions overrides the bot's session directory.
+	sessions *bot.SessionDirectory
+	server   *http.Server
+	uptime   time.Time
+	roots    []string
 }
 
 // NewAPIServer creates a new API server instance
@@ -98,6 +100,7 @@ func (s *APIServer) Start(ctx context.Context) error {
 	mux.HandleFunc("/api/mission/providers", s.handleMissionProviders)
 	mux.HandleFunc("/api/mission/memory", s.handleMissionMemory)
 	mux.HandleFunc("/api/mission/evidence", s.handleMissionEvidence)
+	mux.HandleFunc("/api/mission/sessions", s.handleMissionSessions)
 	mux.HandleFunc("/api/mission/supervisor", s.handleMissionSupervisor)
 	mux.HandleFunc("/api/mission/hygiene", s.handleMissionHygiene)
 

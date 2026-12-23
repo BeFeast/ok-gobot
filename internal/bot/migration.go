@@ -7,6 +7,7 @@ import (
 	"gopkg.in/telebot.v4"
 
 	"ok-gobot/internal/logger"
+	"ok-gobot/internal/storage"
 )
 
 // registerMigrationHandler sets up the group->supergroup migration handler
@@ -71,6 +72,26 @@ func (b *Bot) migrateSessionData(oldChatID, newChatID int64) error {
 	agent, err := b.store.GetActiveAgent(oldChatID)
 	if err == nil && agent != "" && agent != "default" {
 		b.store.SetActiveAgent(newChatID, agent)
+	}
+
+	// Move the name, pin and context budget; the old chat is gone.
+	oldKey, newKey := storage.ChatSessionKey(oldChatID), storage.ChatSessionKey(newChatID)
+	meta, err := b.store.GetSessionMeta(oldKey)
+	if err != nil {
+		return err
+	}
+	if meta.UpdatedAt != "" {
+		if err := b.store.UpdateSessionMeta(newKey, storage.SessionMetaPatch{
+			Name: &meta.Name, Pinned: &meta.Pinned, ContextBudget: &meta.ContextBudget,
+		}); err != nil {
+			return err
+		}
+		var cleared storage.SessionMeta
+		if err := b.store.UpdateSessionMeta(oldKey, storage.SessionMetaPatch{
+			Name: &cleared.Name, Pinned: &cleared.Pinned, ContextBudget: &cleared.ContextBudget,
+		}); err != nil {
+			return err
+		}
 	}
 
 	log.Printf("Migrated session data from chat %d to %d", oldChatID, newChatID)

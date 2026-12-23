@@ -350,6 +350,57 @@ Daily aggregate statistics (tokens, messages, job counts).
 **Query parameters:**
 - `days` (optional): number of days to include (default 7, max 90)
 
+### GET /api/mission/sessions
+
+List sessions with their metadata: pinned first, then by most recent activity.
+Sub-agent sessions are omitted.
+
+**Requires authentication**
+
+**Response:**
+```json
+[
+  {
+    "session_key": "dm:123456789",
+    "name": "Release work",
+    "pinned": true,
+    "context_budget": 50000,
+    "context_limit": 50000,
+    "context_used": 12000,
+    "context_percent": 24,
+    "agent": "default",
+    "model": "gpt-4o",
+    "last_activity": "2026-01-02T09:00:00Z"
+  }
+]
+```
+
+`context_budget` is the session's override, `0` when it uses the model default.
+`context_limit` is the limit in effect. `context_used` is the token count of the
+latest model call.
+
+### PATCH /api/mission/sessions
+
+Update a session's metadata. `POST` works the same way.
+
+**Requires authentication**
+
+**Request:** `session_key` and at least one other field; omitted fields stay unchanged.
+```json
+{
+  "session_key": "dm:123456789",
+  "name": "Release work",
+  "pinned": true,
+  "context_budget": 50000
+}
+```
+
+An empty `name` removes the name. `context_budget` `0` restores the model default.
+
+**Response:** the updated session in the format above. Returns 404 for an unknown
+session and 400 for a name over 64 characters or a budget outside 0–10000000; then
+nothing is changed.
+
 ### GET /api/mission/estop
 
 Get the current emergency stop state.

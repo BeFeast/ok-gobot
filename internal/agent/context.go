@@ -22,7 +22,7 @@ const (
 	// survive trimming in chat mode, regardless of token budget.
 	chatTailProtected = 10
 
-	// chatHistoryBudget is the fraction of the model context window allocated
+	// chatHistoryBudget is the fraction of the context limit allocated
 	// to conversation history in chat mode.
 	chatHistoryBudget = 0.40
 
@@ -40,11 +40,22 @@ func AssembleContext(
 	userMsg ai.ChatMessage,
 	model string,
 ) []ai.ChatMessage {
+	return assembleContext(mode, systemPrompt, history, userMsg, ModelLimits(model))
+}
+
+// assembleContext is AssembleContext for an explicit context limit in tokens.
+func assembleContext(
+	mode ContextMode,
+	systemPrompt string,
+	history []ai.ChatMessage,
+	userMsg ai.ChatMessage,
+	contextLimit int,
+) []ai.ChatMessage {
 	switch mode {
 	case ContextModeJob:
 		return assembleJobContext(systemPrompt, history, userMsg)
 	default:
-		return assembleChatContext(systemPrompt, history, userMsg, model)
+		return assembleChatContext(systemPrompt, history, userMsg, contextLimit)
 	}
 }
 
@@ -55,13 +66,13 @@ func assembleChatContext(
 	systemPrompt string,
 	history []ai.ChatMessage,
 	userMsg ai.ChatMessage,
-	model string,
+	contextLimit int,
 ) []ai.ChatMessage {
 	msgs := make([]ai.ChatMessage, 0, 2+len(history))
 	msgs = append(msgs, ai.ChatMessage{Role: ai.RoleSystem, Content: systemPrompt})
 
 	if len(history) > 0 {
-		history = TrimChatHistory(history, model)
+		history = trimChatHistory(history, contextLimit)
 		msgs = append(msgs, history...)
 	}
 
@@ -72,11 +83,15 @@ func assembleChatContext(
 // TrimChatHistory trims history to fit the token budget while protecting
 // the most recent chatTailProtected messages from eviction.
 func TrimChatHistory(history []ai.ChatMessage, model string) []ai.ChatMessage {
+	return trimChatHistory(history, ModelLimits(model))
+}
+
+func trimChatHistory(history []ai.ChatMessage, contextLimit int) []ai.ChatMessage {
 	if len(history) == 0 {
 		return history
 	}
 
-	budget := int(float64(ModelLimits(model)) * chatHistoryBudget)
+	budget := int(float64(contextLimit) * chatHistoryBudget)
 	tc := NewTokenCounter()
 
 	// Split into evictable prefix and protected tail.

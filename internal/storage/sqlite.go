@@ -484,6 +484,7 @@ func (s *Store) migrateCanonicalSchema() error {
 		// Session fork tracking: forked_from points to the source session key.
 		`ALTER TABLE sessions_v2 ADD COLUMN forked_from TEXT NOT NULL DEFAULT '';`,
 		`CREATE INDEX IF NOT EXISTS idx_sessions_v2_forked_from ON sessions_v2(forked_from);`,
+		sessionMetaSchema,
 		// Job observability: role name, model tier, tool call count.
 		`ALTER TABLE jobs ADD COLUMN role_name TEXT NOT NULL DEFAULT '';`,
 		`ALTER TABLE jobs ADD COLUMN model_tier TEXT NOT NULL DEFAULT '';`,

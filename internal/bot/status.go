@@ -13,6 +13,7 @@ import (
 	"ok-gobot/internal/ai"
 	"ok-gobot/internal/bootstrap"
 	"ok-gobot/internal/memory"
+	"ok-gobot/internal/storage"
 	"ok-gobot/internal/tools"
 	"ok-gobot/internal/version"
 )
@@ -118,6 +119,9 @@ func (b *Bot) buildStatusStringForScope(chatID, userID int64, chatType string) s
 
 	// Context window
 	contextLimit := agent.ModelLimits(b.aiConfig.Model)
+	if chatID != -1 {
+		contextLimit, _ = b.chatContextLimit(agent.SessionKey(storage.ChatSessionKey(chatID)), chatID)
+	}
 	if chatID >= 0 {
 		usage, err := b.store.GetTokenUsage(chatID)
 		if err != nil {

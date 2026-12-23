@@ -220,7 +220,8 @@ Core commands are registered with BotFather for slash autocomplete. `/commands` 
 | `/whoami` | Show user ID, username, chat ID |
 | `/commands` | List all registered commands |
 | `/usage [off|tokens|full]` | Token usage footer mode |
-| `/context` | Show context window usage % |
+| `/context` | Show session name, pin, context budget and usage % |
+| `/sessions [pin\|unpin\|rename\|budget]` | List sessions (pinned first), pin or name them, set a context budget |
 | `/compact` | Force context compaction |
 | `/think [off|low|medium|high|adaptive]` | Set thinking level |
 | `/verbose` | Toggle verbose mode |

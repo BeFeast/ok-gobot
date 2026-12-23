@@ -240,12 +240,13 @@ func (b *Bot) processViaHubWithContent(
 	// transcript together and expand only the relevant branch instead of
 	// replaying the full history. Falls back to simple token-budget
 	// trimming when no compactions are present.
+	contextLimit, contextBudget := b.chatContextLimit(sessionKey, chatID)
 	var history []ai.ChatMessage
 	if v2Msgs, err := b.store.GetSessionMessagesV2(string(sessionKey), 500); err == nil && len(v2Msgs) > 0 {
 		for _, m := range v2Msgs {
 			history = append(history, ai.ChatMessage{Role: m.Role, Content: m.Content})
 		}
-		history = buildRunHistory(history, content, b.getEffectiveModel(chatID))
+		history = buildRunHistory(history, content, contextLimit)
 	}
 
 	// Run the bounded pre-reply Active Memory recall step. The result is
@@ -298,7 +299,8 @@ func (b *Bot) processViaHubWithContent(
 		MemoryScope:        b.memoryRecallContext(chatID, userID, string(delivery.Chat.Type), sessionKey),
 		// Group turns stay non-operator: the debouncer and the steer/collect
 		// queues merge texts per chat, so a group turn has no single sender.
-		ExecAllowed: b.operatorPrivateChat(userID, string(delivery.Chat.Type)),
+		ExecAllowed:   b.operatorPrivateChat(userID, string(delivery.Chat.Type)),
+		ContextBudget: contextBudget,
 	}
 	events := b.hub.Submit(req)
 
@@ -594,12 +596,12 @@ func (b *Bot) deliverBackgroundToolResult(chat *telebot.Chat, sessionKey agent.S
 }
 
 // trimHistoryToTokenBudget drops the oldest messages until the total fits within
-// 40% of the model's context window. This is token-aware: long messages consume
+// 40% of the context limit. This is token-aware: long messages consume
 // more budget, short messages leave room for more history. Messages are always
 // dropped in pairs (user+assistant) to avoid orphaned roles.
-func trimHistoryToTokenBudget(history []ai.ChatMessage, model string) []ai.ChatMessage {
+func trimHistoryToTokenBudget(history []ai.ChatMessage, contextLimit int) []ai.ChatMessage {
 	const historyBudgetFraction = 0.40
-	budget := int(float64(agent.ModelLimits(model)) * historyBudgetFraction)
+	budget := int(float64(contextLimit) * historyBudgetFraction)
 
 	tc := agent.NewTokenCounter()
 	msgs := make([]agent.Message, len(history))

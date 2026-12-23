@@ -406,6 +406,17 @@ Per-chat accumulation of prompt/completion tokens from API responses. Displayed 
 
 **Files:** `internal/bot/usage.go`, `internal/bot/agent_handler.go`
 
+### Named and Pinned Sessions
+A session can have a name, a pin and its own context budget. They are stored in `session_meta`, keyed by chat, and survive `/new`, agent switches and a group's upgrade to a supergroup.
+
+Commands: `/sessions`, `/sessions pin|unpin [name|key]`, `/sessions rename <title>`, `/sessions budget <tokens|default>`
+
+- `/sessions` lists pinned sessions first, then the most recently active ones, with a context meter. Other chats' sessions are shown and can be pinned only in the bot admin's private chat (`auth.admin_id`); everyone else sees the current session.
+- The budget replaces the model's context window when conversation history is trimmed (history gets 40% of it) and in the `/context`, `/status` and `/sessions` meters. The latest messages are always kept, so it is not a hard cap on the prompt size.
+- Names are limited to 64 characters.
+
+**Files:** `internal/storage/session_meta.go`, `internal/bot/sessions_command.go`, `internal/api/sessions.go`
+
 ### Fragment Buffering
 Reassembles long messages that Telegram splits into multiple fragments. Detects continuation by same user, message ID gap <= 1, time gap <= 1.5s. Buffers up to 12 parts / 50K chars.
 
@@ -519,7 +530,8 @@ Beyond the core commands (`/start`, `/help`, `/status`, `/clear`, `/model`), the
 | `/abort` | Abort the currently running AI request |
 | `/commands` | List all registered commands |
 | `/usage` | Set usage footer mode (off/tokens/full) |
-| `/context` | Show context window usage percentage |
+| `/context` | Show session name, pin, context budget and usage percentage |
+| `/sessions` | List sessions; `pin`, `unpin`, `rename <title>`, `budget <tokens\|default>` |
 | `/compact` | Force context compaction |
 | `/think` | Set thinking level (off/low/medium/high/adaptive) |
 | `/verbose` | Toggle verbose mode |
