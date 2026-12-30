@@ -240,6 +240,7 @@ type MaestroConfig struct {
 
 // EvolutionConfig holds self-evolution loop configuration.
 type EvolutionConfig struct {
+	GateAttempts       int     `mapstructure:"gate_attempts"`        // Attempts per benchmark task (default 2)
 	TraceRetentionDays int     `mapstructure:"trace_retention_days"` // Days to keep tool traces
 	Enabled            bool    `mapstructure:"enabled"`              // Enable automatic self-evolution (default false)
 	TasksPerCycle      int     `mapstructure:"tasks_per_cycle"`      // Tasks before triggering evolution analysis (default 50)
@@ -743,6 +744,7 @@ func Load() (*Config, error) {
 	v.SetDefault("maestro.hard_exclude_labels", []string{"blocked", "epic", "meta", "question", "wontfix", "duplicate", "invalid"})
 	v.SetDefault("maestro.limit", 50)
 	v.SetDefault("evolution.enabled", false)
+	v.SetDefault("evolution.gate_attempts", 2)
 	v.SetDefault("evolution.trace_retention_days", 30)
 	v.SetDefault("evolution.tasks_per_cycle", 50)
 	v.SetDefault("evolution.pass_threshold", 0.8)
@@ -944,6 +946,7 @@ func LoadFrom(configPath string) (*Config, error) {
 	v.SetDefault("maestro.hard_exclude_labels", []string{"blocked", "epic", "meta", "question", "wontfix", "duplicate", "invalid"})
 	v.SetDefault("maestro.limit", 50)
 	v.SetDefault("evolution.enabled", false)
+	v.SetDefault("evolution.gate_attempts", 2)
 	v.SetDefault("evolution.trace_retention_days", 30)
 	v.SetDefault("evolution.tasks_per_cycle", 50)
 	v.SetDefault("evolution.pass_threshold", 0.8)
