@@ -104,6 +104,20 @@ func (c *runtimeHealthStreamingClient) CompleteStreamWithTools(ctx context.Conte
 	return c.trackStream(ctx, started, c.streaming.CompleteStreamWithTools(ctx, messages, tools))
 }
 
+func sendStreamChunk(ctx context.Context, output chan<- StreamChunk, chunk StreamChunk) bool {
+	select {
+	case output <- chunk:
+		return true
+	default:
+	}
+	select {
+	case output <- chunk:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
 func (c *runtimeHealthStreamingClient) trackStream(ctx context.Context, started time.Time, input <-chan StreamChunk) <-chan StreamChunk {
 	output := make(chan StreamChunk, 100)
 	go func() {
@@ -134,7 +148,13 @@ func (c *runtimeHealthStreamingClient) trackStream(ctx context.Context, started 
 				}
 				reported = true
 			}
-			output <- chunk
+			if !sendStreamChunk(ctx, output, chunk) {
+				if !reported {
+					c.report(ctx, ctx.Err(), "", time.Since(started))
+				}
+				drainStream(input)
+				return
+			}
 		}
 		if !reported {
 			finishReason := ""

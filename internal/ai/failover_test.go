@@ -3,9 +3,11 @@ package ai
 import (
 	"context"
 	"errors"
+	"io"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -82,6 +84,42 @@ func drainFailoverStream(ch <-chan StreamChunk) (content, finishReason string, e
 		}
 	}
 	return text.String(), finishReason, nil
+}
+
+func TestStreamCancellationWithFullOutput(t *testing.T) {
+	for _, mode := range []string{"tracked", "failover", "failover-terminal"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				primary := &fakeStreamingClient{}
+				for range 101 {
+					primary.chunks = append(primary.chunks, StreamChunk{Content: "delta"})
+				}
+				var client StreamingClient = fakeFailoverClient(primary, nil)
+				switch mode {
+				case "tracked":
+					client = TrackClient(primary, BackendIdentity{}, func(BackendRuntimeOutcome) {}).(StreamingClient)
+				case "failover-terminal":
+					primary.chunks[100] = StreamChunk{Error: io.ErrUnexpectedEOF}
+				}
+				output := client.CompleteStreamWithTools(ctx, nil, nil)
+				synctest.Wait()
+				if len(output) != cap(output) {
+					t.Fatal("expected backpressure before cancellation")
+				}
+				cancel()
+				synctest.Wait()
+				count := 0
+				for range output {
+					count++
+				}
+				if count != cap(output) {
+					t.Fatalf("received %d chunks, want only the %d buffered before cancellation", count, cap(output))
+				}
+			})
+		})
+	}
 }
 
 func TestFailoverClientStreamingFallsBackBeforeContent(t *testing.T) {
