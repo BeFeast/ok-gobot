@@ -14,6 +14,9 @@ var (
 	geminiPattern = regexp.MustCompile(`\b(AIza[0-9A-Za-z_-]{6})[0-9A-Za-z_-]{10,}\b`)
 	xaiPattern    = regexp.MustCompile(`\b(xai-[0-9A-Za-z_-]{4})[0-9A-Za-z_-]{6,}\b`)
 
+	// quotedAssignment also handles JSON keys and values that contain spaces.
+	quotedAssignment = regexp.MustCompile(`(?i)(["']?[\w.-]*(?:password|passwd|secret|token|api[_-]?key|apikey|authorization|credential)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'[^']*')`)
+
 	// assignmentColonEq matches an identifier ending in a secret keyword
 	// (incl. underscore-joined names like client_secret) followed by = or :
 	// and a value: `TOKEN=ghp_x`, `--password=hunter2`, `client_secret: v`.
@@ -106,6 +109,7 @@ func Redact(s string) string {
 // recognizable key/token shapes; Assignments catches inline values that only
 // a preceding keyword marks as sensitive. Compose them: Redact(Assignments(s)).
 func Assignments(s string) string {
+	s = quotedAssignment.ReplaceAllString(s, "${1}***")
 	s = assignmentColonEq.ReplaceAllString(s, "${1}${2}***")
 	s = assignmentSpace.ReplaceAllString(s, "${1}${2}***")
 	return s

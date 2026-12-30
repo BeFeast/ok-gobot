@@ -213,10 +213,7 @@ func digestRun(ctx context.Context, store MiningStore, run storage.FailedRun) (m
 	return out, nil
 }
 
-var quotedCredential = regexp.MustCompile(`(?i)(["']?[\w.-]*(?:password|passwd|secret|token|api[_-]?key|apikey|authorization|credential)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'[^']*')`)
-
 func cleanTraceText(text string) string {
-	text = quotedCredential.ReplaceAllString(text, "${1}***")
 	return evidence.SanitizeEvent(evidence.Event{Summary: redact.Assignments(text)}).Summary
 }
 
