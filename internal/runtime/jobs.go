@@ -82,6 +82,7 @@ type JobArtifactSpec struct {
 
 // JobRunResult is the structured outcome of a background job.
 type JobRunResult struct {
+	Tokens        int
 	Summary       string
 	Artifacts     []JobArtifactSpec
 	ArtifactRoots []string
@@ -118,6 +119,7 @@ func NewPreflightFailure(message string, details []string) error {
 // JobService persists and tracks first-class background jobs.
 type JobService struct {
 	store         *storage.Store
+	observer      storage.TaskObserver
 	artifactRoots []string
 
 	mu     sync.Mutex
@@ -136,6 +138,9 @@ func NewJobService(store *storage.Store) *JobService {
 		active: make(map[string]*activeJob),
 	}
 }
+
+// SetTaskObserver registers an observer before jobs are started.
+func (s *JobService) SetTaskObserver(obs storage.TaskObserver) { s.observer = obs }
 
 // SetArtifactRoots configures local roots allowed for artifact metadata reads.
 func (s *JobService) SetArtifactRoots(roots []string) {
@@ -483,6 +488,7 @@ func (s *JobService) run(ctx context.Context, job *storage.Job, spec JobSpec, ru
 		return
 	}
 
+	started := time.Now()
 	result, runErr := runner(ctx, job, s)
 	if runErr == nil && ctx.Err() == nil {
 		artifactRoots := s.configuredArtifactRoots()
@@ -503,6 +509,8 @@ func (s *JobService) run(ctx context.Context, job *storage.Job, spec JobSpec, ru
 		}
 	}
 
+	names := s.summarizeTrace(job.JobID)
+
 	// Serialize the terminal transition with cancellation so a successful
 	// runner cannot overwrite a cancellation that already took effect.
 	s.mu.Lock()
@@ -511,6 +519,9 @@ func (s *JobService) run(ctx context.Context, job *storage.Job, spec JobSpec, ru
 	ctxErr := ctx.Err()
 	if runErr == nil {
 		runErr = ctxErr
+	}
+	if s.observer != nil {
+		s.observer.ObserveTask(job.JobID, job.SessionKey, runErr == nil, result.Tokens, time.Since(started).Milliseconds(), job.Attempt, names)
 	}
 	if runErr == nil {
 		if err := s.recordTerminal(job.JobID, JobEventSucceeded, result.Summary, nil, func() error {
@@ -722,4 +733,36 @@ func newJobID() string {
 	b := make([]byte, 4)
 	_, _ = rand.Read(b)
 	return fmt.Sprintf("job-%d-%x", time.Now().UnixNano(), b)
+}
+
+// summarizeTrace writes one bounded timeline entry before the final decision.
+func (s *JobService) summarizeTrace(id string) []string {
+	calls, err := s.store.ListToolInvocationsForJob(id)
+	if err != nil {
+		log.Printf("[jobs] read tool traces for %s: %v", id, err)
+	}
+	names := make([]string, 0, len(calls))
+	failures := 0
+	last := ""
+	for _, c := range calls {
+		names = append(names, c.ToolName)
+		if c.Status == "error" {
+			failures++
+			last = c.ErrorText
+		}
+	}
+	status := "ok"
+	summary := fmt.Sprintf("Tool calls: %d, errors: %d", len(names), failures)
+	if failures > 0 {
+		status = "error"
+		summary += ". Last error: " + last
+	}
+	if err != nil {
+		status = "unavailable"
+		summary = "Tool trace unavailable"
+	}
+	if err := s.AppendEvidence(id, evidence.EventTraceSummary, status, summary, map[string]any{"tool_calls": len(names), "errors": failures, "last_error": last}); err != nil {
+		log.Printf("[jobs] write trace summary for %s: %v", id, err)
+	}
+	return names
 }

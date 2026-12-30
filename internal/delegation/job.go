@@ -1,6 +1,7 @@
 package delegation
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"time"
@@ -320,4 +321,17 @@ func trimForSummary(s string, limit int) string {
 		return s
 	}
 	return strings.TrimSpace(string(runes[:limit])) + "..."
+}
+
+type durableJobKey struct{}
+
+// WithDurableJobID associates agent runs with their owning durable attempt.
+// A delegation budget alone does not imply that a job row exists.
+func WithDurableJobID(ctx context.Context, id string) context.Context {
+	return context.WithValue(ctx, durableJobKey{}, id)
+}
+
+func DurableJobID(ctx context.Context) string {
+	id, _ := ctx.Value(durableJobKey{}).(string)
+	return id
 }

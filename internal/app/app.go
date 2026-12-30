@@ -365,6 +365,18 @@ func (a *App) Start(ctx context.Context) error {
 	jobService := runtime.NewJobService(a.store)
 	jobService.SetArtifactRoots(a.config.Artifacts.Roots)
 
+	// Initialize self-evolution engine if enabled.
+	var evoEngine *evolution.Engine
+	if a.config.Evolution.Enabled {
+		evoCfg := a.config.Evolution
+		evoEngine = evolution.NewConfigured(evoCfg, a.store)
+		jobService.SetTaskObserver(evoEngine)
+		log.Printf("🧬 Self-evolution loop enabled (tasks_per_cycle=%d threshold=%.0f%%)",
+			evoCfg.TasksPerCycle, evoCfg.PassThreshold*100)
+	}
+
+	go sweepToolTraces(ctx, a.store, a.config.Evolution.TraceRetentionDays)
+
 	// Initialize cron scheduler
 	a.scheduler = cron.NewScheduler(a.store, func(ctx context.Context, job storage.CronJob, budget *delegation.Job) error {
 		log.Printf("📅 Executing cron job #%d: %s", job.ID, job.Task)
@@ -601,20 +613,8 @@ func (a *App) Start(ctx context.Context) error {
 		}
 	}
 
-	// Initialize self-evolution engine if enabled.
-	if a.config.Evolution.Enabled {
-		evoCfg := evolution.Config{
-			Enabled:        a.config.Evolution.Enabled,
-			TasksPerCycle:  a.config.Evolution.TasksPerCycle,
-			PassThreshold:  a.config.Evolution.PassThreshold,
-			MaxDiffPercent: a.config.Evolution.MaxDiffPercent,
-			BenchmarksDir:  a.config.Evolution.BenchmarksDir,
-			EvolutionDir:   a.config.Evolution.EvolutionDir,
-		}
-		evoEngine := evolution.New(evoCfg, a.store)
+	if evoEngine != nil {
 		b.SetTaskObserver(evoEngine)
-		log.Printf("🧬 Self-evolution loop enabled (tasks_per_cycle=%d threshold=%.0f%%)",
-			evoCfg.TasksPerCycle, evoCfg.PassThreshold*100)
 	}
 
 	// Initialize approval system
@@ -1080,4 +1080,22 @@ func ExtraPathsFromConfig(cfg *config.Config) ([]memory.ExtraPath, error) {
 		})
 	}
 	return memory.NormalizeExtraPaths(raw)
+}
+
+func sweepToolTraces(ctx context.Context, store *storage.Store, days int) {
+	if days <= 0 {
+		days = 30
+	}
+	ticker := time.NewTicker(24 * time.Hour)
+	defer ticker.Stop()
+	for {
+		if err := store.PruneToolInvocations(time.Now().UTC().AddDate(0, 0, -days)); err != nil {
+			log.Printf("[traces] prune: %v", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
 }

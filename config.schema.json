@@ -455,6 +455,49 @@
       },
       "type": "object"
     },
+    "evolution": {
+      "additionalProperties": false,
+      "default": {},
+      "description": "Task observation and tool trace retention.",
+      "properties": {
+        "benchmarks_dir": {
+          "default": "./benchmarks",
+          "description": "Benchmark directory.",
+          "type": "string"
+        },
+        "enabled": {
+          "default": false,
+          "description": "Enable the evolution engine.",
+          "type": "boolean"
+        },
+        "evolution_dir": {
+          "default": "~/.ok-gobot/evolution",
+          "description": "Versioned configuration directory.",
+          "type": "string"
+        },
+        "max_diff_percent": {
+          "default": 0.2,
+          "description": "Change threshold for manual approval.",
+          "type": "number"
+        },
+        "pass_threshold": {
+          "default": 0.8,
+          "description": "Benchmark pass threshold.",
+          "type": "number"
+        },
+        "tasks_per_cycle": {
+          "default": 50,
+          "description": "Tasks between evolution cycles.",
+          "type": "integer"
+        },
+        "trace_retention_days": {
+          "default": 30,
+          "description": "Keep tool traces for this many days even when evolution is disabled. Nonpositive values use 30 days. Restart to apply.",
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
     "gmail_triage": {
       "additionalProperties": false,
       "default": {},

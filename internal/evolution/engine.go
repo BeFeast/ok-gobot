@@ -29,6 +29,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"ok-gobot/internal/config"
 	"ok-gobot/internal/storage"
 )
 
@@ -641,4 +642,13 @@ func (e *Engine) GetStatus() Status {
 		TasksPerCycle:      e.cfg.TasksPerCycle,
 		PassThreshold:      e.cfg.PassThreshold,
 	}
+}
+
+// NewConfigured shares the service configuration with standalone role jobs.
+func NewConfigured(cfg config.EvolutionConfig, store MetricsStore) *Engine {
+	return New(Config{
+		Enabled: cfg.Enabled, TasksPerCycle: cfg.TasksPerCycle,
+		PassThreshold: cfg.PassThreshold, MaxDiffPercent: cfg.MaxDiffPercent,
+		BenchmarksDir: cfg.BenchmarksDir, EvolutionDir: cfg.EvolutionDir,
+	}, store)
 }
