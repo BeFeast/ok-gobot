@@ -193,7 +193,9 @@ The optional observer records metrics and generates analysis notes. Notes alone
 cannot pass the gate. Applying a proposed harness is a separate operation.
 
 Run `ok-gobot evolution gate --candidate <dir> [--fail-on-reject]` with a
-validated `HARNESS.md` in the candidate directory. This explicit command uses
+full proposed `HARNESS.md` stored as `candidate.md` in the candidate directory.
+A standalone `HARNESS.md` also works. If both exist, they must match.
+This explicit command uses
 the configured AI provider even when automatic observation is disabled.
 It evaluates the active workspace harness (including the embedded fallback)
 and the candidate on the same frozen `splits.yaml`. Each attempt gets a fresh

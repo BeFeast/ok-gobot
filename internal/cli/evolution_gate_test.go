@@ -39,7 +39,7 @@ func gateFixture(t *testing.T) (*config.Config, string) {
 	}
 	candidate := t.TempDir()
 	gateWrite(t, cfg.SoulPath, "HARNESS.md", fmt.Sprintf(gateDoc, "ACTIVE_MARKER"))
-	gateWrite(t, candidate, "HARNESS.md", fmt.Sprintf(gateDoc, "PROPOSAL_MARKER"))
+	gateWrite(t, candidate, "candidate.md", fmt.Sprintf(gateDoc, "PROPOSAL_MARKER"))
 	cfg.AI.Provider = "scripted"
 	cfg.AI.BaseURL = "http://invalid.invalid"
 	return cfg, candidate

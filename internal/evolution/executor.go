@@ -21,7 +21,7 @@ const (
 	taskTokens  = 64000
 )
 
-func (g Gate) runTask(parent context.Context, doc string, task CheckedBenchmarkTask) (reliability.ScenarioResult, error) {
+func (g Executor) runTask(parent context.Context, doc string, task CheckedBenchmarkTask) (reliability.ScenarioResult, error) {
 	ctx, cancel := context.WithTimeout(parent, taskTimeout)
 	defer cancel()
 	client := &budgetClient{client: g.Client, remaining: taskTokens}

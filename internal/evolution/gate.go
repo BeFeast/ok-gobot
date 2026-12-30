@@ -20,7 +20,7 @@ import (
 
 const Accept = "accept"
 
-type Gate struct {
+type Executor struct {
 	Store         *storage.Store
 	Client        ai.Client
 	Backend       string
@@ -69,7 +69,7 @@ func compare(b, c Rates) GateResult {
 }
 
 // Run publishes JSON last. A failed rerun must not leave a previous acceptance.
-func (g Gate) Run(ctx context.Context, dir string) (GateResult, error) {
+func (g Executor) Run(ctx context.Context, dir string) (GateResult, error) {
 	var zero GateResult
 	if strings.TrimSpace(dir) == "" {
 		return zero, fmt.Errorf("candidate directory is required")
@@ -79,13 +79,20 @@ func (g Gate) Run(ctx context.Context, dir string) (GateResult, error) {
 			return zero, err
 		}
 	}
-	data, err := os.ReadFile(filepath.Join(dir, "HARNESS.md"))
+	data, err := readCandidate(dir)
 	if err != nil {
 		return zero, err
 	}
-	result, err := g.evaluate(ctx, string(data))
+	result, err := g.evaluate(ctx, data)
 	if err != nil {
 		return zero, err
+	}
+	current, err := readCandidate(dir)
+	if err != nil {
+		return zero, err
+	}
+	if current != data {
+		return zero, fmt.Errorf("candidate changed during evaluation")
 	}
 	report, err := json.MarshalIndent(result, "", "  ")
 	if err != nil {
@@ -98,6 +105,26 @@ func (g Gate) Run(ctx context.Context, dir string) (GateResult, error) {
 		return zero, err
 	}
 	return result, nil
+}
+
+// The apply workflow consumes candidate.md. Also allow a standalone
+// HARNESS.md, but never approve a different document than apply would read.
+func readCandidate(dir string) (string, error) {
+	candidate, err := os.ReadFile(filepath.Join(dir, "candidate.md"))
+	if err != nil && !os.IsNotExist(err) {
+		return "", err
+	}
+	harness, herr := os.ReadFile(filepath.Join(dir, "HARNESS.md"))
+	if err != nil {
+		return string(harness), herr
+	}
+	if herr != nil && !os.IsNotExist(herr) {
+		return "", herr
+	}
+	if herr == nil && string(candidate) != string(harness) {
+		return "", fmt.Errorf("candidate.md and HARNESS.md differ")
+	}
+	return string(candidate), nil
 }
 
 func publish(dir, name string, data []byte) error {
@@ -117,7 +144,7 @@ func publish(dir, name string, data []byte) error {
 	return os.Rename(f.Name(), filepath.Join(dir, name))
 }
 
-func (g Gate) evaluate(ctx context.Context, doc string) (GateResult, error) {
+func (g Executor) evaluate(ctx context.Context, doc string) (GateResult, error) {
 	var zero GateResult
 	if err := bootstrap.ValidateHarnessDoc(doc); err != nil {
 		return zero, fmt.Errorf("candidate HARNESS.md: %w", err)
@@ -159,7 +186,7 @@ func (g Gate) evaluate(ctx context.Context, doc string) (GateResult, error) {
 	return result, err
 }
 
-func (g Gate) baseline(ctx context.Context, doc string, splits BenchmarkSplits) (splitReports, error) {
+func (g Executor) baseline(ctx context.Context, doc string, splits BenchmarkSplits) (splitReports, error) {
 	var reports splitReports
 	version, err := g.Store.GetLatestEvolutionVersion()
 	if err != nil {
@@ -195,7 +222,7 @@ func (g Gate) baseline(ctx context.Context, doc string, splits BenchmarkSplits) 
 	return reports, g.Store.SaveEvolutionBaseline(key, data)
 }
 
-func (g Gate) score(ctx context.Context, label, doc string, splits BenchmarkSplits) (splitReports, error) {
+func (g Executor) score(ctx context.Context, label, doc string, splits BenchmarkSplits) (splitReports, error) {
 	var reports splitReports
 	for _, split := range []struct {
 		name   string
@@ -219,6 +246,6 @@ func (g Gate) score(ctx context.Context, label, doc string, splits BenchmarkSpli
 	return reports, nil
 }
 
-func NewGate(cfg *config.Config, store *storage.Store, client ai.Client) *Gate {
-	return &Gate{Store: store, Client: client, Backend: strings.Join([]string{cfg.AI.Provider, cfg.AI.Model, cfg.AI.BaseURL, cfg.AI.DefaultThinking}, "\x00"), SoulPath: cfg.GetSoulPath(), BenchmarksDir: cfg.Evolution.BenchmarksDir, Attempts: cfg.Evolution.GateAttempts}
+func NewExecutor(cfg *config.Config, store *storage.Store, client ai.Client) *Executor {
+	return &Executor{Store: store, Client: client, Backend: strings.Join([]string{cfg.AI.Provider, cfg.AI.Model, cfg.AI.BaseURL, cfg.AI.DefaultThinking}, "\x00"), SoulPath: cfg.GetSoulPath(), BenchmarksDir: cfg.Evolution.BenchmarksDir, Attempts: cfg.Evolution.GateAttempts}
 }

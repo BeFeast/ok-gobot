@@ -264,7 +264,7 @@ func newEvolutionGateCommand(cfg *config.Config) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			result, err := evolution.NewGate(cfg, store, client).Run(cmd.Context(), dir)
+			result, err := evolution.NewExecutor(cfg, store, client).Run(cmd.Context(), dir)
 			if err != nil {
 				return err
 			}
@@ -275,7 +275,7 @@ func newEvolutionGateCommand(cfg *config.Config) *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().StringVar(&dir, "candidate", "", "Directory containing HARNESS.md")
+	cmd.Flags().StringVar(&dir, "candidate", "", "Directory containing candidate.md or HARNESS.md")
 	_ = cmd.MarkFlagRequired("candidate")
 	cmd.Flags().Bool("fail-on-reject", true, "Return non-zero on rejection (always enforced)")
 	return cmd

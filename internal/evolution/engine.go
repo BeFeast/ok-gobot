@@ -58,7 +58,7 @@ type MetricsStore interface {
 
 // Config holds evolution engine configuration.
 type Config struct {
-	Gate           *Gate
+	Gate           *Executor
 	Enabled        bool
 	TasksPerCycle  int
 	PassThreshold  float64
@@ -98,7 +98,7 @@ func New(cfg Config, store MetricsStore) *Engine {
 }
 
 // SetGate configures the evaluator before the engine starts observing tasks.
-func (e *Engine) SetGate(g *Gate) { e.cfg.Gate = g }
+func (e *Engine) SetGate(g *Executor) { e.cfg.Gate = g }
 
 // SetApprovalFunc wires a human-approval callback (e.g. Telegram inline keyboard).
 func (e *Engine) SetApprovalFunc(fn ApprovalFunc) {
@@ -207,7 +207,7 @@ func (e *Engine) runCycle() {
 	}
 
 	// Notes alone are never a runnable candidate.
-	doc, ok := candidate.Files["HARNESS.md"]
+	doc, ok := candidate.Files["candidate.md"]
 	if !ok || e.cfg.Gate == nil {
 		log.Printf("[evolution] no runnable harness candidate or gate configured")
 		return
