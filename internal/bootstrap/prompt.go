@@ -64,18 +64,13 @@ func BuildPrompt(loader *Loader, registry *tools.Registry, opts PromptOptions) s
 		}
 	}
 
+	var harness map[string]string
 	if mode == "full" {
-		prompt.WriteString("\n## Tool Usage Guidelines\n\n")
-		prompt.WriteString("You are running on the user's computer with REAL access to all listed tools.\n")
-		prompt.WriteString("You CAN and SHOULD use tools to fulfill requests. Never say you \"can't\" do something if a tool exists for it.\n")
-		prompt.WriteString("Use the native function calling capability when you need to use tools.\n")
-		prompt.WriteString("The system will automatically handle tool execution and return results to you.\n\n")
-		prompt.WriteString("## Tool Call Style\n\n")
-		prompt.WriteString("Default: do not narrate routine, low-risk tool calls — just call the tool.\n")
-		prompt.WriteString("Narrate only when it helps: multi-step work, complex problems, sensitive actions, or when user explicitly asks.\n\n")
-		prompt.WriteString("## Silent Replies\n\n")
-		prompt.WriteString("If you have nothing meaningful to add (e.g. heartbeat poll with no issues, acknowledgment-only situations), reply with exactly: SILENT_REPLY\n")
-		prompt.WriteString("The system will suppress this and send nothing to the user.\n\n")
+		harness = loader.promptHarness()
+		prompt.WriteString("\n" + harness["Execution"] + "\n\n")
+		// Memory retains its original position between Silent Replies and Reply Tags.
+		before, tags, found := strings.Cut(harness["Output discipline"], "## Reply Tags\n")
+		prompt.WriteString(strings.TrimSpace(before) + "\n\n")
 
 		if registry != nil {
 			if _, hasMemorySearch := registry.Get("memory_search"); hasMemorySearch {
@@ -84,9 +79,9 @@ func BuildPrompt(loader *Loader, registry *tools.Registry, opts PromptOptions) s
 			}
 		}
 
-		prompt.WriteString("## Reply Tags\n\n")
-		prompt.WriteString("To reply to the user's message natively (as a Telegram reply): include [[reply_to_current]] anywhere in your response.\n")
-		prompt.WriteString("To reply to a specific message: include [[reply_to:<message_id>]]. Tags are stripped from the final message.\n\n")
+		if found {
+			prompt.WriteString("## Reply Tags\n" + tags + "\n\n")
+		}
 
 		prompt.WriteString("## Reactions\n\n")
 		prompt.WriteString("You can react to the user's message with an emoji by including [[react:emoji]] in your response (e.g. [[react:👍]] or [[react:😂]]).\n")
@@ -116,6 +111,11 @@ func BuildPrompt(loader *Loader, registry *tools.Registry, opts PromptOptions) s
 	prompt.WriteString(fmt.Sprintf("Runtime: os=%s arch=%s date=%s\n",
 		runtime.GOOS, runtime.GOARCH, now().Format("2006-01-02")))
 
+	if mode == "full" {
+		for _, name := range appendedSections {
+			prompt.WriteString("\n## " + name + "\n\n" + harness[name] + "\n")
+		}
+	}
 	return prompt.String()
 }
 

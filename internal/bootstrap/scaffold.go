@@ -7,6 +7,7 @@ import (
 )
 
 var scaffoldTemplates = map[string]string{
+	harnessFile: defaultHarness,
 	"IDENTITY.md": `# Agent Identity
 
 - **Name:** Assistant
