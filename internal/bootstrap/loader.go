@@ -35,6 +35,7 @@ var managedFiles = []string{
 	"TOOLS.md",
 	"MEMORY.md",
 	"HEARTBEAT.md",
+	harnessFile,
 }
 
 var filesToLoad = []string{
@@ -156,6 +157,7 @@ func (l *Loader) Reload() error {
 }
 
 func (l *Loader) loadFiles() error {
+	l.Files[harnessFile] = loadHarness(l.BasePath)
 	for _, filename := range filesToLoad {
 		path := filepath.Join(l.BasePath, filename)
 		content, err := os.ReadFile(path)

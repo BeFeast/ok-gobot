@@ -77,6 +77,41 @@ labels every discovered skill as `native`, `trusted_workspace`, or `blocked`.
 
 **Files:** `internal/bootstrap/skills.go`
 
+### 2.4 Editable prompt guidance
+
+Scaffold seeds the soul workspace with the embedded `HARNESS.md`. The bootstrap
+watcher reloads edits like `SOUL.md`. Only full prompts use this file.
+`bootstrap.ValidateHarnessDoc` accepts UTF-8 up to 32 KiB with exactly one
+nonempty body for each of `## Execution`, `## Verification`, `## Failure recovery`,
+`## Retry discipline` and `## Output discipline`. Use these literal headings on
+separate lines, in any order, with no preamble or other headings except the
+optional legacy labels below. Missing, unreadable or invalid files produce a
+warning and use the entire embedded default without changing the disk file.
+
+Execution contains the original `### Tool Usage Guidelines` and `### Tool Call Style`.
+Output discipline contains the original `### Silent Replies` and `### Reply Tags`.
+The renderer omits both wrapper headings and promotes these labels to level two
+to preserve the original prompt bytes. Compiled Memory stays before Reply Tags
+(or after Output discipline when that label is absent). Skills, Reactions,
+Model Aliases and Reasoning also remain compiled.
+
+The following new baseline instructions are appended after the runtime line in
+this order, regardless of file order. They do not enforce numeric runtime limits.
+
+```markdown
+## Verification
+
+Check the requested outcome against observable evidence before reporting success. State what remains unverified.
+
+## Failure recovery
+
+Inspect the error and any partial effects. Preserve completed work and choose a safe alternative within the original authorization.
+
+## Retry discipline
+
+Retry only when the cause is transient or the inputs have changed. Check for prior success before repeating a side effect. Stop and report the blocker if the same failure persists.
+```
+
 ## 3. Session Model
 
 Canonical session keys:

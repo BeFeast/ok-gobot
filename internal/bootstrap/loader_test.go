@@ -119,7 +119,20 @@ func TestBuildPromptPreservesFullPromptSections(t *testing.T) {
 		"When solving complex problems, use structured thinking:\n" +
 		"<think>\n[your reasoning process here]\n</think>\n" +
 		"Then provide your final answer directly.\n\n" +
-		"Runtime: os=" + runtime.GOOS + " arch=" + runtime.GOARCH + " date=2026-03-03\n"
+		"Runtime: os=" + runtime.GOOS + " arch=" + runtime.GOARCH + " date=2026-03-03\n" +
+		`
+## Verification
+
+Check the requested outcome against observable evidence before reporting success. State what remains unverified.
+
+## Failure recovery
+
+Inspect the error and any partial effects. Preserve completed work and choose a safe alternative within the original authorization.
+
+## Retry discipline
+
+Retry only when the cause is transient or the inputs have changed. Check for prior success before repeating a side effect. Stop and report the blocker if the same failure persists.
+`
 
 	if got != expected {
 		t.Fatalf("BuildPrompt() mismatch\nwant:\n%s\ngot:\n%s", expected, got)
