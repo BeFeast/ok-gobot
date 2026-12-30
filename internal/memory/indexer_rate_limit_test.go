@@ -42,6 +42,8 @@ func TestIndexerRateLimitPausesAndResumesPendingFiles(t *testing.T) {
 				return nil, &EmbeddingAPIError{StatusCode: http.StatusTooManyRequests}
 			case 3:
 				return nil, &EmbeddingAPIError{StatusCode: http.StatusTooManyRequests, HasRetryAfter: true, RetryAfter: 5 * time.Minute}
+			case 4:
+				return nil, &EmbeddingAPIError{StatusCode: http.StatusTooManyRequests, HasRetryAfter: true, RetryAfter: 24 * time.Hour}
 			}
 			return [][]float32{{1, 0}}, nil
 		})
@@ -84,16 +86,16 @@ func TestIndexerRateLimitPausesAndResumesPendingFiles(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if len(calls) != 5 || logs != 3 {
-			t.Fatalf("got %d requests and %d logs; want 5 requests and 3 cooldown logs", len(calls), logs)
+		if len(calls) != 6 || logs != 4 {
+			t.Fatalf("got %d requests and %d logs; want 6 requests and 4 cooldown logs", len(calls), logs)
 		}
-		for idx, want := range []time.Duration{time.Minute, 2 * time.Minute, 5 * time.Minute, 0} {
+		for idx, want := range []time.Duration{time.Minute, 2 * time.Minute, 5 * time.Minute, time.Hour, 0} {
 			if got := calls[idx+1].Sub(calls[idx]); got != want {
 				t.Errorf("delay after request %d = %s; want %s", idx+1, got, want)
 			}
 		}
-		if inputs[3] != "Updated text" || inputs[4] != "Pending watcher file" {
-			t.Errorf("retry and pending inputs = %q; want current file contents", inputs[3:])
+		if inputs[4] != "Updated text" || inputs[5] != "Pending watcher file" {
+			t.Errorf("retry and pending inputs = %q; want current file contents", inputs[4:])
 		}
 		for _, source := range []string{"MEMORY.md", "note.md"} {
 			if count := countSourceChunks(t, db, source); count != 1 {

@@ -188,7 +188,7 @@ func (i *Indexer) IndexFile(ctx context.Context, absPath, relativePath string) e
 		i.rateLimitBackoff = min(maxIndexCooldown, max(initialIndexCooldown, 2*i.rateLimitBackoff))
 		delay := i.rateLimitBackoff
 		if apiErr.HasRetryAfter {
-			delay = max(delay, apiErr.RetryAfter)
+			delay = min(maxIndexCooldown, max(delay, apiErr.RetryAfter))
 		}
 		i.logf("[memory] embeddings rate limited (HTTP 429); indexing paused for %s", delay)
 		if err := sleepContext(ctx, delay); err != nil {
