@@ -57,6 +57,9 @@ storage_path: "/tmp/test.db"
 		t.Fatalf("LoadFrom failed: %v", err)
 	}
 
+	if cfg.Evolution.TraceRetentionDays != 30 {
+		t.Errorf("trace retention = %d, want 30 days", cfg.Evolution.TraceRetentionDays)
+	}
 	if cfg.Runtime.Mode != "" {
 		t.Errorf("expected runtime.mode to remain empty by default, got %q", cfg.Runtime.Mode)
 	}

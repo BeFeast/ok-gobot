@@ -318,3 +318,8 @@ func scanVersion(row *sql.Row) (*EvolutionVersion, error) {
 	}
 	return &v, nil
 }
+
+// TaskObserver receives one metric per chat turn or terminal job.
+type TaskObserver interface {
+	ObserveTask(taskID, sessionKey string, success bool, tokens int, durationMS int64, retries int, toolCalls []string)
+}

@@ -18,6 +18,9 @@ type GateState interface {
 }
 
 func Gate(enabled bool, state GateState) (string, error) {
+	if state == nil {
+		return "estop", errors.New("evolution gate state unavailable")
+	}
 	stopped, err := state.IsEmergencyStopEnabled()
 	if stopped || err != nil {
 		return "estop", err

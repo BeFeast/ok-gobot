@@ -453,7 +453,7 @@ func (s *Scheduler) fireDurable(cronJob storage.CronJob, timeout time.Duration) 
 		if cronJob.Type == "exec" {
 			return s.runExec(ctx, cronJob)
 		}
-		return s.runLLM(ctx, cronJob)
+		return s.runLLM(delegation.WithDurableJobID(ctx, job.JobID), cronJob)
 	}
 
 	start := time.Now()

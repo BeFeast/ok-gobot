@@ -247,6 +247,7 @@ type EvolutionConfig struct {
 	ApprovalTimeoutHours int     `mapstructure:"approval_timeout_hours"`
 	BenchmarksDir        string  `mapstructure:"benchmarks_dir"` // Directory containing benchmark task files (default: ./benchmarks)
 	EvolutionDir         string  `mapstructure:"evolution_dir"`  // Directory for versioned agent configs
+	TraceRetentionDays   int     `mapstructure:"trace_retention_days"`
 }
 
 // Config holds all application configuration
@@ -743,6 +744,7 @@ func Load() (*Config, error) {
 	v.SetDefault("maestro.hard_exclude_labels", []string{"blocked", "epic", "meta", "question", "wontfix", "duplicate", "invalid"})
 	v.SetDefault("maestro.limit", 50)
 	v.SetDefault("evolution.enabled", false)
+	v.SetDefault("evolution.trace_retention_days", 30)
 	v.SetDefault("evolution.tasks_per_cycle", 50)
 	v.SetDefault("evolution.pass_threshold", 0.8)
 	v.SetDefault("evolution.max_diff_percent", 0.2)
@@ -944,6 +946,7 @@ func LoadFrom(configPath string) (*Config, error) {
 	v.SetDefault("maestro.hard_exclude_labels", []string{"blocked", "epic", "meta", "question", "wontfix", "duplicate", "invalid"})
 	v.SetDefault("maestro.limit", 50)
 	v.SetDefault("evolution.enabled", false)
+	v.SetDefault("evolution.trace_retention_days", 30)
 	v.SetDefault("evolution.tasks_per_cycle", 50)
 	v.SetDefault("evolution.pass_threshold", 0.8)
 	v.SetDefault("evolution.max_diff_percent", 0.2)

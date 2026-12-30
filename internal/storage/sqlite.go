@@ -521,7 +521,7 @@ func (s *Store) migrateCanonicalSchema() error {
 	s.db.Exec(`UPDATE sessions_v2 SET queue_mode = 'interrupt' WHERE queue_mode = 'collect'`)
 
 	// Evolution tables.
-	for _, stmt := range evolutionMigrations() {
+	for _, stmt := range append(evolutionMigrations(), toolInvocationMigrations()...) {
 		if _, err := s.db.Exec(stmt); err != nil {
 			if strings.Contains(err.Error(), "duplicate column") || strings.Contains(err.Error(), "already exists") {
 				continue

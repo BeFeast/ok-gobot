@@ -399,6 +399,9 @@ iterationLoop:
 				var denial *tools.ToolDenial
 				if err != nil {
 					if ctx.Err() != nil {
+						if a.onToolEvent != nil {
+							a.onToolEvent(ToolEvent{ToolName: functionName, Type: ToolEventFinished, Err: ctx.Err()})
+						}
 						return nil, ctx.Err()
 					}
 					if d, ok := tools.IsToolDenial(err); ok {
@@ -880,7 +883,14 @@ func (a *ToolCallingAgent) processLegacyToolCall(ctx context.Context, messages [
 	}
 
 	// Execute tool
+	if a.onToolEvent != nil {
+		args, _ := json.Marshal(toolCall.Args)
+		a.onToolEvent(ToolEvent{ToolName: toolCall.Name, Type: ToolEventStarted, Input: string(args)})
+	}
 	toolResult, err := a.executeTool(ctx, toolCall)
+	if a.onToolEvent != nil {
+		a.onToolEvent(ToolEvent{ToolName: toolCall.Name, Type: ToolEventFinished, FullOutput: toolResult, Err: err})
+	}
 	if err != nil {
 		return &AgentResponse{
 			Message:  fmt.Sprintf("❌ Tool execution failed: %v", err),

@@ -13,6 +13,7 @@ import (
 	"ok-gobot/internal/ai"
 	"ok-gobot/internal/bootstrap"
 	"ok-gobot/internal/config"
+	"ok-gobot/internal/evolution"
 	"ok-gobot/internal/role"
 	"ok-gobot/internal/rolejob"
 	"ok-gobot/internal/runtime"
@@ -263,6 +264,9 @@ func newRolesRunCommand(cfg *config.Config, deps roleRunDeps) *cobra.Command {
 			}
 
 			js := runtime.NewJobService(store)
+			if cfg.Evolution.Enabled {
+				js.SetTaskObserver(evolution.NewConfigured(cfg.Evolution, store))
+			}
 			job, err := js.StartDetached(cmd.Context(), spec, rolejob.AgentJobRunner(submitter, m, input, opts))
 			if err != nil {
 				return fmt.Errorf("failed to start job: %w", err)

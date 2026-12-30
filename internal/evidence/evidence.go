@@ -24,6 +24,7 @@ const (
 	EventArtifact         = "artifact"
 	EventProposalDecision = "proposal_decision"
 	EventEvolutionSkipped = "evolution_skipped"
+	EventTraceSummary     = "trace_summary"
 )
 
 const (

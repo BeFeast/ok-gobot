@@ -5,12 +5,6 @@ telegram:
   token: "YOUR_BOT_TOKEN_HERE"
   webhook: ""
 
-# Experimental snapshots only. Every change requires approval in auth.admin_id's DM.
-evolution:
-  enabled: false
-  max_diff_percent: 0.2  # Hard cap (fraction); larger changes are rejected.
-  approval_timeout_hours: 24  # Unanswered proposals expire without applying.
-
 # AI provider configuration
 ai:
   provider: "openrouter"  # openrouter, openai, anthropic, chatgpt, droid, or custom
@@ -366,3 +360,11 @@ model_aliases: {}
 storage_path: "~/.ok-gobot/ok-gobot.db"
 soul_path: "~/ok-gobot-soul"  # Default personality directory (deprecated, use agents)
 log_level: "info"
+
+# Tool traces are collected independently of the optional evolution engine.
+# Every snapshot requires approval in auth.admin_id's DM.
+evolution:
+  enabled: false
+  max_diff_percent: 0.2  # Hard cap (fraction); larger changes are rejected.
+  approval_timeout_hours: 24  # Unanswered proposals expire without applying.
+  trace_retention_days: 30  # Nonpositive values use 30 days. Restart to apply.

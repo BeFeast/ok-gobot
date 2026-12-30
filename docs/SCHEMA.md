@@ -146,3 +146,23 @@ CREATE TABLE subagent_runs (
 
 `memories` -> `memory_chunks` migration is intentionally tracked by separate memory-v2
 issues and is not part of this schema reconciliation issue.
+
+## Tool invocation traces
+
+Each completed tool call adds one row to `tool_invocations`. The integer
+`id` orders calls within a `run_id`. The row records `session_key`, nullable
+`job_id`, `tool_name`, `model`, `backend`, `duration_ms`, UTC `created_at`,
+`status` (ok or error), and a redacted, length-limited `error_text`.
+`args_digest` is SHA-256 of redacted input. The table stores neither raw
+arguments nor tool output. A durable insert increments `jobs.tool_call_count`
+in the same transaction.
+
+On completion, one `trace_summary` evidence event records counts and the last
+tool error. With evolution enabled, `evolution_metrics.tool_calls` contains
+the ordered JSON array of names (including repeats), and `retries` stores
+the durable job's one-based attempt number. Chat runs use zero.
+
+The service prunes traces on startup and daily, independently of
+`evolution.enabled`. Set `evolution.trace_retention_days` to a positive
+number of days and restart. Omitted or nonpositive values use 30 days.
+Pruning preserves aggregate counts, metrics and evidence.

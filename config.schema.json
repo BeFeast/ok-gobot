@@ -458,7 +458,7 @@
     "evolution": {
       "additionalProperties": false,
       "default": {},
-      "description": "Experimental evolution snapshots with mandatory Telegram review.",
+      "description": "Task observation and tool trace retention.",
       "properties": {
         "approval_timeout_hours": {
           "default": 24,
@@ -467,17 +467,17 @@
         },
         "benchmarks_dir": {
           "default": "./benchmarks",
-          "description": "Benchmark task directory.",
+          "description": "Benchmark directory.",
           "type": "string"
         },
         "enabled": {
           "default": false,
-          "description": "Enable task observation and proposal generation.",
+          "description": "Enable the evolution engine.",
           "type": "boolean"
         },
         "evolution_dir": {
           "default": "~/.ok-gobot/evolution",
-          "description": "Approved snapshot directory.",
+          "description": "Versioned configuration directory.",
           "type": "string"
         },
         "max_diff_percent": {
@@ -487,12 +487,17 @@
         },
         "pass_threshold": {
           "default": 0.8,
-          "description": "Minimum benchmark score.",
+          "description": "Benchmark pass threshold.",
           "type": "number"
         },
         "tasks_per_cycle": {
           "default": 50,
-          "description": "Minimum task count for a cycle.",
+          "description": "Tasks between evolution cycles.",
+          "type": "integer"
+        },
+        "trace_retention_days": {
+          "default": 30,
+          "description": "Keep tool traces for this many days even when evolution is disabled. Nonpositive values use 30 days. Restart to apply.",
           "type": "integer"
         }
       },

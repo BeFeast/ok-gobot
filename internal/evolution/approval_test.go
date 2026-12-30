@@ -22,6 +22,9 @@ func testEngine(t *testing.T) (*Engine, *storage.Store) {
 }
 
 func TestGate(t *testing.T) {
+	if reason, err := Gate(true, nil); reason != "estop" || err == nil {
+		t.Fatalf("missing gate state must fail closed: %q, %v", reason, err)
+	}
 	_, store := testEngine(t)
 	for mask, want := range []string{"disabled", "", "disabled", "paused", "estop", "estop", "estop", "estop"} {
 		if err := store.SetEmergencyStopEnabled(mask&4 != 0); err != nil {
@@ -101,7 +104,7 @@ func TestProposalDecisions(t *testing.T) {
 			release := make(chan struct{})
 			defer close(release)
 			engine.SetApprovalSender(func(card ApprovalCard) error { cards <- card; <-release; return nil })
-			candidate := &CandidateMutation{Patterns: []string{"verification"}, PromptDiff: "+ check", PromptDiffPercent: 0.01, Files: map[string]string{"candidate.md": "check"}}
+			candidate := &CandidateMutation{Patterns: []string{"verification"}, PromptDiff: "+ check", PromptDiffPercent: 0.01, Files: map[string]string{"nested/candidate.md": "check"}}
 			if decision == "auto-reject" {
 				candidate.PromptDiffPercent = 0.21
 			}
@@ -163,7 +166,7 @@ func TestProposalDecisions(t *testing.T) {
 				t.Fatal(err)
 			}
 			if decision == "approve" {
-				data, err := os.ReadFile(filepath.Join(engine.cfg.EvolutionDir, "v1", "candidate.md"))
+				data, err := os.ReadFile(filepath.Join(engine.cfg.EvolutionDir, "v1", "nested", "candidate.md"))
 				if status != "approved" || err != nil || string(data) != "check" {
 					t.Fatalf("approval: %s %s %v", status, data, err)
 				}

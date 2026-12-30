@@ -753,6 +753,53 @@ single source of truth for configuration keys, types, defaults, and descriptions
         }
       }
     },
+    "evolution": {
+      "type": "object",
+      "default": {},
+      "description": "Task observation and tool trace retention.",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable the evolution engine."
+        },
+        "trace_retention_days": {
+          "type": "integer",
+          "default": 30,
+          "description": "Keep tool traces for this many days even when evolution is disabled. Nonpositive values use 30 days. Restart to apply."
+        },
+        "tasks_per_cycle": {
+          "type": "integer",
+          "default": 50,
+          "description": "Tasks between evolution cycles."
+        },
+        "pass_threshold": {
+          "type": "number",
+          "default": 0.8,
+          "description": "Benchmark pass threshold."
+        },
+        "max_diff_percent": {
+          "type": "number",
+          "default": 0.2,
+          "description": "Hard upper bound on prompt diff fraction."
+        },
+        "approval_timeout_hours": {
+          "type": "integer",
+          "default": 24,
+          "description": "Hours until unanswered proposals are rejected."
+        },
+        "benchmarks_dir": {
+          "type": "string",
+          "default": "./benchmarks",
+          "description": "Benchmark directory."
+        },
+        "evolution_dir": {
+          "type": "string",
+          "default": "~/.ok-gobot/evolution",
+          "description": "Versioned configuration directory."
+        }
+      }
+    },
     "runtime": {
       "type": "object",
       "default": {},
@@ -822,20 +869,6 @@ single source of truth for configuration keys, types, defaults, and descriptions
           "default": "",
           "description": "Provider-specific default TTS voice."
         }
-      }
-    },
-    "evolution": {
-      "type": "object",
-      "default": {},
-      "description": "Experimental evolution snapshots with mandatory Telegram review.",
-      "properties": {
-        "enabled": {"type": "boolean", "default": false, "description": "Enable task observation and proposal generation."},
-        "tasks_per_cycle": {"type": "integer", "default": 50, "description": "Minimum task count for a cycle."},
-        "pass_threshold": {"type": "number", "default": 0.8, "description": "Minimum benchmark score."},
-        "max_diff_percent": {"type": "number", "default": 0.2, "description": "Hard upper bound on prompt diff fraction."},
-        "approval_timeout_hours": {"type": "integer", "default": 24, "description": "Hours until unanswered proposals are rejected."},
-        "benchmarks_dir": {"type": "string", "default": "./benchmarks", "description": "Benchmark task directory."},
-        "evolution_dir": {"type": "string", "default": "~/.ok-gobot/evolution", "description": "Approved snapshot directory."}
       }
     },
     "memory": {

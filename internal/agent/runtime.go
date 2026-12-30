@@ -16,6 +16,7 @@ import (
 	"ok-gobot/internal/ai"
 	"ok-gobot/internal/delegation"
 	"ok-gobot/internal/memory"
+	"ok-gobot/internal/storage"
 	"ok-gobot/internal/tools"
 	"ok-gobot/internal/untrusted"
 )
@@ -144,9 +145,7 @@ type runSlot struct {
 //
 // TaskObserver is notified after each agent run completes.
 // Implementations must be safe to call from any goroutine.
-type TaskObserver interface {
-	ObserveTask(taskID, sessionKey string, success bool, tokens int, durationMS int64, retries int, toolCalls []string)
-}
+type TaskObserver = storage.TaskObserver
 
 // The hub owns agent creation through its RunResolver, making it the
 // single owner of run lifecycle, tool execution, and session mutation.
@@ -307,9 +306,42 @@ func (h *RuntimeHub) Submit(req RunRequest) <-chan RunEvent {
 	}
 
 	// Wire callbacks.
-	if req.OnToolEvent != nil {
-		components.Agent.SetToolEventCallback(req.OnToolEvent)
-	}
+	info := h.runStartInfo(req, components, components.Profile.Name)
+	jobID := delegation.DurableJobID(ctx)
+	runID := fmt.Sprintf("%s:%d", req.SessionKey, time.Now().UnixNano())
+	sink, _ := h.resolver.Store.(interface {
+		AppendToolInvocation(storage.ToolInvocation, string) error
+	})
+	names := make([]string, 0)
+	// ToolCallingAgent executes calls serially, including multiple calls in one reply.
+	var started time.Time
+	var args string
+	components.Agent.SetToolEventCallback(func(ev ToolEvent) {
+		switch ev.Type {
+		case ToolEventStarted:
+			started, args = time.Now(), ev.Input
+		case ToolEventFinished:
+			names = append(names, ev.ToolName)
+			if sink != nil {
+				call := storage.ToolInvocation{
+					SessionKey: string(req.SessionKey), JobID: jobID, RunID: runID,
+					ToolName: ev.ToolName, Model: info.Model, Backend: info.Backend,
+					DurationMS: time.Since(started).Milliseconds(), Status: "ok",
+				}
+				if ev.Err != nil {
+					call.Status = "error"
+					call.ErrorText = ev.Err.Error()
+				}
+				if err := sink.AppendToolInvocation(call, args); err != nil {
+					log.Printf("[hub] persist tool trace: %v", err)
+				}
+			}
+			args = ""
+		}
+		if req.OnToolEvent != nil {
+			req.OnToolEvent(ev)
+		}
+	})
 	if req.OnDelta != nil {
 		components.Agent.SetDeltaCallback(req.OnDelta)
 	}
@@ -340,7 +372,7 @@ func (h *RuntimeHub) Submit(req RunRequest) <-chan RunEvent {
 	}
 
 	if req.OnRunStarted != nil {
-		req.OnRunStarted(h.runStartInfo(req, components, profileName))
+		req.OnRunStarted(info)
 	}
 
 	go func() {
@@ -383,16 +415,16 @@ func (h *RuntimeHub) Submit(req RunRequest) <-chan RunEvent {
 		h.mu.Lock()
 		obs := h.observer
 		h.mu.Unlock()
-		if obs != nil && !req.IsSubagent {
+		if obs != nil && !req.IsSubagent && jobID == "" {
 			durationMS := time.Since(startTime).Milliseconds()
-			taskID := fmt.Sprintf("%s:%d", req.SessionKey, startTime.UnixNano())
+
 			sessionKey := string(req.SessionKey)
 			success := err == nil && result != nil
 			tokens := 0
 			if result != nil {
 				tokens = result.TotalTokens
 			}
-			obs.ObserveTask(taskID, sessionKey, success, tokens, durationMS, 0, nil)
+			obs.ObserveTask(runID, sessionKey, success, tokens, durationMS, 0, names)
 		}
 
 		if err != nil {

@@ -29,6 +29,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"ok-gobot/internal/config"
 	"ok-gobot/internal/evidence"
 	"ok-gobot/internal/storage"
 )
@@ -552,6 +553,9 @@ func (e *Engine) applyApproved(id int64, candidate *CandidateMutation, score flo
 			return fmt.Errorf("invalid snapshot path")
 		}
 		dst := filepath.Join(versionDir, relPath)
+		if err := os.MkdirAll(filepath.Dir(dst), 0750); err != nil {
+			return fmt.Errorf("create snapshot directory for %s: %w", relPath, err)
+		}
 		if err := os.WriteFile(dst, []byte(content), 0640); err != nil {
 			return fmt.Errorf("write %s: %w", relPath, err)
 		}
@@ -653,4 +657,14 @@ func (e *Engine) GetStatus() Status {
 		TasksPerCycle:      e.cfg.TasksPerCycle,
 		PassThreshold:      e.cfg.PassThreshold,
 	}
+}
+
+// NewConfigured shares the service configuration with standalone role jobs.
+func NewConfigured(cfg config.EvolutionConfig, store MetricsStore) *Engine {
+	return New(Config{
+		Enabled: cfg.Enabled, TasksPerCycle: cfg.TasksPerCycle,
+		PassThreshold: cfg.PassThreshold, MaxDiffPercent: cfg.MaxDiffPercent,
+		ApprovalTimeoutHours: cfg.ApprovalTimeoutHours,
+		BenchmarksDir:        cfg.BenchmarksDir, EvolutionDir: cfg.EvolutionDir,
+	}, store)
 }

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"ok-gobot/internal/agent"
+	"ok-gobot/internal/delegation"
 	"ok-gobot/internal/memory"
 	"ok-gobot/internal/role"
 	jobruntime "ok-gobot/internal/runtime"
@@ -164,7 +165,7 @@ func AgentJobRunner(hub AgentSubmitter, m *role.Manifest, input string, opts Opt
 			SessionKey:   runKey,
 			ChatID:       opts.ChatID,
 			Content:      task,
-			Context:      ctx,
+			Context:      delegation.WithDurableJobID(ctx, job.JobID),
 			OnToolEvent:  onToolEvent,
 			OnDelta:      opts.OnDelta,
 			OnDeltaReset: opts.OnDeltaReset,
@@ -185,6 +186,7 @@ func AgentJobRunner(hub AgentSubmitter, m *role.Manifest, input string, opts Opt
 				}
 				summary := strings.TrimSpace(ev.Result.Message)
 				return jobruntime.JobRunResult{
+					Tokens:        ev.Result.TotalTokens,
 					Summary:       summary,
 					Artifacts:     toolArtifacts,
 					ArtifactRoots: append([]string(nil), opts.ArtifactRoots...),
