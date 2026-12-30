@@ -26,3 +26,9 @@ A revised function that:
 - Does not silently discard errors (no `_` for errors)
 - Uses error wrapping with `%w`
 - Verification: calling with a non-existent path returns a non-nil error
+
+## Checks
+
+- output-regex: '\(map\[string\]string,\s*error\)'
+- output-contains: 'fmt.Errorf'
+- output-contains: '%w'
