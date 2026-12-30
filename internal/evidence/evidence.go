@@ -20,6 +20,7 @@ const (
 	EventReviewFeedback = "review_feedback"
 	EventRetryDecision  = "retry_decision"
 	EventFinalDecision  = "final_decision"
+	EventTraceSummary   = "trace_summary"
 	EventJob            = "job_event"
 	EventArtifact       = "artifact"
 )
