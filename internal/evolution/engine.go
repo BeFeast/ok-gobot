@@ -206,7 +206,20 @@ func (e *Engine) runCycle() {
 		return
 	}
 
-	// 3. Human approval for large prompt diffs.
+	// Notes alone are never a runnable candidate.
+	doc, ok := candidate.Files["HARNESS.md"]
+	if !ok || e.cfg.Gate == nil {
+		log.Printf("[evolution] no runnable harness candidate or gate configured")
+		return
+	}
+	result, err := e.cfg.Gate.evaluate(context.Background(), doc)
+	if err != nil || result.Decision != Accept {
+		log.Printf("[evolution] gate blocked promotion: %s (%v)", result.Decision, err)
+		return
+	}
+	score := (result.Candidate.HeldIn + result.Candidate.HeldOut) / 2
+
+	// 4. Human approval for large prompt diffs.
 	if candidate.PromptDiffPercent > e.cfg.MaxDiffPercent {
 		log.Printf("[evolution] prompt diff %.2f%% exceeds threshold %.2f%% — requesting approval",
 			candidate.PromptDiffPercent*100, e.cfg.MaxDiffPercent*100)
@@ -225,19 +238,6 @@ func (e *Engine) runCycle() {
 			log.Printf("[evolution] human approved candidate mutation")
 		}
 	}
-
-	// Notes alone are never a runnable candidate.
-	doc, ok := candidate.Files["HARNESS.md"]
-	if !ok || e.cfg.Gate == nil {
-		log.Printf("[evolution] no runnable harness candidate or gate configured")
-		return
-	}
-	result, err := e.cfg.Gate.evaluate(context.Background(), doc)
-	if err != nil || result.Decision != Accept {
-		log.Printf("[evolution] gate blocked promotion: %s (%v)", result.Decision, err)
-		return
-	}
-	score := (result.Candidate.HeldIn + result.Candidate.HeldOut) / 2
 
 	// 5. Promote the candidate.
 	if err := e.promote(candidate, score); err != nil {

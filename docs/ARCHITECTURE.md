@@ -189,11 +189,27 @@ attached to the live runtime and does not affect prompts or behavior.
 
 ### 7.3 Self-Evolution (Not Shipped)
 
-When enabled, the experimental engine observes task metrics and can write
-analysis notes. It does not evaluate changes with a live model or change the
-prompts used at runtime.
+The optional observer records metrics and generates analysis notes. Notes alone
+cannot pass the gate. Applying a proposed harness is a separate operation.
 
-**Files:** `internal/evolution/engine.go`
+Run `ok-gobot evolution gate --candidate <dir> [--fail-on-reject]` with a
+validated `HARNESS.md` in the candidate directory. This explicit command uses
+the configured AI provider even when automatic observation is disabled.
+It evaluates the active workspace harness (including the embedded fallback)
+and the candidate on the same frozen `splits.yaml`. Each attempt gets a fresh
+workspace and only a relative-path artifact writer. All attempts for a task
+share two minutes and a 64,000-token budget. Usage is checked after each
+provider response and estimated when missing. An overrun aborts the gate.
+A task passes if one attempt satisfies every check. SQLite caches baseline
+reports by active version, document, benchmark inputs, backend and attempts.
+
+Exit zero requires no decrease on either split and an increase on at least
+one. Rejection always returns nonzero, as do input and execution errors.
+`gate-report.json` records `decision`, `baseline` and `candidate` (each with
+`held_in` and `held_out` fractions), and signed `delta_held_in` and
+`delta_held_out` in the same units. `gate-report.md` shows percentages and
+attempts. The evidence session `evolution:gate` records each `gate_result`.
+Neither artifact includes model responses or the hidden task prompts.
 
 ### 7.4 Agent Lifecycle Hooks
 
@@ -750,6 +766,11 @@ single source of truth for configuration keys, types, defaults, and descriptions
           "default": false,
           "description": "Enable the evolution engine."
         },
+        "gate_attempts": {
+          "type": "integer",
+          "default": 2,
+          "description": "Positive number of attempts per gate task. Two gives each task a retry while bounding evaluation cost."
+        },
         "trace_retention_days": {
           "type": "integer",
           "default": 30,
@@ -763,7 +784,7 @@ single source of truth for configuration keys, types, defaults, and descriptions
         "pass_threshold": {
           "type": "number",
           "default": 0.8,
-          "description": "Benchmark pass threshold."
+          "description": "Legacy threshold retained for compatibility. The gate compares both splits directly."
         },
         "max_diff_percent": {
           "type": "number",
