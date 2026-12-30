@@ -80,14 +80,24 @@ func New(dbPath string) (*Store, error) {
 		return nil, err
 	}
 
-	// Open database
-	db, err := sql.Open("sqlite3", dbPath)
+	dsn, singleConn, err := sqliteWriteDSN(dbPath)
+	if err != nil {
+		return nil, fmt.Errorf("invalid database options: %w", err)
+	}
+	db, err := sql.Open("sqlite3", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open database: %w", err)
+	}
+	// Keep concurrent readers available under WAL without letting bursts of
+	// writes create an unbounded number of connections waiting on one writer.
+	db.SetMaxOpenConns(8)
+	if singleConn {
+		db.SetMaxOpenConns(1)
 	}
 
 	// Test connection
 	if err := db.Ping(); err != nil {
+		db.Close() //nolint:errcheck
 		return nil, fmt.Errorf("failed to ping database: %w", err)
 	}
 
@@ -95,10 +105,40 @@ func New(dbPath string) (*Store, error) {
 
 	// Run migrations
 	if err := store.migrate(); err != nil {
+		db.Close() //nolint:errcheck
 		return nil, fmt.Errorf("failed to migrate database: %w", err)
 	}
 
 	return store, nil
+}
+
+func sqliteWriteDSN(dbPath string) (dsn string, singleConn bool, err error) {
+	if dbPath == "" {
+		return dbPath, true, nil
+	}
+	path, options, _ := strings.Cut(dbPath, "?")
+	q, err := url.ParseQuery(options)
+	if err != nil {
+		return "", false, err
+	}
+	singleConn = path == ":memory:" || path == "file::memory:" || q.Get("mode") == "memory"
+	// Driver DSN options apply to every connection opened by database/sql.
+	if !q.Has("_busy_timeout") && !q.Has("_timeout") {
+		q.Set("_busy_timeout", "10000")
+	}
+	// Take the write lock before reading in a transaction. SQLite cannot
+	// wait on a read-to-write upgrade after another writer commits.
+	if !q.Has("_txlock") {
+		q.Set("_txlock", "immediate")
+	}
+	if !singleConn && !q.Has("_journal_mode") && !q.Has("_journal") {
+		q.Set("_journal_mode", "WAL")
+		// Keep acknowledged durable writes across an OS crash under WAL.
+		if !q.Has("_synchronous") && !q.Has("_sync") {
+			q.Set("_synchronous", "FULL")
+		}
+	}
+	return path + "?" + q.Encode(), singleConn, nil
 }
 
 // OpenReadOnly opens an existing SQLite database without creating directories,

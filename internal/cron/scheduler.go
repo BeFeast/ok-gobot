@@ -551,7 +551,11 @@ func (s *Scheduler) waitAndDeliver(cronJob storage.CronJob, jobID string, start 
 			log.Printf("Cron job %d: failed to poll durable job %s: %v", cronJob.ID, jobID, err)
 			return
 		}
-		if j != nil && isTerminal(j.Status) {
+		if j == nil {
+			log.Printf("Cron job %d: durable job %s no longer exists; stopping delivery polling", cronJob.ID, jobID)
+			return
+		}
+		if isTerminal(j.Status) {
 			finished = j
 			break
 		}

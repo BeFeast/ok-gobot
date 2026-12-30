@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 	"unicode/utf8"
 )
 
@@ -18,6 +19,8 @@ const (
 	defaultEmbeddingBatchSize = 32
 	defaultChunkTokenLimit    = 512
 	defaultChunkTokenOverlap  = 64
+	initialIndexCooldown      = time.Minute
+	maxIndexCooldown          = time.Hour
 )
 
 var markdownHeaderLineRegexp = regexp.MustCompile(`^(#{1,6})\s+(.+?)\s*$`)
@@ -77,6 +80,14 @@ func WithIndexerLogger(logf func(format string, args ...any)) IndexerOption {
 	}
 }
 
+// WithIndexerRateLimitRetry enables a shared cooldown for background indexing.
+// The startup pass and watchers wait on the same gate until a retry can run.
+func WithIndexerRateLimitRetry() IndexerOption {
+	return func(i *Indexer) {
+		i.indexGate = make(chan struct{}, 1)
+	}
+}
+
 // Indexer consumes file-change events and keeps memory_chunks synchronized.
 // The embedder is optional; when absent, chunks are still indexed for lexical search.
 type Indexer struct {
@@ -88,6 +99,9 @@ type Indexer struct {
 	batchSize    int
 	chunkTokens  int
 	chunkOverlap int
+	indexGate    chan struct{}
+	// Protected by indexGate; reset when all changed chunks in a file are embedded.
+	rateLimitBackoff time.Duration
 }
 
 func (i *Indexer) logf(format string, args ...any) {
@@ -154,7 +168,38 @@ func (i *Indexer) IndexFile(ctx context.Context, absPath, relativePath string) e
 	if i == nil || i.store == nil {
 		return fmt.Errorf("indexer is not fully configured")
 	}
+	if i.indexGate == nil {
+		return i.indexFile(ctx, absPath, relativePath)
+	}
 
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case i.indexGate <- struct{}{}:
+	}
+	defer func() { <-i.indexGate }()
+
+	for ctx.Err() == nil {
+		err := i.indexFile(ctx, absPath, relativePath)
+		apiErr := embeddingRateLimit(err)
+		if apiErr == nil {
+			return err
+		}
+		i.rateLimitBackoff = min(maxIndexCooldown, max(initialIndexCooldown, 2*i.rateLimitBackoff))
+		delay := i.rateLimitBackoff
+		if apiErr.HasRetryAfter {
+			delay = max(delay, apiErr.RetryAfter)
+		}
+		i.logf("[memory] embeddings rate limited (HTTP 429); indexing paused for %s", delay)
+		if err := sleepContext(ctx, delay); err != nil {
+			return err
+		}
+		// Read the file again: it may have changed or been deleted during cooldown.
+	}
+	return ctx.Err()
+}
+
+func (i *Indexer) indexFile(ctx context.Context, absPath, relativePath string) error {
 	sourceFile := normalizeSourceFile(i.rootPath, absPath, relativePath)
 	if sourceFile == "" {
 		return fmt.Errorf("source file is empty")
@@ -193,6 +238,9 @@ func (i *Indexer) IndexFile(ctx context.Context, absPath, relativePath string) e
 		embeddings, err := i.embedChangedChunks(ctx, sourceFile, chunks, changedIndexes)
 		if err != nil {
 			return err
+		}
+		if i.indexGate != nil {
+			i.rateLimitBackoff = 0
 		}
 		for pos, chunkIndex := range changedIndexes {
 			chunks[chunkIndex].Embedding = embeddings[pos]
@@ -260,7 +308,7 @@ func (i *Indexer) embedChangedChunks(ctx context.Context, sourceFile string, chu
 // a single input that is still refused stays nil and is logged. Every other
 // error (auth, transport after retries) is fatal for the file as before.
 func (i *Indexer) embedSpan(ctx context.Context, job *embedJob, start, end int) error {
-	embeddings, err := i.embedder.GetEmbeddings(ctx, job.inputs[start:end])
+	embeddings, err := i.embedBatch(ctx, job.inputs[start:end])
 	if err == nil {
 		if len(embeddings) != end-start {
 			return fmt.Errorf("embedding count mismatch: got %d, want %d", len(embeddings), end-start)
@@ -282,6 +330,13 @@ func (i *Indexer) embedSpan(ctx context.Context, job *embedJob, start, end int) 
 		job.sourceFile, job.chunkLabel(start), err)
 	job.out[start] = nil
 	return nil
+}
+
+func (i *Indexer) embedBatch(ctx context.Context, inputs []string) ([][]float32, error) {
+	if client, ok := i.embedder.(*EmbeddingClient); ok {
+		return client.getEmbeddings(ctx, inputs, false)
+	}
+	return i.embedder.GetEmbeddings(ctx, inputs)
 }
 
 func (i *Indexer) loadChunkHashes(ctx context.Context, sourceFile string) (map[chunkKey]string, error) {

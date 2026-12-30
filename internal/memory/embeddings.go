@@ -79,6 +79,14 @@ func (e *EmbeddingAPIError) Retryable() bool {
 	return e != nil && (e.StatusCode == http.StatusTooManyRequests || e.StatusCode >= 500)
 }
 
+func embeddingRateLimit(err error) *EmbeddingAPIError {
+	var apiErr *EmbeddingAPIError
+	if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusTooManyRequests {
+		return apiErr
+	}
+	return nil
+}
+
 // IsEmbeddingInputTooLarge reports whether err (possibly wrapped) is a
 // provider rejection caused by oversized input.
 func IsEmbeddingInputTooLarge(err error) bool {
@@ -260,6 +268,10 @@ func (c *EmbeddingClient) GetEmbedding(ctx context.Context, text string) ([]floa
 // are retried with backoff; any other non-200 response is returned as an
 // *EmbeddingAPIError.
 func (c *EmbeddingClient) GetEmbeddings(ctx context.Context, texts []string) ([][]float32, error) {
+	return c.getEmbeddings(ctx, texts, true)
+}
+
+func (c *EmbeddingClient) getEmbeddings(ctx context.Context, texts []string, retryRateLimit bool) ([][]float32, error) {
 	// Nil-receiver guard: a typed-nil *EmbeddingClient stored in an interface
 	// passes interface == nil checks upstream; fail explicitly instead of
 	// dereferencing nil (this crashed production startup indexing).
@@ -288,6 +300,9 @@ func (c *EmbeddingClient) GetEmbeddings(ctx context.Context, texts []string) ([]
 		}
 		var apiErr *EmbeddingAPIError
 		if !errors.As(err, &apiErr) || !apiErr.Retryable() || attempt+1 >= embeddingMaxAttempts {
+			return nil, err
+		}
+		if !retryRateLimit && apiErr.StatusCode == http.StatusTooManyRequests {
 			return nil, err
 		}
 		if waitErr := sleepContext(ctx, c.retryDelay(apiErr, attempt)); waitErr != nil {
@@ -384,11 +399,8 @@ func parseRetryAfter(value string) (time.Duration, bool) {
 	if value == "" {
 		return 0, false
 	}
-	if seconds, err := strconv.ParseFloat(value, 64); err == nil {
-		if seconds < 0 {
-			seconds = 0
-		}
-		return time.Duration(seconds * float64(time.Second)), true
+	if seconds, err := strconv.ParseUint(value, 10, 63); err == nil {
+		return time.Duration(min(seconds, uint64(math.MaxInt64/int64(time.Second)))) * time.Second, true
 	}
 	if at, err := http.ParseTime(value); err == nil {
 		delay := time.Until(at)
