@@ -1,6 +1,15 @@
 package storage
 
-import "database/sql"
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"time"
+
+	"ok-gobot/internal/evidence"
+	"ok-gobot/internal/reliability"
+)
 
 // ChatActivityRow holds aggregated activity stats for a single chat.
 type ChatActivityRow struct {
@@ -152,4 +161,157 @@ func (s *Store) JobKindCounts(limit int) (map[string]int, error) {
 		out[kind] = cnt
 	}
 	return out, rows.Err()
+}
+
+func patternMigrations() []string {
+	return []string{
+		`CREATE TABLE IF NOT EXISTS weakness_patterns (
+			cluster_id TEXT PRIMARY KEY,
+			cause TEXT NOT NULL,
+			mechanism TEXT NOT NULL,
+			model TEXT NOT NULL,
+			backend TEXT NOT NULL,
+			subject TEXT NOT NULL,
+			support INTEGER NOT NULL CHECK (support > 0),
+			representatives TEXT NOT NULL,
+			symptoms TEXT NOT NULL,
+			evidence_refs TEXT NOT NULL,
+			last_seen DATETIME NOT NULL,
+			mined_at DATETIME NOT NULL
+		)`,
+	}
+}
+
+// WeaknessSignature contains the dimensions used for exact clustering.
+type WeaknessSignature struct {
+	Cause     reliability.FailureCategory `json:"cause"`
+	Mechanism string                      `json:"mechanism"`
+	Model     string                      `json:"model"`
+	Backend   string                      `json:"backend"`
+	Subject   string                      `json:"subject,omitempty"` // e.g. the repeatedly failing tool
+}
+
+// RunKey identifies a representative job or chat turn.
+type RunKey struct {
+	JobID      string `json:"job_id,omitempty"`
+	SessionKey string `json:"session_key,omitempty"`
+	TaskID     string `json:"task_id,omitempty"`
+}
+
+type WeaknessPattern struct {
+	ClusterID         string
+	Signature         WeaknessSignature
+	Support           int
+	Representatives   []RunKey
+	Symptoms          string
+	EvidenceRefs      []int64
+	LastSeen, MinedAt time.Time
+}
+
+// WeaknessObservation links a cluster to an observed failed run. For legacy
+// runs without ledger records, Source is appended to the ledger on commit.
+type WeaknessObservation struct {
+	Run    FailedRun
+	Source evidence.Event
+}
+
+// CommitWeaknessMining stores the report, patterns and any missing source
+// evidence in the same transaction. Each signature keeps its latest result.
+func (s *Store) CommitWeaknessMining(ctx context.Context, report evidence.Event, patterns []WeaknessPattern, missing map[string][]WeaknessObservation) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	// The report is the first write, so concurrent runs serialize before
+	// looking up or creating source events for older runs.
+	if _, err := insertEvidenceEvent(tx, report); err != nil {
+		return err
+	}
+	for i := range patterns {
+		p := &patterns[i]
+		if !reliability.ValidFailureCategory(p.Signature.Cause) {
+			return fmt.Errorf("invalid weakness cause")
+		}
+		for _, observation := range missing[p.ClusterID] {
+			id, err := weaknessSourceID(tx, observation)
+			if err != nil {
+				return err
+			}
+			p.EvidenceRefs = append(p.EvidenceRefs, id)
+		}
+		if len(p.EvidenceRefs) == 0 {
+			return fmt.Errorf("weakness pattern requires evidence")
+		}
+		representatives, err := json.Marshal(p.Representatives)
+		if err != nil {
+			return err
+		}
+		refs, err := json.Marshal(p.EvidenceRefs)
+		if err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `
+			INSERT INTO weakness_patterns
+				(cluster_id,cause,mechanism,model,backend,subject,support,representatives,symptoms,evidence_refs,last_seen,mined_at)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+			ON CONFLICT(cluster_id) DO UPDATE SET support=excluded.support,
+				representatives=excluded.representatives, symptoms=excluded.symptoms,
+				evidence_refs=excluded.evidence_refs, last_seen=excluded.last_seen, mined_at=excluded.mined_at
+			WHERE excluded.mined_at >= weakness_patterns.mined_at
+		`, p.ClusterID, p.Signature.Cause, p.Signature.Mechanism, p.Signature.Model, p.Signature.Backend,
+			p.Signature.Subject, p.Support, string(representatives), p.Symptoms, string(refs),
+			p.LastSeen.UTC().Format(time.DateTime), p.MinedAt.UTC().Format("2006-01-02 15:04:05.000000000"))
+		if err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func weaknessSourceID(tx *sql.Tx, observation WeaknessObservation) (int64, error) {
+	var id int64
+	run := observation.Run
+	var row *sql.Row
+	if run.MetricID == 0 {
+		row = tx.QueryRow(`SELECT id FROM evidence_events WHERE event_type=? AND job_id=? LIMIT 1`,
+			evidence.EventFailureSource, run.TaskID)
+	} else {
+		row = tx.QueryRow(`SELECT id FROM evidence_events WHERE event_type=? AND session_key=? AND job_id=''
+			AND json_extract(payload,'$.metric_id')=? LIMIT 1`, evidence.EventFailureSource, observation.Source.SessionKey, run.MetricID)
+	}
+	if err := row.Scan(&id); err != sql.ErrNoRows {
+		return id, err
+	}
+	return insertEvidenceEvent(tx, observation.Source)
+}
+
+// ListWeaknessPatterns returns persisted clusters ranked by support and recency.
+func (s *Store) ListWeaknessPatterns(ctx context.Context) ([]WeaknessPattern, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT cluster_id,cause,mechanism,model,backend,subject,support,representatives,symptoms,evidence_refs,last_seen,mined_at
+		FROM weakness_patterns ORDER BY support DESC, last_seen DESC, cluster_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var patterns []WeaknessPattern
+	for rows.Next() {
+		var p WeaknessPattern
+		var keys, refs string
+		if err := rows.Scan(&p.ClusterID, &p.Signature.Cause, &p.Signature.Mechanism, &p.Signature.Model,
+			&p.Signature.Backend, &p.Signature.Subject, &p.Support, &keys, &p.Symptoms, &refs, &p.LastSeen, &p.MinedAt); err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal([]byte(keys), &p.Representatives); err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal([]byte(refs), &p.EvidenceRefs); err != nil {
+			return nil, err
+		}
+		patterns = append(patterns, p)
+	}
+	return patterns, rows.Err()
 }

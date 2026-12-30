@@ -18,6 +18,7 @@
 package evolution
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -71,10 +72,12 @@ type ApprovalFunc func(description, diff string) (approved bool)
 
 // Engine drives the self-evolution loop.
 type Engine struct {
-	mu       sync.Mutex
-	cfg      Config
-	store    MetricsStore
-	approval ApprovalFunc
+	mu           sync.Mutex
+	cfg          Config
+	store        MetricsStore
+	approval     ApprovalFunc
+	miningClient MiningClient
+	cycleRunning bool
 
 	// productionFailures tracks post-promotion failures for the current version.
 	productionFailures int
@@ -100,6 +103,13 @@ func (e *Engine) SetApprovalFunc(fn ApprovalFunc) {
 	e.mu.Lock()
 	e.approval = fn
 	e.mu.Unlock()
+}
+
+// SetMiningClient optionally enables one refinement completion per mining run.
+func (e *Engine) SetMiningClient(client MiningClient) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.miningClient = client
 }
 
 // ObserveTask records a single task metric and, if conditions are met, triggers
@@ -147,6 +157,10 @@ func (e *Engine) maybeEvolve() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
+	if e.cycleRunning {
+		return
+	}
+
 	// Only one cycle per day.
 	lastEvolution, err := e.store.GetLastEvolutionTime()
 	if err != nil {
@@ -172,11 +186,17 @@ func (e *Engine) maybeEvolve() {
 	}
 
 	log.Printf("[evolution] %d tasks since last cycle — starting evolution", count)
+	e.cycleRunning = true
 	go e.runCycle()
 }
 
 // runCycle executes one full Evolve→Gate→Reload cycle.
 func (e *Engine) runCycle() {
+	defer func() {
+		e.mu.Lock()
+		e.cycleRunning = false
+		e.mu.Unlock()
+	}()
 	log.Printf("[evolution] cycle start")
 
 	// 1. Analyze failure patterns.
@@ -189,6 +209,22 @@ func (e *Engine) runCycle() {
 		summary.Total, summary.SuccessRate, summary.AvgTokens, summary.AvgDurationMS)
 
 	patterns := analyzeFailurePatterns(summary)
+	if store, ok := e.store.(MiningStore); ok {
+		e.mu.Lock()
+		client := e.miningClient
+		e.mu.Unlock()
+		until := time.Now()
+		clusters, err := MineWeaknesses(context.Background(), store, client, until.Add(-DefaultMiningWindow), until)
+		if err != nil {
+			log.Printf("[evolution] weakness mining failed: %v", err)
+			return
+		}
+		for _, cluster := range clusters {
+			if cluster.Signature.Mechanism != "unclassified" {
+				patterns = append(patterns, fmt.Sprintf("%s (support=%d)", cluster.Symptoms, cluster.Support))
+			}
+		}
+	}
 	if len(patterns) == 0 {
 		log.Printf("[evolution] no actionable failure patterns — skipping cycle")
 		return

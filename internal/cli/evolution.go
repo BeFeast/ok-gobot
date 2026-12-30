@@ -2,11 +2,14 @@ package cli
 
 import (
 	"fmt"
+	"strings"
 	"text/tabwriter"
+	"time"
 
 	"github.com/spf13/cobra"
 
 	"ok-gobot/internal/config"
+	"ok-gobot/internal/evolution"
 	"ok-gobot/internal/storage"
 )
 
@@ -21,6 +24,7 @@ func newEvolutionCommand(cfg *config.Config) *cobra.Command {
 	cmd.AddCommand(newEvolutionHistoryCommand(cfg))
 	cmd.AddCommand(newEvolutionRollbackCommand(cfg))
 	cmd.AddCommand(newEvolutionMetricsCommand(cfg))
+	cmd.AddCommand(newEvolutionMineCommand(cfg))
 
 	return cmd
 }
@@ -245,4 +249,65 @@ func newEvolutionMetricsCommand(cfg *config.Config) *cobra.Command {
 	}
 	cmd.Flags().IntVar(&limit, "limit", 50, "number of recent tasks to analyze")
 	return cmd
+}
+
+func newEvolutionMineCommand(cfg *config.Config) *cobra.Command {
+	var since time.Duration
+	cmd := &cobra.Command{
+		Use:   "mine",
+		Short: "Mine and rank recent failure patterns",
+		Long:  "Mine recent failures using deterministic rules. View mining reports with sessions evidence " + evolution.MiningEvidenceSession + ".",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if since <= 0 {
+				return fmt.Errorf("--since must be a positive duration")
+			}
+			store, err := storage.New(cfg.StoragePath)
+			if err != nil {
+				return fmt.Errorf("open storage: %w", err)
+			}
+			defer store.Close() //nolint:errcheck
+
+			until := time.Now()
+			patterns, err := evolution.MineWeaknesses(cmd.Context(), store, nil, until.Add(-since), until)
+			if err != nil {
+				return err
+			}
+			out := cmd.OutOrStdout()
+			if len(patterns) == 0 {
+				fmt.Fprintln(out, "No patterns in the requested window.")
+				return nil
+			}
+
+			fmt.Fprintln(out, "| Cluster | Support | Model | Mechanism | Representative job/session |")
+			fmt.Fprintln(out, "| --- | ---: | --- | --- | --- |")
+			for _, p := range patterns {
+				var keys []string
+				for _, key := range p.Representatives {
+					switch {
+					case key.JobID != "":
+						keys = append(keys, key.JobID)
+					case key.SessionKey != "":
+						keys = append(keys, key.SessionKey)
+					default:
+						keys = append(keys, key.TaskID)
+					}
+				}
+				model := strings.Trim(strings.Join([]string{p.Signature.Backend, p.Signature.Model}, "/"), "/")
+				if model == "" {
+					model = "unknown"
+				}
+				fmt.Fprintf(out, "| %s | %d | %s | %s | %s |\n", p.ClusterID[:12], p.Support,
+					miningTableCell(model), miningTableCell(p.Signature.Mechanism), miningTableCell(strings.Join(keys, ", ")))
+			}
+			return nil
+		},
+	}
+	cmd.Flags().DurationVar(&since, "since", evolution.DefaultMiningWindow, "lookback window for failed runs")
+	return cmd
+}
+
+func miningTableCell(text string) string {
+	escape := strings.NewReplacer("\\", "\\\\", "|", "\\|", "<", "&lt;", ">", "&gt;", "&", "&amp;")
+	return escape.Replace(strings.Join(strings.Fields(text), " "))
 }

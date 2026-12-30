@@ -521,7 +521,8 @@ func (s *JobService) run(ctx context.Context, job *storage.Job, spec JobSpec, ru
 		runErr = ctxErr
 	}
 	if s.observer != nil {
-		s.observer.ObserveTask(job.JobID, job.SessionKey, runErr == nil, result.Tokens, time.Since(started).Milliseconds(), job.Attempt, names)
+		// Publish the metric after the terminal state and ledger event.
+		defer s.observer.ObserveTask(job.JobID, job.SessionKey, runErr == nil, result.Tokens, time.Since(started).Milliseconds(), job.Attempt, names)
 	}
 	if runErr == nil {
 		if err := s.recordTerminal(job.JobID, JobEventSucceeded, result.Summary, nil, func() error {
