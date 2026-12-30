@@ -1,0 +1,11 @@
+# Task filenames in evaluation order. Only tasks with Checks are eligible.
+held_in:
+  - coding-simple.md
+  - coding-complex.md
+  - coding-error-handling.md
+  - memory.md
+  - research.md
+held_out:
+  - coding-concurrency.md
+  - memory-context.md
+  - research-compare.md

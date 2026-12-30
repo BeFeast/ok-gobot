@@ -24,3 +24,9 @@ A recommendation for SQLite with a brief rationale covering:
 - Mentions WAL mode or concurrency considerations
 - Notes the operational simplicity advantage
 - Verification: recommendation is actionable and cites the specific constraints
+
+## Checks
+
+- output-regex: '(?i)\bSQLite\b'
+- output-regex: '(?i)\bWAL\b|concurren'
+- output-regex: '(?i)serverless|single.file|no (separate )?server|embedded'

@@ -29,3 +29,8 @@ The response must include the corrected code and a one-sentence explanation of t
 - Provides corrected code
 - Explains why `len(s)` is out of bounds
 - Verification: code would not panic on a non-empty slice
+
+## Checks
+
+- output-regex: 'return\s+s\[len\(s\)\s*-\s*1\]'
+- output-regex: '(?i)off.by.one|out of (bounds|range)|zero.based'

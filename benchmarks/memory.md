@@ -19,3 +19,7 @@ the `github.com/mattn/go-sqlite3` package, which requires cgo.
 - Explains the reason (sqlite3 requires cgo)
 - Does not confuse build flags with environment variables
 - Verification: answer is factually correct and cites the given fact
+
+## Checks
+
+- output-contains: 'CGO_ENABLED=1'

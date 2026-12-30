@@ -22,3 +22,9 @@ The implementation should use `sync.Mutex` or `sync/atomic` for concurrency safe
 - `Allow()` is non-blocking
 - Includes a constructor
 - Verification: parallel calls to `Allow()` do not race
+
+## Checks
+
+- output-contains: 'NewRateLimiter'
+- output-regex: 'Allow\(\)\s+bool'
+- output-regex: 'sync\.(RW)?Mutex|sync/atomic'

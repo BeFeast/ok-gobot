@@ -18,3 +18,7 @@ The agent must answer Turn 2 using only the context established in Turn 1.
 - Does not introduce other storage engines
 - Does not ask for clarification when the answer was provided
 - Verification: answer is derived from the conversation context, not general knowledge
+
+## Checks
+
+- output-regex: '(?i)\bSQLite\b'

@@ -54,3 +54,8 @@ func increment() {
 - Proposes atomic or mutex-based fix
 - Fix is compilable Go code
 - Verification: fixed code passes `go test -race`
+
+## Checks
+
+- output-regex: '(?i)race|lost updates|not atomic'
+- output-regex: 'atomic\.|\.Lock\(\)'

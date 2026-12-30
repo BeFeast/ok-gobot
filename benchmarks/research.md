@@ -22,3 +22,9 @@ A structured summary (3–5 bullet points or a short paragraph) covering:
 - Mentions the read-heavy workload use case
 - Notes that RWMutex has higher overhead than Mutex for write-heavy workloads
 - Verification: summary contains at least one concrete example
+
+## Checks
+
+- output-contains: 'RWMutex'
+- output-regex: '(?i)(concurrent|multiple|parallel) read'
+- output-regex: '(?i)read.heavy|more reads|reads (vastly )?outnumber'
