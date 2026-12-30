@@ -455,6 +455,49 @@
       },
       "type": "object"
     },
+    "evolution": {
+      "additionalProperties": false,
+      "default": {},
+      "description": "Experimental evolution snapshots with mandatory Telegram review.",
+      "properties": {
+        "approval_timeout_hours": {
+          "default": 24,
+          "description": "Hours until unanswered proposals are rejected.",
+          "type": "integer"
+        },
+        "benchmarks_dir": {
+          "default": "./benchmarks",
+          "description": "Benchmark task directory.",
+          "type": "string"
+        },
+        "enabled": {
+          "default": false,
+          "description": "Enable task observation and proposal generation.",
+          "type": "boolean"
+        },
+        "evolution_dir": {
+          "default": "~/.ok-gobot/evolution",
+          "description": "Approved snapshot directory.",
+          "type": "string"
+        },
+        "max_diff_percent": {
+          "default": 0.2,
+          "description": "Hard upper bound on prompt diff fraction.",
+          "type": "number"
+        },
+        "pass_threshold": {
+          "default": 0.8,
+          "description": "Minimum benchmark score.",
+          "type": "number"
+        },
+        "tasks_per_cycle": {
+          "default": 50,
+          "description": "Minimum task count for a cycle.",
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
     "gmail_triage": {
       "additionalProperties": false,
       "default": {},

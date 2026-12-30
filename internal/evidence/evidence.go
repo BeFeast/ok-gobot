@@ -11,17 +11,19 @@ import (
 )
 
 const (
-	EventPreflight      = "preflight"
-	EventBackendModel   = "backend_model"
-	EventWorkspace      = "workspace"
-	EventCommand        = "command"
-	EventPullRequest    = "pull_request"
-	EventCheckRollup    = "check_rollup"
-	EventReviewFeedback = "review_feedback"
-	EventRetryDecision  = "retry_decision"
-	EventFinalDecision  = "final_decision"
-	EventJob            = "job_event"
-	EventArtifact       = "artifact"
+	EventPreflight        = "preflight"
+	EventBackendModel     = "backend_model"
+	EventWorkspace        = "workspace"
+	EventCommand          = "command"
+	EventPullRequest      = "pull_request"
+	EventCheckRollup      = "check_rollup"
+	EventReviewFeedback   = "review_feedback"
+	EventRetryDecision    = "retry_decision"
+	EventFinalDecision    = "final_decision"
+	EventJob              = "job_event"
+	EventArtifact         = "artifact"
+	EventProposalDecision = "proposal_decision"
+	EventEvolutionSkipped = "evolution_skipped"
 )
 
 const (
@@ -266,6 +268,10 @@ func isSensitiveKey(key string) bool {
 
 func deriveSummary(event Event) string {
 	switch event.Type {
+	case EventProposalDecision:
+		return joinPayloadFields(event.Payload, "proposal_id", "decision", "source", "timestamp")
+	case EventEvolutionSkipped:
+		return joinPayloadFields(event.Payload, "stage", "reason")
 	case EventBackendModel:
 		return joinPayloadFields(event.Payload, "backend", "model", "model_tier", "role")
 	case EventWorkspace:
@@ -307,6 +313,10 @@ func joinPayloadFields(payload map[string]any, keys ...string) string {
 
 func eventLabel(eventType string) string {
 	switch eventType {
+	case EventProposalDecision:
+		return "Proposal decision"
+	case EventEvolutionSkipped:
+		return "Evolution skipped"
 	case EventPreflight:
 		return "Preflight"
 	case EventBackendModel:

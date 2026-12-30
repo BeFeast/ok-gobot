@@ -604,14 +604,16 @@ func (a *App) Start(ctx context.Context) error {
 	// Initialize self-evolution engine if enabled.
 	if a.config.Evolution.Enabled {
 		evoCfg := evolution.Config{
-			Enabled:        a.config.Evolution.Enabled,
-			TasksPerCycle:  a.config.Evolution.TasksPerCycle,
-			PassThreshold:  a.config.Evolution.PassThreshold,
-			MaxDiffPercent: a.config.Evolution.MaxDiffPercent,
-			BenchmarksDir:  a.config.Evolution.BenchmarksDir,
-			EvolutionDir:   a.config.Evolution.EvolutionDir,
+			Enabled:              a.config.Evolution.Enabled,
+			TasksPerCycle:        a.config.Evolution.TasksPerCycle,
+			PassThreshold:        a.config.Evolution.PassThreshold,
+			MaxDiffPercent:       a.config.Evolution.MaxDiffPercent,
+			ApprovalTimeoutHours: a.config.Evolution.ApprovalTimeoutHours,
+			BenchmarksDir:        a.config.Evolution.BenchmarksDir,
+			EvolutionDir:         a.config.Evolution.EvolutionDir,
 		}
 		evoEngine := evolution.New(evoCfg, a.store)
+		b.RegisterEvolutionApprovals(evoEngine)
 		b.SetTaskObserver(evoEngine)
 		log.Printf("🧬 Self-evolution loop enabled (tasks_per_cycle=%d threshold=%.0f%%)",
 			evoCfg.TasksPerCycle, evoCfg.PassThreshold*100)

@@ -29,6 +29,7 @@ const (
 	defaultQueueDebounce  = 1500
 	defaultRouteTransport = "telegram"
 	emergencyStopStateKey = "estop_enabled"
+	evolutionPausedKey    = "evolution_paused"
 )
 
 // dbSidecarSuffixes are the files SQLite creates next to the main database.
@@ -1358,8 +1359,21 @@ func (s *Store) IsEmergencyStopEnabled() (bool, error) {
 
 // EmergencyStopState also returns a revision that changes on each estop write.
 func (s *Store) EmergencyStopState() (bool, string, error) {
+	return s.flagState(emergencyStopStateKey)
+}
+
+func (s *Store) IsEvolutionPaused() (bool, error) {
+	paused, _, err := s.flagState(evolutionPausedKey)
+	return paused, err
+}
+
+func (s *Store) SetEvolutionPaused(paused bool) error {
+	return s.setFlag(evolutionPausedKey, paused)
+}
+
+func (s *Store) flagState(key string) (bool, string, error) {
 	var raw, revision string
-	err := s.db.QueryRow(`SELECT value, updated_at FROM app_state WHERE key = ?`, emergencyStopStateKey).Scan(&raw, &revision)
+	err := s.db.QueryRow(`SELECT value, updated_at FROM app_state WHERE key = ?`, key).Scan(&raw, &revision)
 	if err == sql.ErrNoRows {
 		return false, "", nil
 	}
@@ -1373,12 +1387,16 @@ func (s *Store) EmergencyStopState() (bool, string, error) {
 	case "1", "true", "on":
 		return true, revision, nil
 	default:
-		return false, "", fmt.Errorf("invalid estop state %q", raw)
+		return false, "", fmt.Errorf("invalid %s state %q", key, raw)
 	}
 }
 
 // SetEmergencyStopEnabled persists the global estop flag.
 func (s *Store) SetEmergencyStopEnabled(enabled bool) error {
+	return s.setFlag(emergencyStopStateKey, enabled)
+}
+
+func (s *Store) setFlag(key string, enabled bool) error {
 	value := "0"
 	if enabled {
 		value = "1"
@@ -1390,7 +1408,7 @@ func (s *Store) SetEmergencyStopEnabled(enabled bool) error {
 		ON CONFLICT(key) DO UPDATE SET
 			value = excluded.value,
 			updated_at = excluded.updated_at
-	`, emergencyStopStateKey, value, time.Now().UTC().Format(time.RFC3339Nano))
+	`, key, value, time.Now().UTC().Format(time.RFC3339Nano))
 	return err
 }
 
@@ -1981,6 +1999,10 @@ func (s *Store) ListJobEvents(jobID string, limit int) ([]JobEvent, error) {
 // through ListEvidenceEventsForJob. Completely unscoped evidence is rejected so
 // accidental writes cannot disappear into an ambiguous empty-session bucket.
 func (s *Store) AddEvidenceEvent(event evidence.Event) error {
+	return addEvidenceEvent(s.db, event)
+}
+
+func addEvidenceEvent(db sqlExecutor, event evidence.Event) error {
 	event = evidence.SanitizeEvent(event)
 	if strings.TrimSpace(event.Type) == "" {
 		return fmt.Errorf("evidence event type is required")
@@ -1993,13 +2015,13 @@ func (s *Store) AddEvidenceEvent(event evidence.Event) error {
 		return err
 	}
 	if strings.TrimSpace(event.CreatedAt) != "" {
-		_, err = s.db.Exec(`
+		_, err = db.Exec(`
 			INSERT INTO evidence_events (session_key, job_id, event_type, status, summary, payload, created_at)
 			VALUES (?, ?, ?, ?, ?, ?, ?)
 		`, event.SessionKey, event.JobID, event.Type, event.Status, event.Summary, payload, event.CreatedAt)
 		return err
 	}
-	_, err = s.db.Exec(`
+	_, err = db.Exec(`
 		INSERT INTO evidence_events (session_key, job_id, event_type, status, summary, payload)
 		VALUES (?, ?, ?, ?, ?, ?)
 	`, event.SessionKey, event.JobID, event.Type, event.Status, event.Summary, payload)

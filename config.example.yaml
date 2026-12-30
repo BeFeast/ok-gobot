@@ -5,6 +5,12 @@ telegram:
   token: "YOUR_BOT_TOKEN_HERE"
   webhook: ""
 
+# Experimental snapshots only. Every change requires approval in auth.admin_id's DM.
+evolution:
+  enabled: false
+  max_diff_percent: 0.2  # Hard cap (fraction); larger changes are rejected.
+  approval_timeout_hours: 24  # Unanswered proposals expire without applying.
+
 # AI provider configuration
 ai:
   provider: "openrouter"  # openrouter, openai, anthropic, chatgpt, droid, or custom
