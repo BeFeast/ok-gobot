@@ -8,7 +8,7 @@
 //  1. Analyzes failure patterns in the collected metrics.
 //  2. Generates candidate mutations (updated prompts, skill files, etc.).
 //  3. Runs a benchmark suite to gate the candidate.
-//  4. Promotes the candidate if it scores above the threshold.
+//  4. Promotes the candidate if it passes the non-regression gate.
 //  5. Persists a versioned snapshot and logs the evolution event.
 //
 // Safety constraints:
@@ -18,6 +18,7 @@
 package evolution
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -57,6 +58,7 @@ type MetricsStore interface {
 
 // Config holds evolution engine configuration.
 type Config struct {
+	Gate           *Gate
 	Enabled        bool
 	TasksPerCycle  int
 	PassThreshold  float64
@@ -94,6 +96,9 @@ func New(cfg Config, store MetricsStore) *Engine {
 	}
 	return &Engine{cfg: cfg, store: store}
 }
+
+// SetGate configures the evaluator before the engine starts observing tasks.
+func (e *Engine) SetGate(g *Gate) { e.cfg.Gate = g }
 
 // SetApprovalFunc wires a human-approval callback (e.g. Telegram inline keyboard).
 func (e *Engine) SetApprovalFunc(fn ApprovalFunc) {
@@ -221,30 +226,18 @@ func (e *Engine) runCycle() {
 		}
 	}
 
-	// 4. Gate evaluation: run benchmark suite.
-	score, err := e.runBenchmarks(candidate)
-	if err != nil {
-		log.Printf("[evolution] benchmark run failed: %v", err)
+	// Notes alone are never a runnable candidate.
+	doc, ok := candidate.Files["HARNESS.md"]
+	if !ok || e.cfg.Gate == nil {
+		log.Printf("[evolution] no runnable harness candidate or gate configured")
 		return
 	}
-	log.Printf("[evolution] benchmark score: %.2f (threshold: %.2f)", score, e.cfg.PassThreshold)
-
-	// Get current version score to ensure strict improvement.
-	currentVersion, err := e.store.GetLatestEvolutionVersion()
-	if err != nil {
-		log.Printf("[evolution] failed to get current version: %v", err)
+	result, err := e.cfg.Gate.evaluate(context.Background(), doc)
+	if err != nil || result.Decision != Accept {
+		log.Printf("[evolution] gate blocked promotion: %s (%v)", result.Decision, err)
 		return
 	}
-	if currentVersion != nil && score <= currentVersion.BenchmarkScore {
-		log.Printf("[evolution] candidate score %.2f not better than current %.2f — not promoting",
-			score, currentVersion.BenchmarkScore)
-		return
-	}
-
-	if score < e.cfg.PassThreshold {
-		log.Printf("[evolution] candidate score %.2f below threshold %.2f — not promoting", score, e.cfg.PassThreshold)
-		return
-	}
+	score := (result.Candidate.HeldIn + result.Candidate.HeldOut) / 2
 
 	// 5. Promote the candidate.
 	if err := e.promote(candidate, score); err != nil {
@@ -372,44 +365,6 @@ func (e *Engine) nextVersion() (int, error) {
 	return latest.Version + 1, nil
 }
 
-// BenchmarkResult holds the outcome of a single benchmark task.
-type BenchmarkResult struct {
-	Name    string
-	Passed  bool
-	Score   float64
-	Details string
-}
-
-// runBenchmarks evaluates the candidate against all benchmark tasks.
-// Returns the aggregate pass rate.
-func (e *Engine) runBenchmarks(candidate *CandidateMutation) (float64, error) {
-	tasks, err := e.loadBenchmarkTasks()
-	if err != nil {
-		return 0, fmt.Errorf("load benchmarks: %w", err)
-	}
-	if len(tasks) == 0 {
-		log.Printf("[evolution] no benchmark tasks found in %s — using baseline score 0.8", e.cfg.BenchmarksDir)
-		// No benchmarks configured: assume baseline pass so we don't block evolution setup.
-		return 0.8, nil
-	}
-
-	var results []BenchmarkResult
-	for _, task := range tasks {
-		result := e.evaluateBenchmarkTask(task, candidate)
-		results = append(results, result)
-		log.Printf("[evolution] benchmark %q: passed=%v score=%.2f", result.Name, result.Passed, result.Score)
-	}
-
-	if len(results) == 0 {
-		return 0, nil
-	}
-	var total float64
-	for _, r := range results {
-		total += r.Score
-	}
-	return total / float64(len(results)), nil
-}
-
 // BenchmarkTask is a parsed benchmark task file.
 type BenchmarkTask struct {
 	Name        string
@@ -417,37 +372,6 @@ type BenchmarkTask struct {
 	Expected    string
 	Rubric      string
 	Path        string
-}
-
-// loadBenchmarkTasks reads all *.md files from the benchmarks directory.
-func (e *Engine) loadBenchmarkTasks() ([]BenchmarkTask, error) {
-	dir := e.cfg.BenchmarksDir
-	if dir == "" {
-		return nil, nil
-	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
-		return nil, err
-	}
-
-	var tasks []BenchmarkTask
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".md") {
-			continue
-		}
-		path := filepath.Join(dir, entry.Name())
-		content, err := os.ReadFile(path)
-		if err != nil {
-			log.Printf("[evolution] skipping benchmark %s: %v", path, err)
-			continue
-		}
-		task := parseBenchmarkTask(entry.Name(), string(content), path)
-		tasks = append(tasks, task)
-	}
-	return tasks, nil
 }
 
 // parseBenchmarkTask extracts fields from a benchmark markdown file.
@@ -490,39 +414,6 @@ func parseBenchmarkTask(name, content, path string) BenchmarkTask {
 		}
 	}
 	return task
-}
-
-// evaluateBenchmarkTask scores a single benchmark task against the candidate.
-// Since we can't run a live agent during gate evaluation (no runtime dependency),
-// we use a heuristic scoring model based on whether the candidate addresses
-// the failure patterns mentioned in the task's rubric.
-func (e *Engine) evaluateBenchmarkTask(task BenchmarkTask, candidate *CandidateMutation) BenchmarkResult {
-	result := BenchmarkResult{Name: task.Name}
-
-	// Heuristic: check if the candidate's notes address the task type.
-	score := 0.7 // base passing score
-	notes := strings.ToLower(candidate.Notes)
-
-	if strings.Contains(strings.ToLower(task.Rubric), "verification") &&
-		strings.Contains(notes, "verification") {
-		score += 0.1
-	}
-	if strings.Contains(strings.ToLower(task.Rubric), "token") &&
-		strings.Contains(notes, "token") {
-		score += 0.1
-	}
-	if strings.Contains(strings.ToLower(task.Rubric), "parallel") &&
-		strings.Contains(notes, "parallel") {
-		score += 0.1
-	}
-
-	if score > 1.0 {
-		score = 1.0
-	}
-	result.Score = score
-	result.Passed = score >= e.cfg.PassThreshold
-	result.Details = fmt.Sprintf("heuristic score=%.2f patterns=%v", score, candidate.Patterns)
-	return result
 }
 
 // promote saves the candidate as a new version, writes snapshot files, and

@@ -34,6 +34,10 @@ type EvolutionVersion struct {
 // These are appended to the main migration list via AddEvolutionMigrations.
 func evolutionMigrations() []string {
 	return []string{
+		`CREATE TABLE IF NOT EXISTS evolution_baselines (
+ cache_key TEXT PRIMARY KEY,
+ report BLOB NOT NULL
+ )`,
 		`CREATE TABLE IF NOT EXISTS evolution_metrics (
 			id          INTEGER PRIMARY KEY AUTOINCREMENT,
 			task_id     TEXT NOT NULL,
@@ -315,4 +319,19 @@ func scanVersion(row *sql.Row) (*EvolutionVersion, error) {
 // TaskObserver receives one metric per chat turn or terminal job.
 type TaskObserver interface {
 	ObserveTask(taskID, sessionKey string, success bool, tokens int, durationMS int64, retries int, toolCalls []string)
+}
+
+// EvolutionBaseline returns nil for a version that has not been scored yet.
+func (s *Store) EvolutionBaseline(key string) ([]byte, error) {
+	var data []byte
+	err := s.db.QueryRow("SELECT report FROM evolution_baselines WHERE cache_key = ?", key).Scan(&data)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	return data, err
+}
+
+func (s *Store) SaveEvolutionBaseline(key string, data []byte) error {
+	_, err := s.db.Exec("INSERT INTO evolution_baselines(cache_key,report) VALUES(?,?) ON CONFLICT(cache_key) DO NOTHING", key, data)
+	return err
 }

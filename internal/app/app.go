@@ -370,9 +370,10 @@ func (a *App) Start(ctx context.Context) error {
 	if a.config.Evolution.Enabled {
 		evoCfg := a.config.Evolution
 		evoEngine = evolution.NewConfigured(evoCfg, a.store)
+		evoEngine.SetGate(evolution.NewGate(a.config, a.store, a.ai))
 		jobService.SetTaskObserver(evoEngine)
-		log.Printf("🧬 Self-evolution loop enabled (tasks_per_cycle=%d threshold=%.0f%%)",
-			evoCfg.TasksPerCycle, evoCfg.PassThreshold*100)
+		log.Printf("🧬 Self-evolution loop enabled (tasks_per_cycle=%d gate_attempts=%d)",
+			evoCfg.TasksPerCycle, evoCfg.GateAttempts)
 	}
 
 	go sweepToolTraces(ctx, a.store, a.config.Evolution.TraceRetentionDays)

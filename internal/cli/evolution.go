@@ -6,7 +6,9 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"ok-gobot/internal/ai"
 	"ok-gobot/internal/config"
+	"ok-gobot/internal/evolution"
 	"ok-gobot/internal/storage"
 )
 
@@ -17,6 +19,7 @@ func newEvolutionCommand(cfg *config.Config) *cobra.Command {
 		Short: "Inspect and manage the agent self-evolution loop",
 	}
 
+	cmd.AddCommand(newEvolutionGateCommand(cfg))
 	cmd.AddCommand(newEvolutionStatusCommand(cfg))
 	cmd.AddCommand(newEvolutionHistoryCommand(cfg))
 	cmd.AddCommand(newEvolutionRollbackCommand(cfg))
@@ -36,7 +39,7 @@ func newEvolutionStatusCommand(cfg *config.Config) *cobra.Command {
 
 			fmt.Fprintf(out, "Evolution loop:   %v\n", cfg.Evolution.Enabled)
 			fmt.Fprintf(out, "Tasks per cycle:  %d\n", cfg.Evolution.TasksPerCycle)
-			fmt.Fprintf(out, "Pass threshold:   %.0f%%\n", cfg.Evolution.PassThreshold*100)
+			fmt.Fprintf(out, "Gate attempts:    %d\n", cfg.Evolution.GateAttempts)
 			fmt.Fprintf(out, "Max diff:         %.0f%%\n", cfg.Evolution.MaxDiffPercent*100)
 			fmt.Fprintf(out, "Benchmarks dir:   %s\n", cfg.Evolution.BenchmarksDir)
 			fmt.Fprintf(out, "Evolution dir:    %s\n", cfg.Evolution.EvolutionDir)
@@ -244,5 +247,36 @@ func newEvolutionMetricsCommand(cfg *config.Config) *cobra.Command {
 		},
 	}
 	cmd.Flags().IntVar(&limit, "limit", 50, "number of recent tasks to analyze")
+	return cmd
+}
+
+func newEvolutionGateCommand(cfg *config.Config) *cobra.Command {
+	var dir string
+	cmd := &cobra.Command{
+		Use: "gate --candidate <dir>", Short: "Compare a candidate HARNESS.md against the active harness", Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			store, err := storage.New(cfg.StoragePath)
+			if err != nil {
+				return fmt.Errorf("open storage: %w", err)
+			}
+			defer store.Close()
+			client, err := ai.NewClientWithDroid(cliProviderConfig(cfg))
+			if err != nil {
+				return err
+			}
+			result, err := evolution.NewGate(cfg, store, client).Run(cmd.Context(), dir)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "%s (held_in %+.2f pp, held_out %+.2f pp)\n", result.Decision, 100*result.DeltaHeldIn, 100*result.DeltaHeldOut)
+			if result.Decision != evolution.Accept {
+				return fmt.Errorf("gate rejected: %s", result.Decision)
+			}
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&dir, "candidate", "", "Directory containing HARNESS.md")
+	_ = cmd.MarkFlagRequired("candidate")
+	cmd.Flags().Bool("fail-on-reject", true, "Return non-zero on rejection (always enforced)")
 	return cmd
 }
