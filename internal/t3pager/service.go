@@ -296,11 +296,11 @@ func (s *Service) filterIncidentQuestions(threadID string, requestID string) boo
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	t, ok := s.threads[threadID]
-	if !ok || t.Gone() {
-		return false
-	}
 	if r := s.open[threadID][requestID]; r != nil && r.admissionKnown {
 		return r.incident
+	}
+	if !ok || t.Gone() {
+		return false
 	}
 	return s.incidentWatched(t)
 }
