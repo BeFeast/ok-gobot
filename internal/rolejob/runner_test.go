@@ -1,7 +1,6 @@
 package rolejob
 
 import (
-	"context"
 	"errors"
 	"net/url"
 	"os"
@@ -71,7 +70,6 @@ func TestAgentJobRunnerPersistsWorkerResultAndMetadata(t *testing.T) {
 	t.Parallel()
 
 	store := newRoleJobTestStore(t)
-	defer store.Close() //nolint:errcheck
 
 	const routeKey = "dm:42"
 	if err := store.SaveSessionRoute(storage.SessionRoute{SessionKey: routeKey, Channel: "telegram", ChatID: 42}); err != nil {
@@ -93,13 +91,13 @@ func TestAgentJobRunnerPersistsWorkerResultAndMetadata(t *testing.T) {
 		t.Fatalf("JobSpec failed: %v", err)
 	}
 
-	svc := jobruntime.NewJobService(store)
-	job, err := svc.StartDetached(context.Background(), spec, AgentJobRunner(hub, manifest, "Go programming news", opts))
+	svc, done := newRoleJobTestService(store)
+	job, err := svc.StartDetached(t.Context(), spec, AgentJobRunner(hub, manifest, "Go programming news", opts))
 	if err != nil {
 		t.Fatalf("StartDetached failed: %v", err)
 	}
 
-	finished := waitForRoleJobStatus(t, store, job.JobID, string(jobruntime.JobStatusSucceeded))
+	finished := waitForRoleJobStatus(t, store, done, job.JobID, string(jobruntime.JobStatusSucceeded))
 	if finished.Summary != "real worker result\n\nProof: https://example.com/report" {
 		t.Fatalf("Summary = %q, want worker result", finished.Summary)
 	}
@@ -158,7 +156,6 @@ func TestAgentJobRunnerPersistsFrontendVerifyArtifacts(t *testing.T) {
 	t.Parallel()
 
 	store := newRoleJobTestStore(t)
-	defer store.Close() //nolint:errcheck
 
 	root := t.TempDir()
 	shotPath := filepath.Join(root, "proof.png")
@@ -193,12 +190,12 @@ func TestAgentJobRunnerPersistsFrontendVerifyArtifacts(t *testing.T) {
 		t.Fatalf("JobSpec failed: %v", err)
 	}
 
-	svc := jobruntime.NewJobService(store)
-	job, err := svc.StartDetached(context.Background(), spec, AgentJobRunner(hub, manifest, "", opts))
+	svc, done := newRoleJobTestService(store)
+	job, err := svc.StartDetached(t.Context(), spec, AgentJobRunner(hub, manifest, "", opts))
 	if err != nil {
 		t.Fatalf("StartDetached failed: %v", err)
 	}
-	waitForRoleJobStatus(t, store, job.JobID, string(jobruntime.JobStatusSucceeded))
+	waitForRoleJobStatus(t, store, done, job.JobID, string(jobruntime.JobStatusSucceeded))
 
 	artifacts, err := store.ListJobArtifacts(job.JobID, 10)
 	if err != nil {
@@ -237,7 +234,6 @@ func TestAgentJobRunnerPropagatesWorkerError(t *testing.T) {
 	t.Parallel()
 
 	store := newRoleJobTestStore(t)
-	defer store.Close() //nolint:errcheck
 
 	manifest := &role.Manifest{Name: "researcher", Prompt: "Do work", Worker: "standard"}
 	hub := &fakeAgentHub{err: errors.New("worker failed")}
@@ -246,13 +242,13 @@ func TestAgentJobRunnerPropagatesWorkerError(t *testing.T) {
 		t.Fatalf("JobSpec failed: %v", err)
 	}
 
-	svc := jobruntime.NewJobService(store)
-	job, err := svc.StartDetached(context.Background(), spec, AgentJobRunner(hub, manifest, "", Options{}))
+	svc, done := newRoleJobTestService(store)
+	job, err := svc.StartDetached(t.Context(), spec, AgentJobRunner(hub, manifest, "", Options{}))
 	if err != nil {
 		t.Fatalf("StartDetached failed: %v", err)
 	}
 
-	finished := waitForRoleJobStatus(t, store, job.JobID, string(jobruntime.JobStatusFailed))
+	finished := waitForRoleJobStatus(t, store, done, job.JobID, string(jobruntime.JobStatusFailed))
 	if !strings.Contains(finished.Error, "worker failed") {
 		t.Fatalf("Error = %q, want worker failure", finished.Error)
 	}
@@ -262,7 +258,6 @@ func TestAgentJobRunnerPropagatesTimeout(t *testing.T) {
 	t.Parallel()
 
 	store := newRoleJobTestStore(t)
-	defer store.Close() //nolint:errcheck
 
 	manifest := &role.Manifest{Name: "researcher", Prompt: "Do work", Worker: "standard", MaxDuration: 30 * time.Millisecond}
 	hub := &fakeAgentHub{block: true}
@@ -271,13 +266,13 @@ func TestAgentJobRunnerPropagatesTimeout(t *testing.T) {
 		t.Fatalf("JobSpec failed: %v", err)
 	}
 
-	svc := jobruntime.NewJobService(store)
-	job, err := svc.StartDetached(context.Background(), spec, AgentJobRunner(hub, manifest, "", Options{}))
+	svc, done := newRoleJobTestService(store)
+	job, err := svc.StartDetached(t.Context(), spec, AgentJobRunner(hub, manifest, "", Options{}))
 	if err != nil {
 		t.Fatalf("StartDetached failed: %v", err)
 	}
 
-	finished := waitForRoleJobStatus(t, store, job.JobID, string(jobruntime.JobStatusTimedOut))
+	finished := waitForRoleJobStatus(t, store, done, job.JobID, string(jobruntime.JobStatusTimedOut))
 	if finished.Error == "" {
 		t.Fatal("expected timeout error to be stored")
 	}
@@ -291,35 +286,59 @@ func TestAgentJobRunnerPropagatesTimeout(t *testing.T) {
 
 func newRoleJobTestStore(t *testing.T) *storage.Store {
 	t.Helper()
-	store, err := storage.New(filepath.Join(t.TempDir(), "rolejob.db"))
+	// Keep real file-backed writes and migrations without paying for crash
+	// durability in a disposable test database.
+	store, err := storage.New(filepath.Join(t.TempDir(), "rolejob.db") + "?_synchronous=OFF")
 	if err != nil {
 		t.Fatalf("storage.New failed: %v", err)
 	}
+	t.Cleanup(func() {
+		if err := store.Close(); err != nil {
+			t.Errorf("close role job test store: %v", err)
+		}
+	})
 	return store
 }
 
-func waitForRoleJobStatus(t *testing.T, store *storage.Store, jobID, want string) *storage.Job {
+// Each fixture runs one job. JobService publishes its terminal observation
+// after persisting artifacts, evidence and status.
+type roleJobDone chan struct{}
+
+func (done roleJobDone) ObserveTask(string, string, bool, int, int64, int, []string) {
+	close(done)
+}
+
+func newRoleJobTestService(store *storage.Store) (*jobruntime.JobService, <-chan struct{}) {
+	svc := jobruntime.NewJobService(store)
+	done := make(roleJobDone)
+	svc.SetTaskObserver(done)
+	return svc, done
+}
+
+func waitForRoleJobStatus(t *testing.T, store *storage.Store, done <-chan struct{}, jobID, want string) *storage.Job {
 	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		job, err := store.GetJob(jobID)
-		if err != nil {
-			t.Fatalf("GetJob failed: %v", err)
-		}
-		if job != nil && job.Status == want {
-			return job
-		}
-		time.Sleep(10 * time.Millisecond)
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("job %s did not publish a terminal observation", jobID)
 	}
-	t.Fatalf("timed out waiting for job %s to reach status %s", jobID, want)
-	return nil
+	job, err := store.GetJob(jobID)
+	if err != nil {
+		t.Fatalf("GetJob failed: %v", err)
+	}
+	if job == nil {
+		t.Fatalf("job %s is missing after completion", jobID)
+	}
+	if job.Status != want {
+		t.Fatalf("job %s status = %q, want %q (error: %q)", jobID, job.Status, want, job.Error)
+	}
+	return job
 }
 
 func TestAgentJobRunnerAppliesCostTierUnderManifestFields(t *testing.T) {
 	t.Parallel()
 
 	store := newRoleJobTestStore(t)
-	defer store.Close() //nolint:errcheck
 
 	const routeKey = "dm:42"
 	if err := store.SaveSessionRoute(storage.SessionRoute{SessionKey: routeKey, Channel: "telegram", ChatID: 42}); err != nil {
@@ -350,11 +369,12 @@ func TestAgentJobRunnerAppliesCostTierUnderManifestFields(t *testing.T) {
 		t.Fatalf("JobSpec failed: %v", err)
 	}
 
-	svc := jobruntime.NewJobService(store)
-	if _, err := svc.StartDetached(context.Background(), spec, AgentJobRunner(hub, manifest, "", opts)); err != nil {
+	svc, done := newRoleJobTestService(store)
+	job, err := svc.StartDetached(t.Context(), spec, AgentJobRunner(hub, manifest, "", opts))
+	if err != nil {
 		t.Fatalf("StartDetached failed: %v", err)
 	}
-	waitForRequests(t, hub, 1)
+	waitForRoleJobStatus(t, store, done, job.JobID, string(jobruntime.JobStatusSucceeded))
 
 	req := hub.firstRequest(t)
 	if req.Job == nil {
@@ -372,7 +392,6 @@ func TestAgentJobRunnerManifestModelWinsOverTier(t *testing.T) {
 	t.Parallel()
 
 	store := newRoleJobTestStore(t)
-	defer store.Close() //nolint:errcheck
 
 	const routeKey = "dm:43"
 	if err := store.SaveSessionRoute(storage.SessionRoute{SessionKey: routeKey, Channel: "telegram", ChatID: 43}); err != nil {
@@ -401,11 +420,12 @@ func TestAgentJobRunnerManifestModelWinsOverTier(t *testing.T) {
 		t.Fatalf("JobSpec failed: %v", err)
 	}
 
-	svc := jobruntime.NewJobService(store)
-	if _, err := svc.StartDetached(context.Background(), spec, AgentJobRunner(hub, manifest, "", opts)); err != nil {
+	svc, done := newRoleJobTestService(store)
+	job, err := svc.StartDetached(t.Context(), spec, AgentJobRunner(hub, manifest, "", opts))
+	if err != nil {
 		t.Fatalf("StartDetached failed: %v", err)
 	}
-	waitForRequests(t, hub, 1)
+	waitForRoleJobStatus(t, store, done, job.JobID, string(jobruntime.JobStatusSucceeded))
 
 	req := hub.firstRequest(t)
 	if req.Job == nil || req.Job.Model != "claude-opus-4-5-20251101" {
@@ -413,23 +433,5 @@ func TestAgentJobRunnerManifestModelWinsOverTier(t *testing.T) {
 	}
 	if req.Job.Thinking != "high" {
 		t.Fatalf("Thinking = %q, tier must fill the empty field", req.Job.Thinking)
-	}
-}
-
-func waitForRequests(t *testing.T, hub *fakeAgentHub, want int) {
-	t.Helper()
-	deadline := time.After(5 * time.Second)
-	for {
-		hub.mu.Lock()
-		n := len(hub.requests)
-		hub.mu.Unlock()
-		if n >= want {
-			return
-		}
-		select {
-		case <-deadline:
-			t.Fatalf("timed out waiting for %d hub request(s)", want)
-		case <-time.After(10 * time.Millisecond):
-		}
 	}
 }

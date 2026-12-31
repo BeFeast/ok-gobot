@@ -1,7 +1,6 @@
 package bot
 
 import (
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -70,11 +69,7 @@ func TestFormatYouTubeKaraokeResultDoesNotLeakDirectory(t *testing.T) {
 }
 
 func TestYouTubeKaraokePrimaryArtifactPathPrefersKaraokeAudio(t *testing.T) {
-	store, err := storage.New(filepath.Join(t.TempDir(), "bot.db"))
-	if err != nil {
-		t.Fatalf("storage.New: %v", err)
-	}
-	t.Cleanup(func() { _ = store.Close() })
+	store := newBotTestStore(t)
 	if err := store.CreateJob(storage.Job{JobID: "job-karaoke", Kind: youtubeKaraokeKind, Status: "succeeded"}); err != nil {
 		t.Fatalf("CreateJob: %v", err)
 	}

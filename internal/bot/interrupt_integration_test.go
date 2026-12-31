@@ -371,23 +371,11 @@ func newInterruptTestBot(t *testing.T, tg *fakeTelegramAPI) (*Bot, *storage.Stor
 
 const botIntegrationWait = 45 * time.Second
 
-// Keep a separate file per test and normal SQLite locking, but skip disk
-// flushes for each migration and job write in these disposable databases.
-const botTestDSNOptions = "?_busy_timeout=30000&_synchronous=OFF"
-
 func newHubTestBot(t *testing.T, tg *fakeTelegramAPI, aiClient ai.Client, tool tools.Tool) (*Bot, *storage.Store) {
 	t.Helper()
 
 	root := t.TempDir()
-	store, err := storage.New(path.Join(root, "bot.db") + botTestDSNOptions)
-	if err != nil {
-		t.Fatalf("storage.New() error = %v", err)
-	}
-	t.Cleanup(func() {
-		if err := store.Close(); err != nil {
-			t.Fatalf("store.Close() error = %v", err)
-		}
-	})
+	store := newBotTestStore(t)
 
 	api, err := telebot.NewBot(telebot.Settings{
 		Token:       "TEST",

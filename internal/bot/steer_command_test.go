@@ -1,21 +1,14 @@
 package bot
 
 import (
-	"path/filepath"
 	"strings"
 	"testing"
 
 	"gopkg.in/telebot.v4"
-
-	"ok-gobot/internal/storage"
 )
 
 func TestHandleSteerCommandQueuesInputWithoutChangingQueueMode(t *testing.T) {
-	store, err := storage.New(filepath.Join(t.TempDir(), "bot.db"))
-	if err != nil {
-		t.Fatalf("storage.New() error = %v", err)
-	}
-	defer store.Close() //nolint:errcheck
+	store := newBotTestStore(t)
 
 	const chatID int64 = 77
 	if err := store.SetSessionOption(chatID, "queue_mode", "collect"); err != nil {
@@ -51,11 +44,7 @@ func TestHandleSteerCommandQueuesInputWithoutChangingQueueMode(t *testing.T) {
 }
 
 func TestHandleSteerCommandRequiresActiveRun(t *testing.T) {
-	store, err := storage.New(filepath.Join(t.TempDir(), "bot.db"))
-	if err != nil {
-		t.Fatalf("storage.New() error = %v", err)
-	}
-	defer store.Close() //nolint:errcheck
+	store := newBotTestStore(t)
 
 	bot := &Bot{store: store, queueManager: NewQueueManager()}
 	ctx := &fakeContext{msg: &telebot.Message{

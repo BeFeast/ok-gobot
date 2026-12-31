@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -79,11 +78,7 @@ func TestVideoSummaryRunnerWithoutVaultNotesWritesNothing(t *testing.T) {
 	defer server.Close()
 
 	vault := t.TempDir()
-	store, err := storage.New(filepath.Join(t.TempDir(), "bot.db"))
-	if err != nil {
-		t.Fatalf("storage.New: %v", err)
-	}
-	t.Cleanup(func() { _ = store.Close() })
+	store := newBotTestStore(t)
 	if err := store.CreateJob(storage.Job{JobID: "job-video", Kind: videoSummaryKind, Status: "running"}); err != nil {
 		t.Fatalf("CreateJob: %v", err)
 	}

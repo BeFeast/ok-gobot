@@ -302,11 +302,7 @@ func TestSendRoleJobFinalNotificationRetriesPlainTextWhenMarkdownFails(t *testin
 	}
 	api.Me = &telebot.User{ID: 1, Username: "okgobot", IsBot: true}
 
-	store, err := storage.New(filepath.Join(t.TempDir(), "bot.db"))
-	if err != nil {
-		t.Fatalf("storage.New() error = %v", err)
-	}
-	defer store.Close() //nolint:errcheck
+	store := newBotTestStore(t)
 
 	bot := &Bot{api: api, store: store}
 	bot.sendRoleJobFinalNotification(&telebot.Chat{ID: 99, Type: telebot.ChatPrivate}, storage.Job{
