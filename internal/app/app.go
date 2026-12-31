@@ -617,6 +617,7 @@ func (a *App) Start(ctx context.Context) error {
 	}
 
 	if evoEngine != nil {
+		b.RegisterEvolutionApprovals(evoEngine)
 		b.SetTaskObserver(evoEngine)
 	}
 

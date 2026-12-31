@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -77,7 +78,15 @@ func TestEvolutionProposeCommand(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var pauseDuringCompletion atomic.Bool
+	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if pauseDuringCompletion.Load() {
+			if err := store.SetEvolutionPaused(true); err != nil {
+				t.Errorf("pause evolution during completion: %v", err)
+			}
+		}
 		var req map[string]json.RawMessage
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req["tools"] != nil {
 			t.Errorf("expected text-only completion request: %v", err)
@@ -89,6 +98,34 @@ func TestEvolutionProposeCommand(t *testing.T) {
 	}))
 	defer server.Close()
 	cfg.AI.Provider, cfg.AI.BaseURL = "openai", server.URL
+	if err := store.SetEmergencyStopEnabled(true); err != nil {
+		t.Fatal(err)
+	}
+	if got := run(); !strings.Contains(got, "Proposals skipped (estop)") || calls.Load() != 0 {
+		t.Fatalf("estop should block completion, got %q and %d calls", got, calls.Load())
+	}
+	if err := store.SetEmergencyStopEnabled(false); err != nil {
+		t.Fatal(err)
+	}
+	pauseDuringCompletion.Store(true)
+	if got := run(); !strings.Contains(got, "Proposals skipped (paused)") || calls.Load() != 1 {
+		t.Fatalf("pause should drop in-flight proposals, got %q and %d calls", got, calls.Load())
+	}
+	if _, err := os.Stat(filepath.Join(output, "candidates")); !os.IsNotExist(err) {
+		t.Fatalf("paused run created candidate artifacts: %v", err)
+	}
+	events, err = store.ListEvidenceEvents(storage.ProposalEvidenceSession, 10)
+	if err != nil || len(events) != 0 {
+		t.Fatalf("unexpected frozen proposal evidence: %v, %v", events, err)
+	}
+	gateEvents, err := store.ListEvidenceEvents("evolution", 10)
+	if err != nil || len(gateEvents) != 2 {
+		t.Fatalf("expected evidence for both blocked stages: %v, %v", gateEvents, err)
+	}
+	pauseDuringCompletion.Store(false)
+	if err := store.SetEvolutionPaused(false); err != nil {
+		t.Fatal(err)
+	}
 	if got := run(); !strings.Contains(got, "Created 1 proposal") {
 		t.Fatalf("unexpected output: %q", got)
 	}

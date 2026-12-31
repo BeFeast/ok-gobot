@@ -41,9 +41,12 @@ type Request struct {
 	Width     int
 	// OpenClient is lazy so the no-patterns path needs neither a workspace nor provider credentials.
 	OpenClient func() (Client, error)
+	// CheckStage can stop generation or persistence when the operator freezes evolution.
+	CheckStage func() (string, error)
 }
 
 type Result struct {
+	SkipReason string
 	NoPatterns bool
 	CycleID    string
 	Count      int
@@ -67,6 +70,17 @@ Preserve successful workflows and use the prior outcomes to avoid repeating reje
 Return [] when there is no justified change.`
 
 func Run(ctx context.Context, store Store, req Request) (result Result, err error) {
+	checkStage := func() error {
+		if req.CheckStage == nil {
+			return nil
+		}
+		reason, err := req.CheckStage()
+		result.SkipReason = reason
+		return err
+	}
+	if err := checkStage(); err != nil || result.SkipReason != "" {
+		return result, err
+	}
 	patterns, err := store.ListWeaknessPatterns(ctx)
 	if err != nil {
 		return result, fmt.Errorf("load stored failure patterns: %w", err)
@@ -94,6 +108,9 @@ func Run(ctx context.Context, store Store, req Request) (result Result, err erro
 		return result, err
 	}
 
+	if err := checkStage(); err != nil || result.SkipReason != "" {
+		return result, err
+	}
 	client, err := req.OpenClient()
 	if err != nil {
 		return result, fmt.Errorf("initialize proposal client: %w", err)
@@ -106,6 +123,10 @@ func Run(ctx context.Context, store Store, req Request) (result Result, err erro
 		return result, fmt.Errorf("generate HARNESS.md proposals: %w", err)
 	}
 	if err := ctx.Err(); err != nil {
+		return result, err
+	}
+
+	if err := checkStage(); err != nil || result.SkipReason != "" {
 		return result, err
 	}
 
@@ -151,6 +172,9 @@ func Run(ctx context.Context, store Store, req Request) (result Result, err erro
 			continue
 		}
 
+		if err := checkStage(); err != nil || result.SkipReason != "" {
+			return result, err
+		}
 		if cycleDir == "" {
 			root := filepath.Join(req.OutputDir, "candidates")
 			if err := os.MkdirAll(root, 0700); err != nil {

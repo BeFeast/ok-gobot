@@ -271,6 +271,16 @@ func newEvolutionMineCommand(cfg *config.Config) *cobra.Command {
 			}
 			defer store.Close() //nolint:errcheck
 
+			// Explicit CLI mining is available with the automatic loop disabled.
+			reason, err := evolution.CheckStage(true, store, "mine")
+			if err != nil {
+				return fmt.Errorf("check mining gate: %w", err)
+			}
+			if reason != "" {
+				fmt.Fprintf(cmd.OutOrStdout(), "Mining skipped (%s).\n", reason)
+				return nil
+			}
+
 			until := time.Now()
 			patterns, err := evolution.MineWeaknesses(cmd.Context(), store, nil, until.Add(-since), until)
 			if err != nil {
@@ -326,12 +336,14 @@ func newEvolutionProposeCommand(cfg *config.Config) *cobra.Command {
 				return fmt.Errorf("open storage: %w", err)
 			}
 			defer store.Close()
-			result, err := proposer.Run(cmd.Context(), store, proposer.NewConfigured(cfg))
+			result, err := evolution.Propose(cmd.Context(), store, proposer.NewConfigured(cfg))
 			if err != nil {
 				return err
 			}
 			out := cmd.OutOrStdout()
 			switch {
+			case result.SkipReason != "" && result.Count == 0:
+				fmt.Fprintf(out, "Proposals skipped (%s).\n", result.SkipReason)
 			case result.NoPatterns:
 				fmt.Fprintln(out, "No stored failure patterns. No proposals created.")
 			case result.Count == 0:

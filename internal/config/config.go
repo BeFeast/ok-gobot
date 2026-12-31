@@ -240,14 +240,15 @@ type MaestroConfig struct {
 
 // EvolutionConfig holds self-evolution loop configuration.
 type EvolutionConfig struct {
-	TraceRetentionDays int     `mapstructure:"trace_retention_days"` // Days to keep tool traces
-	Enabled            bool    `mapstructure:"enabled"`              // Enable automatic self-evolution (default false)
-	ProposalWidth      int     `mapstructure:"proposal_width"`       // Maximum HARNESS.md proposals per cycle (default 3)
-	TasksPerCycle      int     `mapstructure:"tasks_per_cycle"`      // Tasks before triggering evolution analysis (default 50)
-	PassThreshold      float64 `mapstructure:"pass_threshold"`       // Benchmark pass rate to promote candidate (default 0.8)
-	MaxDiffPercent     float64 `mapstructure:"max_diff_percent"`     // Prompt diff % requiring human approval (default 0.2)
-	BenchmarksDir      string  `mapstructure:"benchmarks_dir"`       // Directory containing benchmark task files (default: ./benchmarks)
-	EvolutionDir       string  `mapstructure:"evolution_dir"`        // Directory for versioned agent configs
+	Enabled              bool    `mapstructure:"enabled"`          // Enable automatic self-evolution (default false)
+	TasksPerCycle        int     `mapstructure:"tasks_per_cycle"`  // Tasks before triggering evolution analysis (default 50)
+	PassThreshold        float64 `mapstructure:"pass_threshold"`   // Benchmark pass rate to promote candidate (default 0.8)
+	MaxDiffPercent       float64 `mapstructure:"max_diff_percent"` // Hard cap on prompt diff fraction (default 0.2)
+	ApprovalTimeoutHours int     `mapstructure:"approval_timeout_hours"`
+	BenchmarksDir        string  `mapstructure:"benchmarks_dir"` // Directory containing benchmark task files (default: ./benchmarks)
+	EvolutionDir         string  `mapstructure:"evolution_dir"`  // Directory for versioned agent configs
+	TraceRetentionDays   int     `mapstructure:"trace_retention_days"`
+	ProposalWidth        int     `mapstructure:"proposal_width"` // Maximum HARNESS.md proposals per cycle (default 3)
 }
 
 // Config holds all application configuration
@@ -749,6 +750,7 @@ func Load() (*Config, error) {
 	v.SetDefault("evolution.proposal_width", 3)
 	v.SetDefault("evolution.pass_threshold", 0.8)
 	v.SetDefault("evolution.max_diff_percent", 0.2)
+	v.SetDefault("evolution.approval_timeout_hours", 24)
 	v.SetDefault("evolution.benchmarks_dir", "./benchmarks")
 	v.SetDefault("evolution.evolution_dir", "~/.ok-gobot/evolution")
 
@@ -951,6 +953,7 @@ func LoadFrom(configPath string) (*Config, error) {
 	v.SetDefault("evolution.proposal_width", 3)
 	v.SetDefault("evolution.pass_threshold", 0.8)
 	v.SetDefault("evolution.max_diff_percent", 0.2)
+	v.SetDefault("evolution.approval_timeout_hours", 24)
 	v.SetDefault("evolution.benchmarks_dir", "./benchmarks")
 	v.SetDefault("evolution.evolution_dir", "~/.ok-gobot/evolution")
 
