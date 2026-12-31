@@ -90,6 +90,10 @@ func (e *Engine) promote(candidate *CandidateMutation, score float64, current *s
 		gate += fmt.Sprintf(" delta %+.2f", score-current.BenchmarkScore)
 	}
 	card := ApprovalCard{ID: id, Pattern: strings.Join(candidate.Patterns, ", "), Section: "candidate.md / Proposed Adjustments", Diff: candidate.PromptDiff, Gate: gate}
+	if candidate.Directory != "" {
+		card.Section = "HARNESS.md"
+		card.Gate = "accept"
+	}
 	send := e.notify
 	go func() {
 		if err := send(card); err != nil {

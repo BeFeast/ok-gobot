@@ -189,9 +189,12 @@ attached to the live runtime and does not affect prompts or behavior.
 
 ### 7.3 Self-Evolution (Experimental)
 
-When enabled, the experimental engine observes task metrics and can write
-analysis notes. It does not evaluate changes with a live model or change the
-prompts used at runtime.
+An eligible cycle checks `evolution_dir/candidate/` for a complete proposal.
+Stage the full replacement in `candidate.md`, its `audit.json`, and the split
+benchmark `gate-report.json`. Only `decision: accept` reaches review. The
+producer should replace or remove this directory after review. Without a
+staged directory, heuristic analysis notes remain advisory and create no
+active harness version.
 
 `evolution.enabled` defaults to false. The cycle, mining, proposal, benchmark,
 promotion and apply stages check both `app_state` flags (`estop_enabled` and
@@ -207,7 +210,20 @@ it. Missing delivery never grants approval. The cycle and callbacks check expiry
 (`evolution.approval_timeout_hours`, default 24 to cover one daily review window).
 The `evolution` evidence timeline records decisions, sources and UTC timestamps.
 
-**Files:** `internal/evolution/engine.go`, `internal/evolution/approval.go`,
+Approval rechecks all three files and the live document against the reviewed
+inputs. Each `evolution_dir/vN/` stores the previous HARNESS.md, audit, and a
+manifest with SHA-256 hashes, gate report and parent version. An atomic rename
+publishes the new document to the soul workspace for hot reload. SQLite tracks
+the applied hash, manifest hash and evidence. A failed commit restores the
+previous bytes. A process crash between rename and commit can leave drift.
+Use `ok-gobot evolution status` to compare the live hash with the active row.
+
+`ok-gobot evolution rollback` restores the latest pre-apply snapshot.
+`rollback vN` undoes vN and its active descendants. An absent original override
+returns to the embedded default. Rollback verifies snapshot integrity before
+writing and remains available with evolution disabled, paused or stopped.
+
+**Files:** `internal/evolution/engine.go`, `internal/evolution/harness.go`, `internal/evolution/approval.go`,
 `internal/bot/evolution_approval.go`, `internal/storage/proposal.go`
 
 ### 7.4 Agent Lifecycle Hooks

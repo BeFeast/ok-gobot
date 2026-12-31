@@ -114,3 +114,6 @@ func (l *Loader) promptHarness() map[string]string {
 	}
 	return sections
 }
+
+// DefaultHarness returns the effective document when the workspace has no HARNESS.md.
+func DefaultHarness() string { return defaultHarness }
