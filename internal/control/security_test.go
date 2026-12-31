@@ -94,7 +94,12 @@ func TestWebSocketRejectsUnconfiguredOriginWithValidToken(t *testing.T) {
 }
 
 func TestMissionArtifactDisposition(t *testing.T) {
-	store := newControlTestStore(t)
+	dir := t.TempDir()
+	store, err := storage.New(filepath.Join(dir, "jobs.db") + "?_synchronous=OFF")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.Close() })
 	if err := store.CreateJob(storage.Job{JobID: "job-test", Kind: "task", Status: "succeeded"}); err != nil {
 		t.Fatal(err)
 	}
