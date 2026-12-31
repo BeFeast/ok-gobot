@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -274,7 +275,11 @@ func TestControlServerHandlesTUISessionCommands(t *testing.T) {
 }
 
 func TestControlServerListsJobArtifactsWithDisplayMetadata(t *testing.T) {
-	store := newControlTestStore(t)
+	store, err := storage.New(filepath.Join(t.TempDir(), "jobs.db") + "?_synchronous=OFF")
+	if err != nil {
+		t.Fatalf("storage.New: %v", err)
+	}
+	defer store.Close() //nolint:errcheck
 
 	if err := store.CreateJob(storage.Job{JobID: "job-proof", Kind: "task", Status: "succeeded", Description: "proof job"}); err != nil {
 		t.Fatalf("CreateJob: %v", err)
