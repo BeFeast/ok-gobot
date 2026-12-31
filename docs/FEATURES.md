@@ -222,8 +222,8 @@ Experimental failure analysis exists, but the live runtime does not attach the r
 
 **Files:** `internal/agent/reflection.go`
 
-### Self-Evolution (Not Shipped)
-The optional experimental engine records task metrics and can write analysis notes, but it does not change live prompts or behavior.
+### Self-Evolution (Experimental)
+The optional engine can apply a benchmark-accepted HARNESS.md after Telegram approval. See [versioning and rollback](ARCHITECTURE.md#73-self-evolution-experimental).
 
 **CLI:** `ok-gobot evolution` -- check status and history.
 

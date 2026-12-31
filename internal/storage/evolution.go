@@ -3,7 +3,11 @@ package storage
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"time"
+
+	"ok-gobot/internal/evidence"
 )
 
 // EvolutionMetric records per-task execution metrics for the evolution loop.
@@ -66,6 +70,11 @@ func evolutionMigrations() []string {
 			promoted_at     DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
 			rolled_back_at  DATETIME NOT NULL DEFAULT '',
 			notes           TEXT NOT NULL DEFAULT ''
+		)`,
+		`CREATE TABLE IF NOT EXISTS evolution_snapshots (
+			version INTEGER PRIMARY KEY REFERENCES evolution_versions(version),
+			proposal_id INTEGER NOT NULL UNIQUE REFERENCES proposal_decision(id),
+			manifest_hash TEXT NOT NULL
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_evolution_versions_version ON evolution_versions(version)`,
 	}
@@ -168,32 +177,86 @@ func scanMetrics(rows *sql.Rows) ([]EvolutionMetric, error) {
 	return out, rows.Err()
 }
 
-// RecordEvolutionVersion persists a new agent version after a successful gate pass.
-func (s *Store) RecordEvolutionVersion(v EvolutionVersion) (int64, error) {
-	res, err := s.db.Exec(`
-		INSERT INTO evolution_versions (version, config_hash, benchmark_score, promoted_at, notes)
-		VALUES (?, ?, ?, ?, ?)
-	`,
-		v.Version,
-		v.ConfigHash,
-		v.BenchmarkScore,
-		time.Now().UTC().Format("2006-01-02 15:04:05"),
-		v.Notes,
-	)
-	if err != nil {
-		return 0, err
-	}
-	return res.LastInsertId()
+func (s *Store) EvolutionManifestHash(version int) (string, error) {
+	var hash string
+	err := s.db.QueryRow("SELECT manifest_hash FROM evolution_snapshots WHERE version=?", version).Scan(&hash)
+	return hash, err
 }
 
-// MarkVersionRolledBack sets the rolled_back_at timestamp for a version.
-func (s *Store) MarkVersionRolledBack(version int) error {
-	_, err := s.db.Exec(`
-		UPDATE evolution_versions
-		SET rolled_back_at = ?
-		WHERE version = ?
-	`, time.Now().UTC().Format("2006-01-02 15:04:05"), version)
-	return err
+// EvolutionFlags reads the existing safety flags under the version write lock.
+type EvolutionFlags struct{ tx *sql.Tx }
+
+func (f EvolutionFlags) IsEmergencyStopEnabled() (bool, error) {
+	stopped, _, err := flagState(f.tx, emergencyStopStateKey)
+	return stopped, err
+}
+
+func (f EvolutionFlags) IsEvolutionPaused() (bool, error) {
+	paused, _, err := flagState(f.tx, evolutionPausedKey)
+	return paused, err
+}
+
+type EvolutionChange struct {
+	Active       int
+	Version      EvolutionVersion
+	ProposalID   int64 // zero restores the pre-apply snapshot
+	Parent       int
+	ManifestHash string
+}
+
+// CommitEvolution serializes CLI and runtime writers. Stage the ledger before
+// publishing, then compensate the rename if SQLite cannot commit.
+func (s *Store) CommitEvolution(change EvolutionChange, publish func(EvolutionFlags) error, undo func() error) error {
+	active, v, proposalID := change.Active, change.Version, change.ProposalID
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	// Acquire the SQLite write lock before checking the active version.
+	if _, err = tx.Exec("UPDATE evolution_versions SET notes=notes WHERE 0"); err != nil {
+		return err
+	}
+	var current int
+	if err = tx.QueryRow(`SELECT COALESCE(MAX(version),0) FROM evolution_versions WHERE rolled_back_at=''`).Scan(&current); err != nil {
+		return err
+	}
+	if current != active {
+		return errors.New("active evolution version changed")
+	}
+	event := evidence.Event{SessionKey: "evolution", CreatedAt: time.Now().UTC().Format(time.RFC3339Nano), Payload: map[string]any{"version": v.Version, "previous": active}}
+	if proposalID != 0 {
+		event.Type = evidence.EventEvolutionApply
+		event.Payload["proposal_id"] = proposalID
+		_, err = tx.Exec(`INSERT INTO evolution_versions(version,config_hash,benchmark_score,notes) VALUES(?,?,?,?)`, v.Version, v.ConfigHash, v.BenchmarkScore, v.Notes)
+		if err != nil {
+			return err
+		}
+		var id int64
+		err = tx.QueryRow(`INSERT INTO evolution_snapshots(version,proposal_id,manifest_hash)
+			SELECT ?,id,? FROM proposal_decision WHERE id=? AND decision='approve' AND status='approved' RETURNING proposal_id`, v.Version, change.ManifestHash, proposalID).Scan(&id)
+		if err != nil {
+			return fmt.Errorf("record approved snapshot: %w", err)
+		}
+	} else {
+		event.Type = evidence.EventEvolutionRollback
+		event.Payload["active"] = change.Parent
+		_, err = tx.Exec(`UPDATE evolution_versions SET rolled_back_at=CURRENT_TIMESTAMP
+			WHERE version>=? AND rolled_back_at=''`, v.Version)
+		if err != nil {
+			return err
+		}
+	}
+	if _, err = insertEvidenceEvent(tx, event); err != nil {
+		return err
+	}
+	if err = publish(EvolutionFlags{tx}); err != nil {
+		return err
+	}
+	if err = tx.Commit(); err != nil {
+		return errors.Join(err, undo())
+	}
+	return nil
 }
 
 // GetLatestEvolutionVersion returns the most recently promoted (and not rolled back) version.

@@ -265,7 +265,7 @@ func newRolesRunCommand(cfg *config.Config, deps roleRunDeps) *cobra.Command {
 
 			js := runtime.NewJobService(store)
 			if cfg.Evolution.Enabled {
-				js.SetTaskObserver(evolution.NewConfigured(cfg.Evolution, store))
+				js.SetTaskObserver(evolution.NewConfigured(cfg, store))
 			}
 			job, err := js.StartDetached(cmd.Context(), spec, rolejob.AgentJobRunner(submitter, m, input, opts))
 			if err != nil {

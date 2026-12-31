@@ -1,7 +1,6 @@
 package rolejob
 
 import (
-	"context"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -33,7 +32,6 @@ func TestMagicDemoSmoke_ProvesEndToEndControlPath(t *testing.T) {
 	t.Parallel()
 
 	store := newRoleJobTestStore(t)
-	defer store.Close() //nolint:errcheck
 
 	const adminChatID = int64(99)
 	const sessionKey = "dm:99"
@@ -97,20 +95,17 @@ func TestMagicDemoSmoke_ProvesEndToEndControlPath(t *testing.T) {
 		t.Fatalf("spec.RoleName = %q, want prototype-builder", spec.RoleName)
 	}
 
-	svc := jobruntime.NewJobService(store)
+	svc, done := newRoleJobTestService(store)
 	svc.SetArtifactRoots([]string{artifactRoot})
 
-	job, err := svc.StartDetached(context.Background(), spec, AgentJobRunner(hub, manifest, brief, opts))
+	job, err := svc.StartDetached(t.Context(), spec, AgentJobRunner(hub, manifest, brief, opts))
 	if err != nil {
 		t.Fatalf("StartDetached failed: %v", err)
 	}
 
 	// 1. Job reaches a terminal succeeded status, mirroring the ✅ icon shown
 	//    by /job in the demo doc.
-	finished := waitForRoleJobStatus(t, store, job.JobID, string(jobruntime.JobStatusSucceeded))
-	if finished.Status != string(jobruntime.JobStatusSucceeded) {
-		t.Fatalf("final status = %q, want succeeded", finished.Status)
-	}
+	finished := waitForRoleJobStatus(t, store, done, job.JobID, string(jobruntime.JobStatusSucceeded))
 
 	// 2. The summary stored on the durable job is the worker's real output, not
 	//    a stub. This is what the Telegram final notification surfaces.

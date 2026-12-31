@@ -202,7 +202,7 @@ func (g Executor) baseline(ctx context.Context, doc string, splits BenchmarkSpli
 	}
 	// Include the actual prompt and frozen inputs even for unversioned workspaces.
 	hash := sha256.New()
-	if err := json.NewEncoder(hash).Encode([]any{"gate-v1", version, doc, g.Backend, g.Attempts, splits}); err != nil {
+	if err := json.NewEncoder(hash).Encode([]any{"gate-v2", version, doc, g.Backend, g.Attempts, splits}); err != nil {
 		return reports, err
 	}
 	key := fmt.Sprintf("%x", hash.Sum(nil))

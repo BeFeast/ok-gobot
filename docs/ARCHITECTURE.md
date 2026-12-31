@@ -189,8 +189,12 @@ attached to the live runtime and does not affect prompts or behavior.
 
 ### 7.3 Self-Evolution (Experimental)
 
-The optional observer records metrics and generates analysis notes. Notes alone
-cannot pass the gate. Applying a proposed harness is a separate operation.
+An eligible cycle checks `evolution_dir/candidate/` for a complete proposal.
+Stage the full replacement in `candidate.md`, its `audit.json`, and the split
+benchmark `gate-report.json`. Only `decision: accept` reaches review. The
+producer should replace or remove this directory after review. Without a
+staged directory, heuristic analysis notes remain advisory and create no
+active harness version.
 
 `evolution.enabled` defaults to false. The cycle, mining, proposal, benchmark,
 promotion and apply stages check both `app_state` flags (`estop_enabled` and
@@ -217,8 +221,9 @@ and the candidate on the same frozen `splits.yaml`. Each attempt gets a fresh
 workspace and only a relative-path artifact writer. All attempts for a task
 share two minutes and a 64,000-token budget. Usage is checked after each
 provider response and estimated when missing. An overrun aborts the gate.
-A task passes if one attempt satisfies every check. SQLite caches baseline
-reports by active version, document, benchmark inputs, backend and attempts.
+A task stops at the first attempt that satisfies every check. SQLite caches
+baseline reports by active version, document, benchmark inputs, backend and
+attempts.
 
 Exit zero requires no decrease on either split and an increase on at least
 one. Rejection always returns nonzero, as do input and execution errors.
@@ -228,7 +233,20 @@ one. Rejection always returns nonzero, as do input and execution errors.
 attempts. The evidence session `evolution:gate` records each `gate_result`.
 Neither artifact includes model responses or the hidden task prompts.
 
-**Files:** `internal/evolution/engine.go`, `internal/evolution/approval.go`,
+Approval rechecks all three files and the live document against the reviewed
+inputs. Each `evolution_dir/vN/` stores the previous HARNESS.md, audit, and a
+manifest with SHA-256 hashes, gate report and parent version. An atomic rename
+publishes the new document to the soul workspace for hot reload. SQLite tracks
+the applied hash, manifest hash and evidence. A failed commit restores the
+previous bytes. A process crash between rename and commit can leave drift.
+Use `ok-gobot evolution status` to compare the live hash with the active row.
+
+`ok-gobot evolution rollback` restores the latest pre-apply snapshot.
+`rollback vN` undoes vN and its active descendants. An absent original override
+returns to the embedded default. Rollback verifies snapshot integrity before
+writing and remains available with evolution disabled, paused or stopped.
+
+**Files:** `internal/evolution/engine.go`, `internal/evolution/harness.go`, `internal/evolution/approval.go`,
 `internal/bot/evolution_approval.go`, `internal/storage/proposal.go`
 
 ### 7.4 Agent Lifecycle Hooks

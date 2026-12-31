@@ -15,7 +15,6 @@ package bot
 
 import (
 	"context"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -26,7 +25,6 @@ import (
 	"ok-gobot/internal/agent"
 	"ok-gobot/internal/ai"
 	"ok-gobot/internal/config"
-	"ok-gobot/internal/storage"
 	"ok-gobot/internal/tools"
 )
 
@@ -91,11 +89,7 @@ func newChatPolicyTestBot(t *testing.T, tg *fakeTelegramAPI, groupMode string) (
 	t.Helper()
 
 	root := t.TempDir()
-	store, err := storage.New(filepath.Join(root, "bot.db") + botTestDSNOptions)
-	if err != nil {
-		t.Fatalf("storage.New() error = %v", err)
-	}
-	t.Cleanup(func() { _ = store.Close() })
+	store := newBotTestStore(t)
 
 	api, err := telebot.NewBot(telebot.Settings{
 		Token:   "TEST",
@@ -237,11 +231,7 @@ func TestDirectMessagePolicy_EveryMessageIsAnAgentTurn(t *testing.T) {
 // TestGroupPolicy_OnlyMentionsAndRepliesAreAnswered pins the group half of the
 // policy: standby groups answer @-mentions and replies to the bot, nothing else.
 func TestGroupPolicy_OnlyMentionsAndRepliesAreAnswered(t *testing.T) {
-	store, err := storage.New(filepath.Join(t.TempDir(), "bot.db"))
-	if err != nil {
-		t.Fatalf("storage.New() error = %v", err)
-	}
-	defer store.Close() //nolint:errcheck
+	store := newBotTestStore(t)
 
 	gm := NewGroupManager(store, "standby", "okgobot")
 	group := &telebot.Chat{ID: -100, Type: telebot.ChatGroup}

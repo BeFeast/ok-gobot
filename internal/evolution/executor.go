@@ -3,6 +3,7 @@ package evolution
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 
 	"ok-gobot/internal/agent"
 	"ok-gobot/internal/ai"
+	"ok-gobot/internal/delegation"
 	"ok-gobot/internal/reliability"
 	"ok-gobot/internal/tools"
 )
@@ -42,21 +44,22 @@ func (g Executor) runTask(parent context.Context, doc string, task CheckedBenchm
 		if failure == "" {
 			result.Outcome = reliability.OutcomeMergeReady
 			result.FailureCategory = reliability.CategoryNone
-		} else {
-			event.Status = reliability.EventStatusFailed
-			event.Detail = failure
-			failures = append(failures, fmt.Sprintf("%d: %s", i, failure))
+			result.Reason = "all checks passed"
+			result.Lifecycle = append(result.Lifecycle, event)
+			break
 		}
+		event.Status = reliability.EventStatusFailed
+		event.Detail = failure
 		result.Lifecycle = append(result.Lifecycle, event)
+		failures = append(failures, fmt.Sprintf("%d: %s", i, failure))
 	}
-	result.Reason = "all checks passed"
-	if len(failures) > 0 {
+	if result.Outcome == reliability.OutcomeBlocked {
 		result.Reason = "failed checks by attempt: " + strings.Join(failures, ", ")
 	}
 	return result, ctx.Err()
 }
 
-func runAttempt(ctx context.Context, client ai.Client, doc string, task CheckedBenchmarkTask) (string, error) {
+func runAttempt(ctx context.Context, client *budgetClient, doc string, task CheckedBenchmarkTask) (string, error) {
 	dir, err := os.MkdirTemp("", "evolution-*")
 	if err != nil {
 		return "", err
@@ -87,11 +90,21 @@ func runAttempt(ctx context.Context, client ai.Client, doc string, task CheckedB
 	runner := agent.NewToolCallingAgent(client, registry, personality)
 	runner.SetMaxToolCalls(8)
 	response, err := runner.ProcessRequest(ctx, task.Description, "")
+	if client.failure != nil {
+		return "", client.failure
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	if err != nil {
+		var budgetErr *delegation.BudgetExceededError
+		if errors.As(err, &budgetErr) && budgetErr.Reason == delegation.LimitToolCalls {
+			return "tool call limit reached", nil
+		}
 		return "", err
 	}
 	if response.IsFallback {
-		return "", fmt.Errorf("incomplete agent response")
+		return "incomplete agent response", nil
 	}
 	for i, c := range task.Checks {
 		var ok bool
@@ -156,10 +169,15 @@ func (b *budgetClient) Complete(context.Context, []ai.Message) (string, error) {
 }
 func (b *budgetClient) CompleteWithTools(ctx context.Context, messages []ai.ChatMessage, defs []ai.ToolDefinition) (*ai.ChatCompletionResponse, error) {
 	response, err := b.complete(ctx, messages, defs)
-	b.failure = err
+	if b.failure == nil && err != nil {
+		b.failure = err
+	}
 	return response, err
 }
 func (b *budgetClient) complete(ctx context.Context, messages []ai.ChatMessage, defs []ai.ToolDefinition) (*ai.ChatCompletionResponse, error) {
+	if b.failure != nil {
+		return nil, b.failure
+	}
 	counter := agent.NewTokenCounter()
 	input, err := json.Marshal([]any{messages, defs})
 	if err != nil {

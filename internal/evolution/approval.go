@@ -70,14 +70,12 @@ func (e *Engine) promote(candidate *CandidateMutation, result GateResult) (strin
 	if result.Decision != Accept {
 		return "", errors.New("promotion requires an accepted non-regression gate")
 	}
-	candidate.GateResult = &result
-	score := (result.Candidate.HeldIn + result.Candidate.HeldOut) / 2
 	data, err := json.Marshal(candidate)
 	if err != nil {
 		return "", err
 	}
 	oversized := candidate.PromptDiffPercent > e.cfg.MaxDiffPercent
-	id, err := e.store.CreateProposal(string(data), score, oversized)
+	id, err := e.store.CreateProposal(string(data), result.Candidate.HeldOut, oversized)
 	if err != nil {
 		return "", err
 	}
@@ -90,8 +88,8 @@ func (e *Engine) promote(candidate *CandidateMutation, result GateResult) (strin
 	if e.notify == nil {
 		return "hold", errors.New("no approval sender configured")
 	}
-	gate := fmt.Sprintf("held_in %+.2f pp, held_out %+.2f pp", 100*result.DeltaHeldIn, 100*result.DeltaHeldOut)
-	card := ApprovalCard{ID: id, Pattern: strings.Join(candidate.Patterns, ", "), Section: "candidate.md / Proposed Adjustments", Diff: candidate.PromptDiff, Gate: gate}
+	gate := fmt.Sprintf("%s (held_in %+.2f pp, held_out %+.2f pp)", Accept, 100*result.DeltaHeldIn, 100*result.DeltaHeldOut)
+	card := ApprovalCard{ID: id, Pattern: strings.Join(candidate.Patterns, ", "), Section: harness, Diff: candidate.PromptDiff, Gate: gate}
 	send := e.notify
 	go func() {
 		if err := send(card); err != nil {
@@ -130,7 +128,7 @@ func (e *Engine) ResolveApproval(id int64, approve bool) error {
 	if err := json.Unmarshal([]byte(proposal.Candidate), &candidate); err != nil {
 		return err
 	}
-	if candidate.GateResult == nil || candidate.GateResult.Decision != Accept {
+	if candidate.Directory == "" || candidate.Files["gate-report.json"] == "" {
 		if err := e.store.DecideProposal(id, "gate-required", now); err != nil {
 			return err
 		}

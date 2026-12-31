@@ -68,11 +68,7 @@ func TestSkillSuggestCommand_ReportsInvalidJobState(t *testing.T) {
 func newSkillSuggestCommandTestBot(t *testing.T, adminID int64) (*Bot, string, *storage.Store) {
 	t.Helper()
 	soul := t.TempDir()
-	store, err := storage.New(filepath.Join(t.TempDir(), "bot.db"))
-	if err != nil {
-		t.Fatalf("storage.New: %v", err)
-	}
-	t.Cleanup(func() { _ = store.Close() })
+	store := newBotTestStore(t)
 	bot := &Bot{
 		store:  store,
 		memory: agent.NewMemory(soul),

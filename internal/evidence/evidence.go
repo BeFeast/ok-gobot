@@ -11,23 +11,25 @@ import (
 )
 
 const (
-	EventGateResult       = "gate_result"
-	EventPreflight        = "preflight"
-	EventBackendModel     = "backend_model"
-	EventWorkspace        = "workspace"
-	EventCommand          = "command"
-	EventPullRequest      = "pull_request"
-	EventCheckRollup      = "check_rollup"
-	EventReviewFeedback   = "review_feedback"
-	EventRetryDecision    = "retry_decision"
-	EventFinalDecision    = "final_decision"
-	EventJob              = "job_event"
-	EventArtifact         = "artifact"
-	EventProposalDecision = "proposal_decision"
-	EventEvolutionSkipped = "evolution_skipped"
-	EventTraceSummary     = "trace_summary"
-	EventWeaknessReport   = "weakness_report"
-	EventFailureSource    = "failure_source"
+	EventGateResult        = "gate_result"
+	EventPreflight         = "preflight"
+	EventBackendModel      = "backend_model"
+	EventWorkspace         = "workspace"
+	EventCommand           = "command"
+	EventPullRequest       = "pull_request"
+	EventCheckRollup       = "check_rollup"
+	EventReviewFeedback    = "review_feedback"
+	EventRetryDecision     = "retry_decision"
+	EventFinalDecision     = "final_decision"
+	EventJob               = "job_event"
+	EventArtifact          = "artifact"
+	EventProposalDecision  = "proposal_decision"
+	EventEvolutionApply    = "apply"
+	EventEvolutionRollback = "rollback"
+	EventEvolutionSkipped  = "evolution_skipped"
+	EventTraceSummary      = "trace_summary"
+	EventWeaknessReport    = "weakness_report"
+	EventFailureSource     = "failure_source"
 )
 
 const (
@@ -274,6 +276,8 @@ func deriveSummary(event Event) string {
 	switch event.Type {
 	case EventProposalDecision:
 		return joinPayloadFields(event.Payload, "proposal_id", "decision", "source", "timestamp")
+	case EventEvolutionApply, EventEvolutionRollback:
+		return joinPayloadFields(event.Payload, "version", "previous", "proposal_id")
 	case EventEvolutionSkipped:
 		return joinPayloadFields(event.Payload, "stage", "reason")
 	case EventBackendModel:

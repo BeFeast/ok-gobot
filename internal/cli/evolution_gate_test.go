@@ -15,6 +15,7 @@ import (
 
 	"ok-gobot/internal/config"
 	"ok-gobot/internal/evidence"
+	"ok-gobot/internal/evolution"
 	"ok-gobot/internal/storage"
 )
 
@@ -180,6 +181,34 @@ func TestEvolutionGateCLI(t *testing.T) {
 					if !reflect.DeepEqual(event.Payload[key], value) {
 						t.Errorf("event %s: %v want %v", key, event.Payload[key], value)
 					}
+				}
+			}
+			if tc.decision == evolution.Accept {
+				gateWrite(t, dir, "audit.json", "{}")
+				cfg.Evolution.Enabled = true
+				cfg.Evolution.EvolutionDir = t.TempDir()
+				engine := evolution.NewConfigured(cfg, store)
+				engine.SetApprovalSender(func(evolution.ApprovalCard) error { return nil })
+				if err := engine.ProposeHarness(dir); err != nil {
+					t.Fatal(err)
+				}
+				pending, err := store.PendingProposal()
+				if err != nil || pending == nil {
+					t.Fatalf("pending proposal: %+v, %v", pending, err)
+				}
+				if err := engine.ResolveApproval(pending.ID, true); err != nil {
+					t.Fatal(err)
+				}
+				active, err := os.ReadFile(filepath.Join(cfg.SoulPath, "HARNESS.md"))
+				if err != nil || string(active) != fmt.Sprintf(gateDoc, "PROPOSAL_MARKER") {
+					t.Fatalf("applied harness: %q, %v", active, err)
+				}
+				if _, err := engine.Rollback(0); err != nil {
+					t.Fatal(err)
+				}
+				active, err = os.ReadFile(filepath.Join(cfg.SoulPath, "HARNESS.md"))
+				if err != nil || string(active) != fmt.Sprintf(gateDoc, "ACTIVE_MARKER") {
+					t.Fatalf("rolled back harness: %q, %v", active, err)
 				}
 			}
 		})

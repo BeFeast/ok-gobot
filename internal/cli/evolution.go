@@ -2,6 +2,7 @@ package cli
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -59,12 +60,22 @@ func newEvolutionStatusCommand(cfg *config.Config) *cobra.Command {
 			}
 
 			fmt.Fprintln(out)
+			hash, err := evolution.NewConfigured(cfg, store).LiveHash()
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(out, "Live HARNESS.md SHA256: %s\n", hash)
 			if latest == nil {
-				fmt.Fprintln(out, "No evolution cycles completed yet.")
+				fmt.Fprintln(out, "Current version: baseline (no active snapshot)")
 				return nil
 			}
 
 			fmt.Fprintf(out, "Current version:  v%d\n", latest.Version)
+			if hash == latest.ConfigHash {
+				fmt.Fprintln(out, "Snapshot match: yes")
+			} else {
+				fmt.Fprintln(out, "Snapshot match: no (drift detected)")
+			}
 			fmt.Fprintf(out, "Benchmark score:  %.2f\n", latest.BenchmarkScore)
 			fmt.Fprintf(out, "Promoted at:      %s\n", latest.PromotedAt)
 			if latest.RolledBackAt != "" {
@@ -141,10 +152,9 @@ func newEvolutionHistoryCommand(cfg *config.Config) *cobra.Command {
 
 func newEvolutionRollbackCommand(cfg *config.Config) *cobra.Command {
 	return &cobra.Command{
-		Use:   "rollback <version>",
-		Short: "Mark an evolution version as rolled back",
-		Long:  `Mark an evolution version as rolled back. The next evolution cycle will not consider it.`,
-		Args:  cobra.ExactArgs(1),
+		Use:   "rollback [version]",
+		Short: "Restore HARNESS.md from before the specified promotion (default latest)",
+		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			store, err := storage.New(cfg.StoragePath)
 			if err != nil {
@@ -153,28 +163,17 @@ func newEvolutionRollbackCommand(cfg *config.Config) *cobra.Command {
 			defer store.Close() //nolint:errcheck
 
 			var version int
-			if _, err := fmt.Sscanf(args[0], "v%d", &version); err != nil {
-				if _, err := fmt.Sscanf(args[0], "%d", &version); err != nil {
-					return fmt.Errorf("invalid version %q — use v<N> or <N>", args[0])
+			if len(args) > 0 {
+				version, err = strconv.Atoi(strings.TrimPrefix(args[0], "v"))
+				if err != nil || version <= 0 {
+					return fmt.Errorf("invalid version %q", args[0])
 				}
 			}
-
-			v, err := store.GetEvolutionVersion(version)
+			parent, err := evolution.NewConfigured(cfg, store).Rollback(version)
 			if err != nil {
-				return fmt.Errorf("get version: %w", err)
+				return err
 			}
-			if v == nil {
-				return fmt.Errorf("version v%d not found", version)
-			}
-			if v.RolledBackAt != "" {
-				return fmt.Errorf("version v%d is already marked as rolled back at %s", version, v.RolledBackAt)
-			}
-
-			if err := store.MarkVersionRolledBack(version); err != nil {
-				return fmt.Errorf("mark rolled back: %w", err)
-			}
-
-			fmt.Fprintf(cmd.OutOrStdout(), "Version v%d marked as rolled back.\n", version)
+			fmt.Fprintf(cmd.OutOrStdout(), "Restored HARNESS.md. Active version: v%d\n", parent)
 			return nil
 		},
 	}

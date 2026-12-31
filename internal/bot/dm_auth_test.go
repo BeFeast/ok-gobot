@@ -179,15 +179,7 @@ func newUnauthorizedDMTestBot(t *testing.T) (*Bot, *storage.Store, string) {
 	t.Helper()
 
 	root := t.TempDir()
-	store, err := storage.New(filepath.Join(root, "bot.db"))
-	if err != nil {
-		t.Fatalf("storage.New() error = %v", err)
-	}
-	t.Cleanup(func() {
-		if err := store.Close(); err != nil {
-			t.Fatalf("store.Close() error = %v", err)
-		}
-	})
+	store := newBotTestStore(t)
 
 	bot := &Bot{
 		store:  store,

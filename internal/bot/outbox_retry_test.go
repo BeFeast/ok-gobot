@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -36,11 +35,7 @@ func newOutboxTestBot(t *testing.T, server *httptest.Server) (*Bot, *storage.Sto
 	if err != nil {
 		t.Fatalf("telebot.NewBot: %v", err)
 	}
-	store, err := storage.New(filepath.Join(t.TempDir(), "bot.db"))
-	if err != nil {
-		t.Fatalf("open store: %v", err)
-	}
-	t.Cleanup(func() { _ = store.Close() })
+	store := newBotTestStore(t)
 	return &Bot{api: api, store: store}, store
 }
 

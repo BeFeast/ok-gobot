@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -17,7 +16,6 @@ import (
 
 	"ok-gobot/internal/config"
 	"ok-gobot/internal/gmailtriage"
-	"ok-gobot/internal/storage"
 	"ok-gobot/internal/tools"
 )
 
@@ -161,11 +159,7 @@ func newTriageTestBot(t *testing.T, mode string) (*Bot, *triageTelegram, *triage
 		t.Fatal(err)
 	}
 	api.Me = &telebot.User{ID: 777, Username: "testbot", IsBot: true}
-	store, err := storage.New(filepath.Join(t.TempDir(), "bot.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { store.Close() })
+	store := newBotTestStore(t)
 
 	mb := &triageMailbox{thread: gmailtriage.Thread{ID: "t1", Messages: []gmailtriage.Message{{
 		ID: "m1", ThreadID: "t1", From: "Dana <dana@acme.test>", Subject: "Contract <draft>", Body: "Can you confirm by Friday?",
