@@ -370,6 +370,7 @@ func (a *App) Start(ctx context.Context) error {
 	if a.config.Evolution.Enabled {
 		evoCfg := a.config.Evolution
 		evoEngine = evolution.NewConfigured(evoCfg, a.store)
+		evoEngine.SetMiningClient(a.ai)
 		jobService.SetTaskObserver(evoEngine)
 		log.Printf("🧬 Self-evolution loop enabled (tasks_per_cycle=%d threshold=%.0f%%)",
 			evoCfg.TasksPerCycle, evoCfg.PassThreshold*100)
