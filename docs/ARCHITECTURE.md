@@ -95,6 +95,25 @@ to preserve the original prompt bytes. Compiled Memory stays before Reply Tags
 (or after Output discipline when that label is absent). Skills, Reactions,
 Model Aliases and Reasoning also remain compiled.
 
+Run `ok-gobot evolution mine` to persist ranked production failure patterns,
+then `ok-gobot evolution propose` to draft candidates against the workspace
+`HARNESS.md`. With no stored patterns the command exits successfully without
+calling the model. Enabled automatic cycles also mine and propose, at most
+once per 24 hours after the configured task threshold.
+
+`evolution.proposal_width` defaults to 3 to give reviewers a small set of
+alternatives from one completion. Each proposal can edit one declared
+section body. The model sees stored production failure patterns, the harness,
+recent passing-task metrics, and prior accepted and rejected proposal
+summaries. The proposer has no benchmark input. It drops invalid edits,
+duplicate sibling diffs, and previously rejected diffs.
+
+Review the full proposed document, unified diff, and audit JSON in
+`evolution_dir/candidates/<cycle-id>/<k>/` and inspect the sanitized
+`proposal_created` events in `ok-gobot sessions evidence evolution:proposals`.
+The command leaves the live workspace file untouched.
+
+
 The following new baseline instructions are appended after the runtime line in
 this order, regardless of file order. They do not enforce numeric runtime limits.
 
@@ -754,6 +773,11 @@ single source of truth for configuration keys, types, defaults, and descriptions
           "type": "integer",
           "default": 30,
           "description": "Keep tool traces for this many days even when evolution is disabled. Nonpositive values use 30 days. Restart to apply."
+        },
+        "proposal_width": {
+          "type": "integer",
+          "default": 3,
+          "description": "Maximum review-only HARNESS.md candidates per cycle. Nonpositive values use 3."
         },
         "tasks_per_cycle": {
           "type": "integer",

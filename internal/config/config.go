@@ -242,6 +242,7 @@ type MaestroConfig struct {
 type EvolutionConfig struct {
 	TraceRetentionDays int     `mapstructure:"trace_retention_days"` // Days to keep tool traces
 	Enabled            bool    `mapstructure:"enabled"`              // Enable automatic self-evolution (default false)
+	ProposalWidth      int     `mapstructure:"proposal_width"`       // Maximum HARNESS.md proposals per cycle (default 3)
 	TasksPerCycle      int     `mapstructure:"tasks_per_cycle"`      // Tasks before triggering evolution analysis (default 50)
 	PassThreshold      float64 `mapstructure:"pass_threshold"`       // Benchmark pass rate to promote candidate (default 0.8)
 	MaxDiffPercent     float64 `mapstructure:"max_diff_percent"`     // Prompt diff % requiring human approval (default 0.2)
@@ -745,6 +746,7 @@ func Load() (*Config, error) {
 	v.SetDefault("evolution.enabled", false)
 	v.SetDefault("evolution.trace_retention_days", 30)
 	v.SetDefault("evolution.tasks_per_cycle", 50)
+	v.SetDefault("evolution.proposal_width", 3)
 	v.SetDefault("evolution.pass_threshold", 0.8)
 	v.SetDefault("evolution.max_diff_percent", 0.2)
 	v.SetDefault("evolution.benchmarks_dir", "./benchmarks")
@@ -946,6 +948,7 @@ func LoadFrom(configPath string) (*Config, error) {
 	v.SetDefault("evolution.enabled", false)
 	v.SetDefault("evolution.trace_retention_days", 30)
 	v.SetDefault("evolution.tasks_per_cycle", 50)
+	v.SetDefault("evolution.proposal_width", 3)
 	v.SetDefault("evolution.pass_threshold", 0.8)
 	v.SetDefault("evolution.max_diff_percent", 0.2)
 	v.SetDefault("evolution.benchmarks_dir", "./benchmarks")

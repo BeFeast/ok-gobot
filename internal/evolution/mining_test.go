@@ -255,7 +255,7 @@ func TestEngineCycleMinesDurableFailures(t *testing.T) {
 	store := miningStore(t)
 	mustMine(t, store.CreateJob(storage.Job{JobID: "engine-job", Kind: "test"}))
 	mustMine(t, store.MarkJobTimedOut("engine-job", "deadline exceeded"))
-	engine := New(Config{Enabled: true, BenchmarksDir: t.TempDir(), EvolutionDir: t.TempDir()}, store)
+	engine := New(Config{Enabled: true}, store)
 	engine.runCycle()
 
 	patterns, err := store.ListWeaknessPatterns(t.Context())

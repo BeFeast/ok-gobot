@@ -365,3 +365,4 @@ log_level: "info"
 evolution:
   enabled: false
   trace_retention_days: 30  # Nonpositive values use 30 days. Restart to apply.
+  proposal_width: 3         # Maximum review-only HARNESS.md candidates per cycle.
