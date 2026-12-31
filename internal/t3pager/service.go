@@ -347,9 +347,11 @@ func (s *Service) HandleEvent(ev ShellEvent) {
 					// cannot contribute an omission after reconnect.
 					for id, state := range reqs {
 						reqs[id] = &openRequest{
-							runtimeInput: state.runtimeInput,
-							firstDue:     state.firstDue,
-							retryAfter:   state.retryAfter,
+							runtimeInput:   state.runtimeInput,
+							incident:       state.incident,
+							admissionKnown: state.admissionKnown,
+							firstDue:       state.firstDue,
+							retryAfter:     state.retryAfter,
 						}
 					}
 					continue

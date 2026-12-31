@@ -1267,11 +1267,18 @@ func TestExplicitlyWatchedRequestSurvivesRename(t *testing.T) {
 	h.t3.details["mixed"] = live(urgent, followup)
 	p := pending("mixed", h.now)
 	p.Paging = PagingPage
-	// Admitted via the title pattern, then renamed so it no longer matches
-	// before delivery: the request was not an incident admission and must
-	// keep every question card.
+	// Admitted via the title pattern while an incident watch is also
+	// active, then renamed so it no longer matches before delivery: the
+	// request was not an incident admission and must keep every question
+	// card, also across a shell reconnect.
+	h.snapshot(thread("m1", "Okilum manager", nil))
+	if _, err := h.svc.Notify(NotifyRequest{ThreadID: "m1", Level: LevelShowstopper, Text: "incident blocker"}); err != nil {
+		t.Fatal(err)
+	}
 	h.snapshot(thread("m1", "Okilum manager", p))
 	h.update(thread("m1", "Worker", p))
+	h.svc.fullPending = true // shell reconnect: first snapshot recreates state
+	h.snapshot(thread("m1", "Worker", p))
 	h.advance(h.svc.cfg.Delay + time.Second)
 	found := 0
 	for _, c := range h.tg.sent {
