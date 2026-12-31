@@ -249,6 +249,7 @@ type EvolutionConfig struct {
 	BenchmarksDir        string  `mapstructure:"benchmarks_dir"` // Directory containing benchmark task files (default: ./benchmarks)
 	EvolutionDir         string  `mapstructure:"evolution_dir"`  // Directory for versioned agent configs
 	TraceRetentionDays   int     `mapstructure:"trace_retention_days"`
+	ProposalWidth        int     `mapstructure:"proposal_width"` // Maximum HARNESS.md proposals per cycle (default 3)
 }
 
 // Config holds all application configuration
@@ -748,6 +749,7 @@ func Load() (*Config, error) {
 	v.SetDefault("evolution.gate_attempts", 2)
 	v.SetDefault("evolution.trace_retention_days", 30)
 	v.SetDefault("evolution.tasks_per_cycle", 50)
+	v.SetDefault("evolution.proposal_width", 3)
 	v.SetDefault("evolution.pass_threshold", 0.8)
 	v.SetDefault("evolution.max_diff_percent", 0.2)
 	v.SetDefault("evolution.approval_timeout_hours", 24)
@@ -951,6 +953,7 @@ func LoadFrom(configPath string) (*Config, error) {
 	v.SetDefault("evolution.gate_attempts", 2)
 	v.SetDefault("evolution.trace_retention_days", 30)
 	v.SetDefault("evolution.tasks_per_cycle", 50)
+	v.SetDefault("evolution.proposal_width", 3)
 	v.SetDefault("evolution.pass_threshold", 0.8)
 	v.SetDefault("evolution.max_diff_percent", 0.2)
 	v.SetDefault("evolution.approval_timeout_hours", 24)

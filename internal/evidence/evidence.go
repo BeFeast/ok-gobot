@@ -30,6 +30,7 @@ const (
 	EventTraceSummary      = "trace_summary"
 	EventWeaknessReport    = "weakness_report"
 	EventFailureSource     = "failure_source"
+	EventProposalCreated   = "proposal_created"
 )
 
 const (
@@ -349,6 +350,8 @@ func eventLabel(eventType string) string {
 		return "Job"
 	case EventWeaknessReport:
 		return "Weakness report"
+	case EventProposalCreated:
+		return "Harness proposal"
 	case EventFailureSource:
 		return "Failed run"
 	default:

@@ -128,7 +128,7 @@ func (e *Engine) ResolveApproval(id int64, approve bool) error {
 	if err := json.Unmarshal([]byte(proposal.Candidate), &candidate); err != nil {
 		return err
 	}
-	if candidate.Directory == "" || candidate.Files["gate-report.json"] == "" {
+	if candidate.NotesOnly || candidate.Directory == "" || candidate.Files["gate-report.json"] == "" {
 		if err := e.store.DecideProposal(id, "gate-required", now); err != nil {
 			return err
 		}

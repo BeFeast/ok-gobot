@@ -95,6 +95,25 @@ to preserve the original prompt bytes. Compiled Memory stays before Reply Tags
 (or after Output discipline when that label is absent). Skills, Reactions,
 Model Aliases and Reasoning also remain compiled.
 
+Run `ok-gobot evolution mine` to persist ranked production failure patterns,
+then `ok-gobot evolution propose` to draft candidates against the workspace
+`HARNESS.md`. With no stored patterns the command exits successfully without
+calling the model. When automatic evolution is enabled, the service also mines
+and proposes at most once per 24 hours after the configured task threshold.
+
+`evolution.proposal_width` defaults to 3 to give reviewers a small set of
+alternatives from one completion. Each proposal can edit one declared
+section body. The model sees stored production failure patterns, the harness,
+recent passing-task summaries, and prior accepted and rejected proposal
+summaries. The proposer has no benchmark input. It drops invalid edits,
+duplicate sibling diffs, and previously rejected diffs.
+
+Review the full proposed document, unified diff, and audit JSON in
+`evolution_dir/candidates/<cycle-id>/<k>/` and inspect the sanitized
+`proposal_created` events in `ok-gobot sessions evidence evolution:proposals`.
+The command leaves the live workspace file untouched.
+
+
 The following new baseline instructions are appended after the runtime line in
 this order, regardless of file order. They do not enforce numeric runtime limits.
 
@@ -189,19 +208,21 @@ attached to the live runtime and does not affect prompts or behavior.
 
 ### 7.3 Self-Evolution (Experimental)
 
-An eligible cycle checks `evolution_dir/candidate/` for a complete proposal.
-Stage the full replacement in `candidate.md`, its `audit.json`, and the split
-benchmark `gate-report.json`. Only `decision: accept` reaches review. The
-producer should replace or remove this directory after review. Without a
-staged directory, heuristic analysis notes remain advisory and create no
-active harness version.
+When enabled, the experimental engine observes task metrics, mines weakness
+patterns, and drafts candidate harness edits for review (see §2.4).
+An eligible cycle gives priority to a proposal staged in
+`evolution_dir/candidate/` with a full replacement `candidate.md`, its
+`audit.json`, and a split benchmark `gate-report.json`. Only
+`decision: accept` reaches Telegram review. Replace or remove the staged
+directory after review. Generated proposals are saved under
+`evolution_dir/candidates/` for separate benchmark evaluation.
 
 `evolution.enabled` defaults to false. The cycle, mining, proposal, benchmark,
 promotion and apply stages check both `app_state` flags (`estop_enabled` and
 `evolution_paused`). A blocked stage records one `evolution_skipped` event;
 rollback remains available. Metrics collection continues while paused.
-The manual `evolution mine` and `evolution gate` commands honor both flags and
-are available when the automatic loop is disabled.
+The manual `evolution mine`, `evolution propose`, and `evolution gate` commands
+honor both flags and are available when the automatic loop is disabled.
 
 Above `evolution.max_diff_percent` (default fraction 0.2) promotion is rejected
 automatically. A single pending `proposal_decision` stores the exact candidate
@@ -232,6 +253,9 @@ one. Rejection always returns nonzero, as do input and execution errors.
 `delta_held_out` in the same units. `gate-report.md` shows percentages and
 attempts. The evidence session `evolution:gate` records each `gate_result`.
 Neither artifact includes model responses or the hidden task prompts.
+
+After a successful gate run, stage the same `candidate.md`, `audit.json` and
+`gate-report.json` together under `evolution_dir/candidate/` for Telegram review.
 
 Approval rechecks all three files and the live document against the reviewed
 inputs. Each `evolution_dir/vN/` stores the previous HARNESS.md, audit, and a
@@ -813,6 +837,11 @@ single source of truth for configuration keys, types, defaults, and descriptions
           "type": "integer",
           "default": 30,
           "description": "Keep tool traces for this many days even when evolution is disabled. Nonpositive values use 30 days. Restart to apply."
+        },
+        "proposal_width": {
+          "type": "integer",
+          "default": 3,
+          "description": "Maximum review-only HARNESS.md candidates per cycle. Nonpositive values use 3."
         },
         "tasks_per_cycle": {
           "type": "integer",

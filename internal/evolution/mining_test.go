@@ -2,6 +2,8 @@ package evolution
 
 import (
 	"context"
+	"encoding/json"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -9,7 +11,9 @@ import (
 	"time"
 
 	"ok-gobot/internal/ai"
+	"ok-gobot/internal/bootstrap"
 	"ok-gobot/internal/evidence"
+	"ok-gobot/internal/evolution/proposer"
 	"ok-gobot/internal/reliability"
 	"ok-gobot/internal/storage"
 )
@@ -252,15 +256,72 @@ func TestClusterRunsUsesRecencyAndCapsRepresentatives(t *testing.T) {
 }
 
 func TestEngineCycleMinesDurableFailures(t *testing.T) {
-	store := miningStore(t)
+	engine, store := testEngine(t)
 	mustMine(t, store.CreateJob(storage.Job{JobID: "engine-job", Kind: "test"}))
 	mustMine(t, store.MarkJobTimedOut("engine-job", "deadline exceeded"))
-	engine := New(Config{Enabled: true, BenchmarksDir: t.TempDir(), EvolutionDir: t.TempDir()}, store)
-	engine.runCycle()
+	mustMine(t, store.RecordTaskMetric(storage.EvolutionMetric{TaskID: "engine-job"}))
 
-	patterns, err := store.ListWeaknessPatterns(t.Context())
-	mustMine(t, err)
-	if len(patterns) != 1 || patterns[0].Signature.Mechanism != "timeout" {
-		t.Fatalf("engine cycle did not use durable mining: %+v", patterns)
+	base := bootstrap.DefaultHarness()
+	candidate := strings.Replace(base, "Check the requested outcome", "Verify the requested outcome", 1)
+	live := filepath.Join(engine.cfg.SoulPath, harness)
+	mustMine(t, os.WriteFile(live, []byte(base), 0600))
+	calls := 0
+	engine.cfg.Proposal = proposer.Request{
+		Workspace: engine.cfg.SoulPath, OutputDir: engine.cfg.EvolutionDir,
+		OpenClient: func() (proposer.Client, error) {
+			return miningCompletion(func(ctx context.Context, _ []ai.Message) (string, error) {
+				calls++
+				patterns, err := store.ListWeaknessPatterns(ctx)
+				mustMine(t, err)
+				if len(patterns) != 1 || patterns[0].Signature.Mechanism != "timeout" {
+					t.Fatalf("engine cycle did not use durable mining: %+v", patterns)
+				}
+				payload, err := json.Marshal([]map[string]any{{
+					"targeted_pattern_id": patterns[0].ClusterID, "edited_section": "Verification",
+					"expected_effect": "Catch incomplete results", "regression_risks": []string{}, "harness": candidate,
+				}})
+				return string(payload), err
+			}), nil
+		},
 	}
+
+	engine.maybeEvolve()
+	events, err := store.ListEvidenceEvents(storage.ProposalEvidenceSession, 10)
+	mustMine(t, err)
+	if calls != 1 || len(events) != 1 || events[0].Type != evidence.EventProposalCreated {
+		t.Fatalf("expected one generated proposal, got %d model calls and events %+v", calls, events)
+	}
+	if pending, err := store.PendingProposal(); err != nil || pending != nil {
+		t.Fatalf("ungated proposal entered approval: %+v %v", pending, err)
+	}
+	checkFile(t, live, base)
+
+	cycle, ok := events[0].Payload["cycle_id"].(string)
+	if !ok || cycle == "" {
+		t.Fatalf("missing proposal cycle: %+v", events[0])
+	}
+	generated := filepath.Join(engine.cfg.EvolutionDir, "candidates", cycle, "1")
+	staged := filepath.Join(engine.cfg.EvolutionDir, "candidate")
+	mustMine(t, os.Mkdir(staged, 0700))
+	for _, name := range []string{"candidate.md", "audit.json"} {
+		data, err := os.ReadFile(filepath.Join(generated, name))
+		mustMine(t, err)
+		mustMine(t, os.WriteFile(filepath.Join(staged, name), data, 0600))
+	}
+	mustMine(t, os.WriteFile(filepath.Join(staged, "gate-report.json"), []byte(acceptedReport), 0600))
+	cards := make(chan ApprovalCard, 1)
+	engine.SetApprovalSender(func(card ApprovalCard) error { cards <- card; return nil })
+	engine.maybeEvolve()
+	var card ApprovalCard
+	select {
+	case card = <-cards:
+		if !strings.HasPrefix(card.Gate, Accept+" (") || calls != 1 {
+			t.Fatalf("expected staged proposal without another completion, got %+v and %d calls", card, calls)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("staged proposal did not enter approval")
+	}
+	checkFile(t, live, base)
+	mustMine(t, engine.ResolveApproval(card.ID, true))
+	checkFile(t, live, candidate)
 }
