@@ -63,7 +63,7 @@ func TestEvolutionGateHonorsFreeze(t *testing.T) {
 func gateFixture(t *testing.T) (*config.Config, string) {
 	t.Helper()
 	t.Setenv("OKGOBOT_SOUL_PATH", "")
-	cfg := &config.Config{StoragePath: filepath.Join(t.TempDir(), "gate.db"), SoulPath: t.TempDir()}
+	cfg := &config.Config{StoragePath: filepath.Join(t.TempDir(), "gate.db") + cliTestDSNOptions, SoulPath: t.TempDir()}
 	cfg.Evolution.GateAttempts = 2
 	dir := t.TempDir()
 	cfg.Evolution.BenchmarksDir = dir
