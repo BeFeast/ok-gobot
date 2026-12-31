@@ -25,7 +25,7 @@ func (f *fakeTransport) Call(_ context.Context, p Intent) (json.RawMessage, erro
 }
 func TestDurableLostResponseRestartAndConflict(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "bot.db")
-	s, err := storage.New(path)
+	s, err := storage.New(path + "?_synchronous=OFF")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -42,7 +42,7 @@ func TestDurableLostResponseRestartAndConflict(t *testing.T) {
 		t.Fatal("secret persisted")
 	}
 	s.Close()
-	s, err = storage.New(path)
+	s, err = storage.New(path + "?_synchronous=OFF")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,7 +84,7 @@ func fixtureItem() Item {
 	return Item{GoalID: "goal", AttentionID: "attention", Revision: "sha256:revision", GoalTitle: "fixture goal", Kind: "decision", Message: "Need input", Current: true, ActorID: "operator", Channel: "telegram", AllowedActions: []string{"save_decision", "ack_seen"}}
 }
 func TestBoundReplyExactStaleAndSeen(t *testing.T) {
-	s, err := storage.New(filepath.Join(t.TempDir(), "bot.db"))
+	s, err := storage.New(filepath.Join(t.TempDir(), "bot.db") + "?_synchronous=OFF")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -160,7 +160,7 @@ func TestBoundReplyExactStaleAndSeen(t *testing.T) {
 	}
 }
 func TestToolReplayInterceptAndMalformedReceipt(t *testing.T) {
-	s, err := storage.New(filepath.Join(t.TempDir(), "bot.db"))
+	s, err := storage.New(filepath.Join(t.TempDir(), "bot.db") + "?_synchronous=OFF")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -13,7 +13,7 @@ import (
 
 func testEngine(t *testing.T) (*Engine, *storage.Store) {
 	t.Helper()
-	store, err := storage.New(filepath.Join(t.TempDir(), "state.db"))
+	store, err := storage.New(filepath.Join(t.TempDir(), "state.db") + "?_synchronous=OFF")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -8,7 +8,7 @@ import (
 func TestCronJobNextRunPersistenceAndClearOnDisable(t *testing.T) {
 	t.Parallel()
 
-	store, err := New(filepath.Join(t.TempDir(), "cron-jobs.db"))
+	store, err := New(filepath.Join(t.TempDir(), "cron-jobs.db") + storageTestDSNOptions)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}

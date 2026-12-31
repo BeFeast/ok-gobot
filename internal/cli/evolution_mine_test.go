@@ -12,7 +12,7 @@ import (
 )
 
 func TestEvolutionMineCommand(t *testing.T) {
-	cfg := &config.Config{StoragePath: filepath.Join(t.TempDir(), "mining.db")}
+	cfg := &config.Config{StoragePath: filepath.Join(t.TempDir(), "mining.db") + cliTestDSNOptions}
 	run := func() string {
 		t.Helper()
 		var out bytes.Buffer

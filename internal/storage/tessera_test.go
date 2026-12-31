@@ -6,7 +6,7 @@ import (
 )
 
 func TestTesseraOutboxInvisibleToOldBinary(t *testing.T) {
-	s, err := New(filepath.Join(t.TempDir(), "bot.db"))
+	s, err := New(filepath.Join(t.TempDir(), "bot.db") + storageTestDSNOptions)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,7 +60,7 @@ func TestTesseraOutboxInvisibleToOldBinary(t *testing.T) {
 
 func TestTesseraFreshClaimRecoveredAfterLaterEligibility(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "bot.db")
-	s, err := New(path)
+	s, err := New(path + storageTestDSNOptions)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -72,7 +72,7 @@ func TestTesseraFreshClaimRecoveredAfterLaterEligibility(t *testing.T) {
 		t.Fatal("claim failed")
 	}
 	s.Close()
-	s, err = New(path)
+	s, err = New(path + storageTestDSNOptions)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,7 +92,7 @@ func TestTesseraFreshClaimRecoveredAfterLaterEligibility(t *testing.T) {
 	}
 }
 func TestTesseraFailedDeliveryExplicitRetryKeepsAuthorityAndAttempts(t *testing.T) {
-	s, err := New(filepath.Join(t.TempDir(), "bot.db"))
+	s, err := New(filepath.Join(t.TempDir(), "bot.db") + storageTestDSNOptions)
 	if err != nil {
 		t.Fatal(err)
 	}

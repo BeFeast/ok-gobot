@@ -15,7 +15,7 @@ func TestOutboxSurvivesRestart(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "outbox.db")
 
-	store, err := New(path)
+	store, err := New(path + storageTestDSNOptions)
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
@@ -31,7 +31,7 @@ func TestOutboxSurvivesRestart(t *testing.T) {
 		t.Fatalf("close: %v", err)
 	}
 
-	reopened, err := New(path)
+	reopened, err := New(path + storageTestDSNOptions)
 	if err != nil {
 		t.Fatalf("reopen store: %v", err)
 	}

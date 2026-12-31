@@ -20,7 +20,7 @@ import (
 
 func miningStore(t *testing.T) *storage.Store {
 	t.Helper()
-	s, err := storage.New(filepath.Join(t.TempDir(), "mining.db"))
+	s, err := storage.New(filepath.Join(t.TempDir(), "mining.db") + "?_synchronous=OFF")
 	mustMine(t, err)
 	t.Cleanup(func() { s.Close() })
 	return s

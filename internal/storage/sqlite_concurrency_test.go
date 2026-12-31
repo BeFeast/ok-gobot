@@ -11,7 +11,7 @@ import (
 )
 
 func TestSQLiteConcurrentReadModifyWrite(t *testing.T) {
-	store, err := New(filepath.Join(t.TempDir(), "concurrent.db"))
+	store, err := New(filepath.Join(t.TempDir(), "concurrent.db") + storageTestDSNOptions)
 	if err != nil {
 		t.Fatal(err)
 	}

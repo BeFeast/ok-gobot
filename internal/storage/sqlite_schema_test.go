@@ -42,7 +42,7 @@ func TestEmergencyStopStatePersistsAcrossReopen(t *testing.T) {
 
 	dbPath := filepath.Join(t.TempDir(), "estop.db")
 
-	store, err := New(dbPath)
+	store, err := New(dbPath + storageTestDSNOptions)
 	if err != nil {
 		t.Fatalf("New() failed: %v", err)
 	}
@@ -62,7 +62,7 @@ func TestEmergencyStopStatePersistsAcrossReopen(t *testing.T) {
 		t.Fatalf("Close() failed: %v", err)
 	}
 
-	reopened, err := New(dbPath)
+	reopened, err := New(dbPath + storageTestDSNOptions)
 	if err != nil {
 		t.Fatalf("New() reopen failed: %v", err)
 	}
@@ -94,7 +94,7 @@ func TestCanonicalBackfillFromLegacyTables(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "legacy.db")
 	seedLegacyDB(t, dbPath)
 
-	store, err := New(dbPath)
+	store, err := New(dbPath + storageTestDSNOptions)
 	if err != nil {
 		t.Fatalf("New() failed: %v", err)
 	}
@@ -197,7 +197,7 @@ func TestCanonicalMigrationRepairsLegacySessionRoutesSchema(t *testing.T) {
 	t.Parallel()
 
 	dbPath := filepath.Join(t.TempDir(), "legacy-routes.db")
-	db, err := sql.Open("sqlite3", dbPath)
+	db, err := sql.Open("sqlite3", dbPath+storageTestDSNOptions)
 	if err != nil {
 		t.Fatalf("sql.Open failed: %v", err)
 	}
@@ -244,7 +244,7 @@ func TestCanonicalMigrationRepairsLegacySessionRoutesSchema(t *testing.T) {
 		t.Fatalf("db.Close failed: %v", err)
 	}
 
-	store, err := New(dbPath)
+	store, err := New(dbPath + storageTestDSNOptions)
 	if err != nil {
 		t.Fatalf("New() failed: %v", err)
 	}
@@ -715,10 +715,13 @@ func TestJobRoleMetadataInList(t *testing.T) {
 	}
 }
 
+// Disable crash-durability syncs for disposable fixtures while keeping file-backed WAL.
+const storageTestDSNOptions = "?_synchronous=OFF"
+
 func newTestStore(t *testing.T) *Store {
 	t.Helper()
 
-	store, err := New(filepath.Join(t.TempDir(), "test.db"))
+	store, err := New(filepath.Join(t.TempDir(), "test.db") + storageTestDSNOptions)
 	if err != nil {
 		t.Fatalf("New() failed: %v", err)
 	}
@@ -743,7 +746,7 @@ func tableExists(t *testing.T, db *sql.DB, table string) bool {
 func seedLegacyDB(t *testing.T, dbPath string) {
 	t.Helper()
 
-	db, err := sql.Open("sqlite3", dbPath)
+	db, err := sql.Open("sqlite3", dbPath+storageTestDSNOptions)
 	if err != nil {
 		t.Fatalf("sql.Open failed: %v", err)
 	}
