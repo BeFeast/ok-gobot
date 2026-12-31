@@ -262,6 +262,7 @@ func TestEngineCycleMinesDurableFailures(t *testing.T) {
 	mustMine(t, store.RecordTaskMetric(storage.EvolutionMetric{TaskID: "engine-job"}))
 
 	base := bootstrap.DefaultHarness()
+	candidate := strings.Replace(base, "Check the requested outcome", "Verify the requested outcome", 1)
 	live := filepath.Join(engine.cfg.SoulPath, harness)
 	mustMine(t, os.WriteFile(live, []byte(base), 0600))
 	calls := 0
@@ -275,10 +276,9 @@ func TestEngineCycleMinesDurableFailures(t *testing.T) {
 				if len(patterns) != 1 || patterns[0].Signature.Mechanism != "timeout" {
 					t.Fatalf("engine cycle did not use durable mining: %+v", patterns)
 				}
-				doc := strings.Replace(base, "Check the requested outcome", "Verify the requested outcome", 1)
 				payload, err := json.Marshal([]map[string]any{{
 					"targeted_pattern_id": patterns[0].ClusterID, "edited_section": "Verification",
-					"expected_effect": "Catch incomplete results", "regression_risks": []string{}, "harness": doc,
+					"expected_effect": "Catch incomplete results", "regression_risks": []string{}, "harness": candidate,
 				}})
 				return string(payload), err
 			}), nil
@@ -296,17 +296,32 @@ func TestEngineCycleMinesDurableFailures(t *testing.T) {
 	}
 	checkFile(t, live, base)
 
-	stageHarness(t, engine, "Verify completion.\n")
+	cycle, ok := events[0].Payload["cycle_id"].(string)
+	if !ok || cycle == "" {
+		t.Fatalf("missing proposal cycle: %+v", events[0])
+	}
+	generated := filepath.Join(engine.cfg.EvolutionDir, "candidates", cycle, "1")
+	staged := filepath.Join(engine.cfg.EvolutionDir, "candidate")
+	mustMine(t, os.Mkdir(staged, 0700))
+	for _, name := range []string{"candidate.md", "audit.json"} {
+		data, err := os.ReadFile(filepath.Join(generated, name))
+		mustMine(t, err)
+		mustMine(t, os.WriteFile(filepath.Join(staged, name), data, 0600))
+	}
+	mustMine(t, os.WriteFile(filepath.Join(staged, "gate-report.json"), []byte(acceptedReport), 0600))
 	cards := make(chan ApprovalCard, 1)
 	engine.SetApprovalSender(func(card ApprovalCard) error { cards <- card; return nil })
 	engine.maybeEvolve()
+	var card ApprovalCard
 	select {
-	case card := <-cards:
-		if card.Gate != "accept" || calls != 1 {
+	case card = <-cards:
+		if !strings.HasPrefix(card.Gate, Accept+" (") || calls != 1 {
 			t.Fatalf("expected staged proposal without another completion, got %+v and %d calls", card, calls)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("staged proposal did not enter approval")
 	}
 	checkFile(t, live, base)
+	mustMine(t, engine.ResolveApproval(card.ID, true))
+	checkFile(t, live, candidate)
 }

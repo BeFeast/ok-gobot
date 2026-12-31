@@ -71,7 +71,7 @@ func (r Runner) Run(ctx context.Context, manifest Manifest) (Report, error) {
 		GeneratedAt: clock().UTC(),
 		Results:     results,
 	}
-	report.Summary = summarize(results)
+	report.Summary = Summarize(results)
 	return report, nil
 }
 
@@ -213,7 +213,8 @@ func defaultReason(outcome Outcome, category FailureCategory) string {
 	return fmt.Sprintf("scenario blocked with %s", category)
 }
 
-func summarize(results []ScenarioResult) Summary {
+// Summarize aggregates completed scenarios for benchmark reports.
+func Summarize(results []ScenarioResult) Summary {
 	summary := Summary{Total: len(results), Categories: make(map[FailureCategory]int)}
 	for _, result := range results {
 		switch result.Outcome {

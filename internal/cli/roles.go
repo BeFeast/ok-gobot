@@ -297,40 +297,11 @@ func newRolesRunCommand(cfg *config.Config, deps roleRunDeps) *cobra.Command {
 }
 
 func newRoleRunSubmitter(cfg *config.Config, store *storage.Store) (rolejob.AgentSubmitter, error) {
-	provider := strings.TrimSpace(cfg.AI.Provider)
-	if provider == "" {
-		provider = "openrouter"
-	}
-	apiKey := strings.TrimSpace(cfg.AI.APIKey)
-	if apiKey == "" && provider == "anthropic" {
-		if creds, err := ai.LoadAnthropicOAuthCredentials(""); err == nil && creds != nil {
-			apiKey = "oauth:" + creds.AccessToken
-		}
-	}
-
-	streamTimeouts := ai.StreamTimeouts{
-		Header: time.Duration(cfg.AI.StreamHeaderTimeoutSeconds) * time.Second,
-		Idle:   time.Duration(cfg.AI.StreamIdleTimeoutSeconds) * time.Second,
-	}
-	aiClient, err := ai.NewClientWithDroid(ai.ProviderConfig{
-		StreamTimeouts:     streamTimeouts,
-		Name:               provider,
-		APIKey:             apiKey,
-		BaseURL:            cfg.AI.BaseURL,
-		Model:              cfg.AI.Model,
-		ThinkLevel:         cfg.AI.DefaultThinking,
-		ChatGPTAuthFile:    cfg.AI.ChatGPT.AuthFile,
-		ChatGPTCodexHome:   cfg.AI.ChatGPT.CodexHome,
-		ChatGPTCodexBinary: cfg.AI.ChatGPT.BinaryPath,
-	}, ai.DroidConfig{
-		BinaryPath: cfg.AI.Droid.BinaryPath,
-		AutoLevel:  cfg.AI.Droid.AutoLevel,
-		WorkDir:    cfg.AI.Droid.WorkDir,
-	})
+	providerCfg, droidCfg := cliProviderConfig(cfg)
+	aiClient, err := ai.NewClientWithDroid(providerCfg, droidCfg)
 	if err != nil {
 		return nil, err
 	}
-
 	soulPath := cfg.GetSoulPath()
 	loaderOptions := bootstrap.LoaderOptions{TrustWorkspaceScripts: cfg.TrustWorkspaceScripts()}
 	personality, err := agent.NewPersonalityWithOptions(soulPath, loaderOptions)
@@ -352,7 +323,7 @@ func newRoleRunSubmitter(cfg *config.Config, store *storage.Store) (rolejob.Agen
 		return nil, err
 	}
 	toolRegistry, err := tools.LoadFromConfigWithOptions(soulPath, &tools.ToolsConfig{
-		OpenAIAPIKey:     apiKey,
+		OpenAIAPIKey:     providerCfg.APIKey,
 		OpenAIBaseURL:    cfg.AI.BaseURL,
 		TTSProvider:      cfg.TTS.Provider,
 		TTSVoice:         cfg.TTS.DefaultVoice,
@@ -382,10 +353,10 @@ func newRoleRunSubmitter(cfg *config.Config, store *storage.Store) (rolejob.Agen
 		Registry:           agentRegistry,
 		DefaultPersonality: personality,
 		AIConfig: agent.AIResolverConfig{
-			StreamTimeouts:     streamTimeouts,
-			Provider:           provider,
+			StreamTimeouts:     providerCfg.StreamTimeouts,
+			Provider:           providerCfg.Name,
 			Model:              cfg.AI.Model,
-			APIKey:             apiKey,
+			APIKey:             providerCfg.APIKey,
 			BaseURL:            cfg.AI.BaseURL,
 			ChatGPTAuthFile:    cfg.AI.ChatGPT.AuthFile,
 			ChatGPTCodexHome:   cfg.AI.ChatGPT.CodexHome,
@@ -500,4 +471,37 @@ func toggleRoleCronJob(cmd *cobra.Command, cfg *config.Config, roleName string, 
 	}
 
 	return fmt.Errorf("no cron job found for role %q (is it scheduled?)", roleName)
+}
+
+func cliProviderConfig(cfg *config.Config) (ai.ProviderConfig, ai.DroidConfig) {
+	provider := strings.TrimSpace(cfg.AI.Provider)
+	if provider == "" {
+		provider = "openrouter"
+	}
+	apiKey := strings.TrimSpace(cfg.AI.APIKey)
+	if apiKey == "" && provider == "anthropic" {
+		if creds, err := ai.LoadAnthropicOAuthCredentials(""); err == nil && creds != nil {
+			apiKey = "oauth:" + creds.AccessToken
+		}
+	}
+
+	streamTimeouts := ai.StreamTimeouts{
+		Header: time.Duration(cfg.AI.StreamHeaderTimeoutSeconds) * time.Second,
+		Idle:   time.Duration(cfg.AI.StreamIdleTimeoutSeconds) * time.Second,
+	}
+	return ai.ProviderConfig{
+			StreamTimeouts:     streamTimeouts,
+			Name:               provider,
+			APIKey:             apiKey,
+			BaseURL:            cfg.AI.BaseURL,
+			Model:              cfg.AI.Model,
+			ThinkLevel:         cfg.AI.DefaultThinking,
+			ChatGPTAuthFile:    cfg.AI.ChatGPT.AuthFile,
+			ChatGPTCodexHome:   cfg.AI.ChatGPT.CodexHome,
+			ChatGPTCodexBinary: cfg.AI.ChatGPT.BinaryPath,
+		}, ai.DroidConfig{
+			BinaryPath: cfg.AI.Droid.BinaryPath,
+			AutoLevel:  cfg.AI.Droid.AutoLevel,
+			WorkDir:    cfg.AI.Droid.WorkDir,
+		}
 }

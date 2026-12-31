@@ -85,6 +85,26 @@ func TestHarnessApplyRollback(t *testing.T) {
 	}
 }
 
+func TestHarnessRejectsInconsistentSplitReport(t *testing.T) {
+	for _, tc := range []struct{ name, report, want string }{
+		{"regression", strings.Replace(acceptedReport, `"candidate":{"held_in":0.8`, `"candidate":{"held_in":0.6`, 1), "split rates imply regressed_held_in"},
+		{"wrong delta", strings.Replace(acceptedReport, `"delta_held_in":0.1`, `"delta_held_in":0.2`, 1), "split deltas disagree"},
+		{"null rate", strings.Replace(acceptedReport, `"candidate":{"held_in":0.8`, `"candidate":{"held_in":null`, 1), "missing or invalid pass rate"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, store := testEngine(t)
+			dir := stageHarness(t, e, "\nCheck the result.\n")
+			mustMine(t, os.WriteFile(filepath.Join(dir, "gate-report.json"), []byte(tc.report), 0600))
+			if err := e.ProposeHarness(dir); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("proposal: %v", err)
+			}
+			if pending, err := store.PendingProposal(); err != nil || pending != nil {
+				t.Fatalf("invalid report created a pending proposal: %+v %v", pending, err)
+			}
+		})
+	}
+}
+
 func TestHarnessRefusal(t *testing.T) {
 	for _, reason := range []string{"missing", "regressed_held_in", "regressed_held_out", "no_improvement", "changed", "reject", "estop", "paused", "disabled", "db"} {
 		t.Run(reason, func(t *testing.T) {

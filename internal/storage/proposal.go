@@ -70,6 +70,8 @@ func decideProposal(tx *sql.Tx, id int64, decision string, now time.Time) error 
 		source = "timer"
 	case "auto-reject":
 		source = "max_diff_percent"
+	case "gate-required":
+		source = "non_regression_gate"
 	default:
 		return fmt.Errorf("invalid proposal decision %q", decision)
 	}

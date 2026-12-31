@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"ok-gobot/internal/bootstrap"
 	"ok-gobot/internal/evidence"
 	"ok-gobot/internal/storage"
 )
@@ -105,21 +106,20 @@ func TestProposalDecisions(t *testing.T) {
 			release := make(chan struct{})
 			defer close(release)
 			engine.SetApprovalSender(func(card ApprovalCard) error { cards <- card; <-release; return nil })
-			candidate := &CandidateMutation{NotesOnly: true, Patterns: []string{"verification"}, PromptDiff: "+ check", PromptDiffPercent: 0.01, Files: map[string]string{"nested/candidate.md": "check"}}
+			suffix := "\nCheck the result.\n"
 			if decision == "auto-reject" {
-				candidate.PromptDiffPercent = 0.21
+				suffix = strings.Repeat("change ", len(bootstrap.DefaultHarness()))
 			}
+			dir := stageHarness(t, engine, suffix)
 			done := make(chan error, 1)
-			go func() {
-				outcome, err := engine.promote(candidate, 0.9, &storage.EvolutionVersion{BenchmarkScore: 0.8})
-				if decision != "auto-reject" && outcome != "hold" {
-					t.Errorf("expected hold, got %q", outcome)
-				}
-				done <- err
-			}()
+			go func() { done <- engine.ProposeHarness(dir) }()
 			select {
 			case err := <-done:
-				if err != nil {
+				if decision == "auto-reject" {
+					if err == nil || !strings.Contains(err.Error(), "auto-reject") {
+						t.Fatalf("oversized proposal: %v", err)
+					}
+				} else if err != nil {
 					t.Fatal(err)
 				}
 			case <-time.After(time.Second):
@@ -139,7 +139,7 @@ func TestProposalDecisions(t *testing.T) {
 				}
 				select {
 				case card := <-cards:
-					if card.ID != pending.ID || !strings.Contains(card.Gate, "+0.10") {
+					if card.ID != pending.ID || !strings.Contains(card.Gate, "held_in +10.00 pp, held_out +0.00 pp") {
 						t.Fatalf("card: %+v", card)
 					}
 				case <-time.After(time.Second):
@@ -148,6 +148,9 @@ func TestProposalDecisions(t *testing.T) {
 				engine = New(engine.cfg, store)
 				if decision == "timeout" {
 					if _, err := store.DB().Exec(`UPDATE proposal_decision SET created_at=?`, time.Now().Add(-25*time.Hour).UnixMilli()); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Remove(filepath.Join(dir, "gate-report.json")); err != nil {
 						t.Fatal(err)
 					}
 					engine.maybeEvolve()
@@ -162,19 +165,19 @@ func TestProposalDecisions(t *testing.T) {
 			if err := store.DB().QueryRow(`SELECT status FROM proposal_decision`).Scan(&status); err != nil {
 				t.Fatal(err)
 			}
-			files, err := os.ReadDir(engine.cfg.EvolutionDir)
-			if err != nil {
-				t.Fatal(err)
-			}
+			wantEvents := 1
+			live := filepath.Join(engine.cfg.SoulPath, harness)
 			if decision == "approve" {
-				if status != "approved" || len(files) != 0 {
-					t.Fatalf("notes-only approval: %s %v", status, files)
+				if status != "approved" {
+					t.Fatalf("approval status: %s", status)
 				}
-			} else if status != "rejected" || len(files) != 0 {
-				t.Fatalf("%s: %v", status, files)
+				checkFile(t, live, bootstrap.DefaultHarness()+suffix)
+				wantEvents++
+			} else if _, err := os.Stat(live); status != "rejected" || !os.IsNotExist(err) {
+				t.Fatalf("status %s, workspace override stat: %v", status, err)
 			}
 			events, err := store.ListEvidenceEvents("evolution", 10)
-			if err != nil || len(events) != 1 || events[0].Type != evidence.EventProposalDecision || events[0].Payload["decision"] != decision {
+			if err != nil || len(events) != wantEvents || events[0].Type != evidence.EventProposalDecision || events[0].Payload["decision"] != decision {
 				t.Fatalf("decision: %+v %v", events, err)
 			}
 			markdown := evidence.RenderMarkdown(events, evidence.RenderOptions{})
@@ -184,5 +187,26 @@ func TestProposalDecisions(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestApprovalRequiresNonRegressionGate(t *testing.T) {
+	engine, store := testEngine(t)
+	id, err := store.CreateProposal(`{"Files":{"candidate.md":"heuristically scored notes"}}`, 0.9, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.ResolveApproval(id, true); err == nil || !strings.Contains(err.Error(), "non-regression gate") {
+		t.Fatalf("legacy approval: %v", err)
+	}
+	if proposal, err := store.PendingProposal(); err != nil || proposal != nil {
+		t.Fatalf("legacy proposal still pending: %+v %v", proposal, err)
+	}
+	if version, err := store.GetLatestEvolutionVersion(); err != nil || version != nil {
+		t.Fatalf("legacy proposal was applied: %+v %v", version, err)
+	}
+	events, err := store.ListEvidenceEvents("evolution", 10)
+	if err != nil || len(events) != 1 || events[0].Payload["decision"] != "gate-required" {
+		t.Fatalf("legacy decision evidence: %+v %v", events, err)
 	}
 }

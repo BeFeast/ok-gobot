@@ -11,7 +11,6 @@ import (
 	"ok-gobot/internal/ai"
 	"ok-gobot/internal/delegation"
 	"ok-gobot/internal/evidence"
-	"ok-gobot/internal/evolution"
 	jobruntime "ok-gobot/internal/runtime"
 	"ok-gobot/internal/storage"
 	"ok-gobot/internal/tools"
@@ -38,7 +37,9 @@ func (*failingTraceTool) Execute(ctx context.Context, args ...string) (string, e
 	return "", errors.New("failed " + strings.Join(args, " "))
 }
 
-func TestHubToolTraces(t *testing.T) {
+// RunHubToolTraces keeps the in-package mocks available to the external
+// integration test without importing the evolution executor back into agent.
+func RunHubToolTraces(t *testing.T, observer func(*storage.Store) storage.TaskObserver) {
 	for _, tc := range []struct {
 		name, jobID string
 		attempt     int
@@ -55,7 +56,7 @@ func TestHubToolTraces(t *testing.T) {
 			reg.Register(&failingTraceTool{mockToolForHub{name: "broken", desc: "broken tool"}})
 			client := &traceClient{toolCallingAIMock{toolCallName: "working", toolCallArgs: `{"input":"GITHUB_TOKEN=` + secret + `"}`, finalText: "done"}}
 			hub := NewRuntimeHub(&RunResolver{Store: store, AIConfig: AIResolverConfig{Provider: "test", Model: "test-model", DefaultClient: client}, DefaultPersonality: &Personality{Files: map[string]string{"IDENTITY.md": "Test Bot"}}, ToolRegistry: reg})
-			obs := evolution.New(evolution.Config{Enabled: true}, store)
+			obs := observer(store)
 			hub.SetTaskObserver(obs)
 			const key = "dm:42"
 			run := func(ctx context.Context) error {

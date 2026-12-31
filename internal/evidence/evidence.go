@@ -11,6 +11,7 @@ import (
 )
 
 const (
+	EventGateResult        = "gate_result"
 	EventPreflight         = "preflight"
 	EventBackendModel      = "backend_model"
 	EventWorkspace         = "workspace"

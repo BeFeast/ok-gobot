@@ -57,6 +57,9 @@ storage_path: "/tmp/test.db"
 		t.Fatalf("LoadFrom failed: %v", err)
 	}
 
+	if cfg.Evolution.GateAttempts != 2 {
+		t.Errorf("gate attempts = %d, want 2", cfg.Evolution.GateAttempts)
+	}
 	if cfg.Evolution.TraceRetentionDays != 30 {
 		t.Errorf("trace retention = %d, want 30 days", cfg.Evolution.TraceRetentionDays)
 	}

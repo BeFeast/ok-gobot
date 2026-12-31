@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"time"
@@ -33,50 +34,50 @@ type manifest struct {
 
 func digest(data []byte) string { return fmt.Sprintf("%x", sha256.Sum256(data)) }
 
-type splitRates struct {
-	HeldIn  *float64 `json:"held_in"`
-	HeldOut *float64 `json:"held_out"`
-}
-
-type approvalReport struct {
-	Decision  string     `json:"decision"`
-	DeltaIn   *float64   `json:"delta_held_in"`
-	DeltaOut  *float64   `json:"delta_held_out"`
-	Baseline  splitRates `json:"baseline"`
-	Candidate splitRates `json:"candidate"`
-}
-
-func readHarnessProposal(dir string) (map[string]string, float64, error) {
+func readHarnessProposal(dir string) (map[string]string, GateResult, error) {
+	var zero GateResult
 	files := map[string]string{}
 	for _, name := range []string{"gate-report.json", "audit.json", "candidate.md"} {
 		data, err := os.ReadFile(filepath.Join(dir, name))
 		if err != nil {
-			return nil, 0, err
+			return nil, zero, err
 		}
 		files[name] = string(data)
 	}
-	var r approvalReport
+	// JSON leaves missing and null float fields unchanged. A sentinel
+	// distinguishes these from an explicit zero rate or delta.
+	missing := math.NaN()
+	missingRates := Rates{HeldIn: missing, HeldOut: missing}
+	r := GateResult{DeltaHeldIn: missing, DeltaHeldOut: missing, Baseline: missingRates, Candidate: missingRates}
 	if err := json.Unmarshal([]byte(files["gate-report.json"]), &r); err != nil {
-		return nil, 0, fmt.Errorf("gate-report.json: %w", err)
+		return nil, zero, fmt.Errorf("gate-report.json: %w", err)
 	}
-	if r.Decision != "accept" {
-		return nil, 0, fmt.Errorf("gate-report.json: decision %q is not accept", r.Decision)
+	if r.Decision != Accept {
+		return nil, zero, fmt.Errorf("gate-report.json: decision %q is not accept", r.Decision)
 	}
-	if r.DeltaIn == nil || r.DeltaOut == nil {
-		return nil, 0, errors.New("gate-report.json: missing split deltas")
+	if math.IsNaN(r.DeltaHeldIn) || math.IsNaN(r.DeltaHeldOut) {
+		return nil, zero, errors.New("gate-report.json: missing split deltas")
 	}
-	for _, rate := range []*float64{r.Baseline.HeldIn, r.Baseline.HeldOut, r.Candidate.HeldIn, r.Candidate.HeldOut} {
-		if rate == nil || *rate < 0 || *rate > 1 {
-			return nil, 0, errors.New("gate-report.json: missing or invalid pass rate")
+	for _, rate := range []float64{r.Baseline.HeldIn, r.Baseline.HeldOut, r.Candidate.HeldIn, r.Candidate.HeldOut} {
+		if math.IsNaN(rate) || rate < 0 || rate > 1 {
+			return nil, zero, errors.New("gate-report.json: missing or invalid pass rate")
 		}
 	}
+	result := compare(r.Baseline, r.Candidate)
+	if result.Decision != Accept {
+		return nil, zero, fmt.Errorf("gate-report.json: split rates imply %s", result.Decision)
+	}
+	const deltaTolerance = 1e-9
+	if math.Abs(r.DeltaHeldIn-result.DeltaHeldIn) > deltaTolerance || math.Abs(r.DeltaHeldOut-result.DeltaHeldOut) > deltaTolerance {
+		return nil, zero, errors.New("gate-report.json: split deltas disagree with pass rates")
+	}
 	if !json.Valid([]byte(files["audit.json"])) {
-		return nil, 0, errors.New("invalid audit.json")
+		return nil, zero, errors.New("invalid audit.json")
 	}
 	if err := bootstrap.ValidateHarnessDoc(files["candidate.md"]); err != nil {
-		return nil, 0, fmt.Errorf("candidate.md: %w", err)
+		return nil, zero, fmt.Errorf("candidate.md: %w", err)
 	}
-	return files, *r.Candidate.HeldOut, nil
+	return files, result, nil
 }
 
 func (e *Engine) live() (string, []byte, error) {
@@ -99,7 +100,14 @@ func (e *Engine) ProposeHarness(dir string) error {
 }
 
 func (e *Engine) proposeHarness(dir string) error {
-	files, score, err := readHarnessProposal(dir)
+	reason, err := CheckStage(e.cfg.Enabled, e.store, "propose")
+	if reason != "" {
+		return errors.Join(&Refusal{reason}, err)
+	}
+	if err != nil {
+		return err
+	}
+	files, result, err := readHarnessProposal(dir)
 	if err != nil {
 		return err
 	}
@@ -130,7 +138,7 @@ func (e *Engine) proposeHarness(dir string) error {
 		PromptDiff:        "- " + string(a) + "\n+ " + string(b),
 		PromptDiffPercent: float64(max(len(a), len(b))) / float64(total),
 	}
-	outcome, err := e.promote(candidate, score, nil)
+	outcome, err := e.promote(candidate, result)
 	if err != nil {
 		return err
 	}
@@ -147,13 +155,6 @@ func (e *Engine) applyApproved(id int64, c *CandidateMutation, score float64) er
 	}
 	if err != nil {
 		return err
-	}
-	if c.NotesOnly {
-		// Legacy heuristic proposals contain suggestions, never a deployable document.
-		return e.store.DecideProposal(id, "approve", time.Now())
-	}
-	if c.Directory == "" {
-		return errors.New("missing candidate directory")
 	}
 	files, _, err := readHarnessProposal(c.Directory)
 	if err != nil {

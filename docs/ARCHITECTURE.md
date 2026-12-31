@@ -221,15 +221,41 @@ directory after review. Generated proposals are saved under
 promotion and apply stages check both `app_state` flags (`estop_enabled` and
 `evolution_paused`). A blocked stage records one `evolution_skipped` event;
 rollback remains available. Metrics collection continues while paused.
-The manual `evolution mine` and `evolution propose` commands honor both flags
-and are available when the automatic loop is disabled.
+The manual `evolution mine`, `evolution propose`, and `evolution gate` commands
+honor both flags and are available when the automatic loop is disabled.
 
 Above `evolution.max_diff_percent` (default fraction 0.2) promotion is rejected
-automatically. Otherwise a single pending `proposal_decision` stores the exact
-candidate. Only `auth.admin_id` in their own Telegram chat can approve or reject
-it. Missing delivery never grants approval. The cycle and callbacks check expiry
+automatically. A single pending `proposal_decision` stores the exact candidate
+and its accepted non-regression gate result. Only `auth.admin_id` in their own
+Telegram chat can approve or reject it. Missing delivery never grants approval.
+The cycle and callbacks check expiry
 (`evolution.approval_timeout_hours`, default 24 to cover one daily review window).
 The `evolution` evidence timeline records decisions, sources and UTC timestamps.
+
+Run `ok-gobot evolution gate --candidate <dir> [--fail-on-reject]` with a
+full proposed `HARNESS.md` stored as `candidate.md` in the candidate directory.
+A standalone `HARNESS.md` also works. If both exist, they must match.
+This explicit command uses
+the configured AI provider even when automatic observation is disabled.
+It evaluates the active workspace harness (including the embedded fallback)
+and the candidate on the same frozen `splits.yaml`. Each attempt gets a fresh
+workspace and only a relative-path artifact writer. All attempts for a task
+share two minutes and a 64,000-token budget. Usage is checked after each
+provider response and estimated when missing. An overrun aborts the gate.
+A task stops at the first attempt that satisfies every check. SQLite caches
+baseline reports by active version, document, benchmark inputs, backend and
+attempts.
+
+Exit zero requires no decrease on either split and an increase on at least
+one. Rejection always returns nonzero, as do input and execution errors.
+`gate-report.json` records `decision`, `baseline` and `candidate` (each with
+`held_in` and `held_out` fractions), and signed `delta_held_in` and
+`delta_held_out` in the same units. `gate-report.md` shows percentages and
+attempts. The evidence session `evolution:gate` records each `gate_result`.
+Neither artifact includes model responses or the hidden task prompts.
+
+After a successful gate run, stage the same `candidate.md`, `audit.json` and
+`gate-report.json` together under `evolution_dir/candidate/` for Telegram review.
 
 Approval rechecks all three files and the live document against the reviewed
 inputs. Each `evolution_dir/vN/` stores the previous HARNESS.md, audit, and a
@@ -802,6 +828,11 @@ single source of truth for configuration keys, types, defaults, and descriptions
           "default": false,
           "description": "Enable the evolution engine."
         },
+        "gate_attempts": {
+          "type": "integer",
+          "default": 2,
+          "description": "Positive number of attempts per gate task. Two gives each task a retry while bounding evaluation cost."
+        },
         "trace_retention_days": {
           "type": "integer",
           "default": 30,
@@ -820,7 +851,7 @@ single source of truth for configuration keys, types, defaults, and descriptions
         "pass_threshold": {
           "type": "number",
           "default": 0.8,
-          "description": "Benchmark pass threshold."
+          "description": "Legacy threshold retained for compatibility. The gate compares both splits directly."
         },
         "max_diff_percent": {
           "type": "number",

@@ -63,16 +63,19 @@ type ApprovalCard struct {
 	Pattern, Section, Diff, Gate string
 }
 
-func (e *Engine) promote(candidate *CandidateMutation, score float64, current *storage.EvolutionVersion) (string, error) {
+func (e *Engine) promote(candidate *CandidateMutation, result GateResult) (string, error) {
 	if !e.allowed("promote") {
 		return "skipped", nil
+	}
+	if result.Decision != Accept {
+		return "", errors.New("promotion requires an accepted non-regression gate")
 	}
 	data, err := json.Marshal(candidate)
 	if err != nil {
 		return "", err
 	}
 	oversized := candidate.PromptDiffPercent > e.cfg.MaxDiffPercent
-	id, err := e.store.CreateProposal(string(data), score, oversized)
+	id, err := e.store.CreateProposal(string(data), result.Candidate.HeldOut, oversized)
 	if err != nil {
 		return "", err
 	}
@@ -85,15 +88,8 @@ func (e *Engine) promote(candidate *CandidateMutation, score float64, current *s
 	if e.notify == nil {
 		return "hold", errors.New("no approval sender configured")
 	}
-	gate := fmt.Sprintf("%.2f (threshold %.2f)", score, e.cfg.PassThreshold)
-	if current != nil {
-		gate += fmt.Sprintf(" delta %+.2f", score-current.BenchmarkScore)
-	}
-	card := ApprovalCard{ID: id, Pattern: strings.Join(candidate.Patterns, ", "), Section: "candidate.md / Proposed Adjustments", Diff: candidate.PromptDiff, Gate: gate}
-	if candidate.Directory != "" {
-		card.Section = "HARNESS.md"
-		card.Gate = "accept"
-	}
+	gate := fmt.Sprintf("%s (held_in %+.2f pp, held_out %+.2f pp)", Accept, 100*result.DeltaHeldIn, 100*result.DeltaHeldOut)
+	card := ApprovalCard{ID: id, Pattern: strings.Join(candidate.Patterns, ", "), Section: harness, Diff: candidate.PromptDiff, Gate: gate}
 	send := e.notify
 	go func() {
 		if err := send(card); err != nil {
@@ -131,6 +127,12 @@ func (e *Engine) ResolveApproval(id int64, approve bool) error {
 	var candidate CandidateMutation
 	if err := json.Unmarshal([]byte(proposal.Candidate), &candidate); err != nil {
 		return err
+	}
+	if candidate.NotesOnly || candidate.Directory == "" || candidate.Files["gate-report.json"] == "" {
+		if err := e.store.DecideProposal(id, "gate-required", now); err != nil {
+			return err
+		}
+		return errors.New("proposal requires an accepted non-regression gate")
 	}
 	if candidate.PromptDiffPercent > e.cfg.MaxDiffPercent {
 		if err := e.store.DecideProposal(id, "auto-reject", now); err != nil {

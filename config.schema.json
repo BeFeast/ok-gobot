@@ -480,6 +480,11 @@
           "description": "Versioned configuration directory.",
           "type": "string"
         },
+        "gate_attempts": {
+          "default": 2,
+          "description": "Positive number of attempts per gate task. Two gives each task a retry while bounding evaluation cost.",
+          "type": "integer"
+        },
         "max_diff_percent": {
           "default": 0.2,
           "description": "Hard upper bound on prompt diff fraction.",
@@ -487,7 +492,7 @@
         },
         "pass_threshold": {
           "default": 0.8,
-          "description": "Benchmark pass threshold.",
+          "description": "Legacy threshold retained for compatibility. The gate compares both splits directly.",
           "type": "number"
         },
         "proposal_width": {
