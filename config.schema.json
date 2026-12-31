@@ -460,6 +460,11 @@
       "default": {},
       "description": "Task observation and tool trace retention.",
       "properties": {
+        "approval_timeout_hours": {
+          "default": 24,
+          "description": "Hours until unanswered proposals are rejected.",
+          "type": "integer"
+        },
         "benchmarks_dir": {
           "default": "./benchmarks",
           "description": "Benchmark directory.",
@@ -477,7 +482,7 @@
         },
         "max_diff_percent": {
           "default": 0.2,
-          "description": "Change threshold for manual approval.",
+          "description": "Hard upper bound on prompt diff fraction.",
           "type": "number"
         },
         "pass_threshold": {

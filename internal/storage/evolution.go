@@ -34,6 +34,13 @@ type EvolutionVersion struct {
 // These are appended to the main migration list via AddEvolutionMigrations.
 func evolutionMigrations() []string {
 	return []string{
+		`CREATE TABLE IF NOT EXISTS proposal_decision (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			candidate TEXT NOT NULL, score REAL NOT NULL,
+			status TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL,
+			decision TEXT, source TEXT, decided_at TEXT
+		)`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS one_pending_evolution ON proposal_decision(status) WHERE status='pending'`,
 		`CREATE TABLE IF NOT EXISTS evolution_metrics (
 			id          INTEGER PRIMARY KEY AUTOINCREMENT,
 			task_id     TEXT NOT NULL,

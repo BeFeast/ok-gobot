@@ -187,13 +187,28 @@ attached to the live runtime and does not affect prompts or behavior.
 
 **Files:** `internal/agent/reflection.go`
 
-### 7.3 Self-Evolution (Not Shipped)
+### 7.3 Self-Evolution (Experimental)
 
 When enabled, the experimental engine observes task metrics and can write
 analysis notes. It does not evaluate changes with a live model or change the
 prompts used at runtime.
 
-**Files:** `internal/evolution/engine.go`
+`evolution.enabled` defaults to false. The cycle, mining, proposal, benchmark,
+promotion and apply stages check both `app_state` flags (`estop_enabled` and
+`evolution_paused`). A blocked stage records one `evolution_skipped` event;
+rollback remains available. Metrics collection continues while paused.
+The manual `evolution mine` command honors both flags and is available when
+the automatic loop is disabled.
+
+Above `evolution.max_diff_percent` (default fraction 0.2) promotion is rejected
+automatically. Otherwise a single pending `proposal_decision` stores the exact
+candidate. Only `auth.admin_id` in their own Telegram chat can approve or reject
+it. Missing delivery never grants approval. The cycle and callbacks check expiry
+(`evolution.approval_timeout_hours`, default 24 to cover one daily review window).
+The `evolution` evidence timeline records decisions, sources and UTC timestamps.
+
+**Files:** `internal/evolution/engine.go`, `internal/evolution/approval.go`,
+`internal/bot/evolution_approval.go`, `internal/storage/proposal.go`
 
 ### 7.4 Agent Lifecycle Hooks
 
@@ -768,7 +783,12 @@ single source of truth for configuration keys, types, defaults, and descriptions
         "max_diff_percent": {
           "type": "number",
           "default": 0.2,
-          "description": "Change threshold for manual approval."
+          "description": "Hard upper bound on prompt diff fraction."
+        },
+        "approval_timeout_hours": {
+          "type": "integer",
+          "default": 24,
+          "description": "Hours until unanswered proposals are rejected."
         },
         "benchmarks_dir": {
           "type": "string",

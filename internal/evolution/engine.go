@@ -14,7 +14,7 @@
 // Safety constraints:
 //   - At most 1 evolution cycle per 24 hours.
 //   - Rollback if the new version accumulates 3 production failures.
-//   - Human approval required when a prompt mutation exceeds 20% diff.
+//   - Every promotion requires approval, subject to a hard diff cap.
 package evolution
 
 import (
@@ -31,6 +31,7 @@ import (
 	"unicode/utf8"
 
 	"ok-gobot/internal/config"
+	"ok-gobot/internal/evidence"
 	"ok-gobot/internal/storage"
 )
 
@@ -44,6 +45,11 @@ const (
 
 // MetricsStore is the subset of storage.Store used by the engine.
 type MetricsStore interface {
+	GateState
+	AddEvidenceEvent(evidence.Event) error
+	CreateProposal(string, float64, bool) (int64, error)
+	PendingProposal() (*storage.Proposal, error)
+	DecideProposal(int64, string, time.Time) error
 	RecordTaskMetric(m storage.EvolutionMetric) error
 	GetRecentTaskMetrics(limit int) ([]storage.EvolutionMetric, error)
 	SummarizeRecentMetrics(limit int) (*storage.EvolutionMetricsSummary, error)
@@ -58,26 +64,23 @@ type MetricsStore interface {
 
 // Config holds evolution engine configuration.
 type Config struct {
-	Enabled        bool
-	TasksPerCycle  int
-	PassThreshold  float64
-	MaxDiffPercent float64
-	BenchmarksDir  string
-	EvolutionDir   string
+	Enabled              bool
+	TasksPerCycle        int
+	PassThreshold        float64
+	MaxDiffPercent       float64
+	ApprovalTimeoutHours int
+	BenchmarksDir        string
+	EvolutionDir         string
 }
-
-// ApprovalFunc is called when a candidate mutation requires human review.
-// It must block until approval is granted or denied.
-type ApprovalFunc func(description, diff string) (approved bool)
 
 // Engine drives the self-evolution loop.
 type Engine struct {
 	mu           sync.Mutex
 	cfg          Config
 	store        MetricsStore
-	approval     ApprovalFunc
+	cycle        sync.Mutex
+	notify       func(ApprovalCard) error
 	miningClient MiningClient
-	cycleRunning bool
 
 	// productionFailures tracks post-promotion failures for the current version.
 	productionFailures int
@@ -95,14 +98,16 @@ func New(cfg Config, store MetricsStore) *Engine {
 	if cfg.MaxDiffPercent <= 0 {
 		cfg.MaxDiffPercent = defaultMaxDiffPercent
 	}
+	if cfg.ApprovalTimeoutHours <= 0 {
+		cfg.ApprovalTimeoutHours = 24
+	}
 	return &Engine{cfg: cfg, store: store}
 }
 
-// SetApprovalFunc wires a human-approval callback (e.g. Telegram inline keyboard).
-func (e *Engine) SetApprovalFunc(fn ApprovalFunc) {
-	e.mu.Lock()
-	e.approval = fn
-	e.mu.Unlock()
+func (e *Engine) SetApprovalSender(send func(ApprovalCard) error) {
+	e.cycle.Lock()
+	defer e.cycle.Unlock()
+	e.notify = send
 }
 
 // SetMiningClient optionally enables one refinement completion per mining run.
@@ -154,10 +159,19 @@ func (e *Engine) ObserveTask(taskID, sessionKey string, success bool, tokens int
 
 // maybeEvolve checks preconditions and runs an evolution cycle if warranted.
 func (e *Engine) maybeEvolve() {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-
-	if e.cycleRunning {
+	if !e.cycle.TryLock() {
+		return
+	}
+	defer e.cycle.Unlock()
+	if !e.allowed("cycle") {
+		return
+	}
+	pending, err := e.pending(time.Now())
+	if err != nil {
+		log.Printf("[evolution] sweep: %v", err)
+		return
+	}
+	if pending != nil {
 		return
 	}
 
@@ -186,17 +200,14 @@ func (e *Engine) maybeEvolve() {
 	}
 
 	log.Printf("[evolution] %d tasks since last cycle — starting evolution", count)
-	e.cycleRunning = true
-	go e.runCycle()
+	e.runCycle()
 }
 
 // runCycle executes one full Evolve→Gate→Reload cycle.
 func (e *Engine) runCycle() {
-	defer func() {
-		e.mu.Lock()
-		e.cycleRunning = false
-		e.mu.Unlock()
-	}()
+	if !e.allowed("mine") {
+		return
+	}
 	log.Printf("[evolution] cycle start")
 
 	// 1. Analyze failure patterns.
@@ -231,33 +242,18 @@ func (e *Engine) runCycle() {
 	}
 
 	// 2. Generate candidate mutations.
+	if !e.allowed("propose") {
+		return
+	}
 	candidate, err := e.generateCandidate(patterns, summary)
 	if err != nil {
 		log.Printf("[evolution] candidate generation failed: %v", err)
 		return
 	}
 
-	// 3. Human approval for large prompt diffs.
-	if candidate.PromptDiffPercent > e.cfg.MaxDiffPercent {
-		log.Printf("[evolution] prompt diff %.2f%% exceeds threshold %.2f%% — requesting approval",
-			candidate.PromptDiffPercent*100, e.cfg.MaxDiffPercent*100)
-		e.mu.Lock()
-		approveFn := e.approval
-		e.mu.Unlock()
-		if approveFn != nil {
-			approved := approveFn(
-				fmt.Sprintf("Evolution cycle: %.0f%% prompt mutation", candidate.PromptDiffPercent*100),
-				candidate.PromptDiff,
-			)
-			if !approved {
-				log.Printf("[evolution] human rejected candidate mutation — aborting cycle")
-				return
-			}
-			log.Printf("[evolution] human approved candidate mutation")
-		}
+	if !e.allowed("gate") {
+		return
 	}
-
-	// 4. Gate evaluation: run benchmark suite.
 	score, err := e.runBenchmarks(candidate)
 	if err != nil {
 		log.Printf("[evolution] benchmark run failed: %v", err)
@@ -282,13 +278,11 @@ func (e *Engine) runCycle() {
 		return
 	}
 
-	// 5. Promote the candidate.
-	if err := e.promote(candidate, score); err != nil {
-		log.Printf("[evolution] promotion failed: %v", err)
-		return
+	if outcome, err := e.promote(candidate, score, currentVersion); err != nil {
+		log.Printf("[evolution] request approval: %v", err)
+	} else {
+		log.Printf("[evolution] promotion: %s", outcome)
 	}
-
-	log.Printf("[evolution] cycle complete — new version promoted with score %.2f", score)
 }
 
 // analyzeFailurePatterns identifies recurring failure modes from the summary.
@@ -350,7 +344,7 @@ func (e *Engine) generateCandidate(patterns []string, summary *storage.Evolution
 		summary.AvgTokens,
 		summary.AvgDurationMS/1000,
 	)
-	candidate.Files["candidate.md"] = notesContent
+	candidate.Files["candidate.md"] = notesContent + "\n" + notes
 
 	// Compute a config hash from the patterns + metrics snapshot.
 	h := sha256.New()
@@ -398,14 +392,14 @@ func buildMutationNotes(patterns []string, summary *storage.EvolutionMetricsSumm
 
 // nextVersion returns the next sequential version number.
 func (e *Engine) nextVersion() (int, error) {
-	latest, err := e.store.GetLatestEvolutionVersion()
+	versions, err := e.store.ListEvolutionVersions(1)
 	if err != nil {
 		return 0, err
 	}
-	if latest == nil {
+	if len(versions) == 0 {
 		return 1, nil
 	}
-	return latest.Version + 1, nil
+	return versions[0].Version + 1, nil
 }
 
 // BenchmarkResult holds the outcome of a single benchmark task.
@@ -561,9 +555,13 @@ func (e *Engine) evaluateBenchmarkTask(task BenchmarkTask, candidate *CandidateM
 	return result
 }
 
-// promote saves the candidate as a new version, writes snapshot files, and
-// resets the production failure counter.
-func (e *Engine) promote(candidate *CandidateMutation, score float64) error {
+func (e *Engine) applyApproved(id int64, candidate *CandidateMutation, score float64) error {
+	if !e.allowed("apply") {
+		return fmt.Errorf("evolution frozen")
+	}
+	if err := e.store.DecideProposal(id, "approve", time.Now()); err != nil {
+		return err
+	}
 	version, err := e.nextVersion()
 	if err != nil {
 		return fmt.Errorf("next version: %w", err)
@@ -576,7 +574,13 @@ func (e *Engine) promote(candidate *CandidateMutation, score float64) error {
 	}
 
 	for relPath, content := range candidate.Files {
+		if !filepath.IsLocal(relPath) {
+			return fmt.Errorf("invalid snapshot path")
+		}
 		dst := filepath.Join(versionDir, relPath)
+		if err := os.MkdirAll(filepath.Dir(dst), 0750); err != nil {
+			return fmt.Errorf("create snapshot directory for %s: %w", relPath, err)
+		}
 		if err := os.WriteFile(dst, []byte(content), 0640); err != nil {
 			return fmt.Errorf("write %s: %w", relPath, err)
 		}
@@ -685,6 +689,7 @@ func NewConfigured(cfg config.EvolutionConfig, store MetricsStore) *Engine {
 	return New(Config{
 		Enabled: cfg.Enabled, TasksPerCycle: cfg.TasksPerCycle,
 		PassThreshold: cfg.PassThreshold, MaxDiffPercent: cfg.MaxDiffPercent,
-		BenchmarksDir: cfg.BenchmarksDir, EvolutionDir: cfg.EvolutionDir,
+		ApprovalTimeoutHours: cfg.ApprovalTimeoutHours,
+		BenchmarksDir:        cfg.BenchmarksDir, EvolutionDir: cfg.EvolutionDir,
 	}, store)
 }

@@ -268,6 +268,16 @@ func newEvolutionMineCommand(cfg *config.Config) *cobra.Command {
 			}
 			defer store.Close() //nolint:errcheck
 
+			// Explicit CLI mining is available with the automatic loop disabled.
+			reason, err := evolution.CheckStage(true, store, "mine")
+			if err != nil {
+				return fmt.Errorf("check mining gate: %w", err)
+			}
+			if reason != "" {
+				fmt.Fprintf(cmd.OutOrStdout(), "Mining skipped (%s).\n", reason)
+				return nil
+			}
+
 			until := time.Now()
 			patterns, err := evolution.MineWeaknesses(cmd.Context(), store, nil, until.Add(-since), until)
 			if err != nil {
