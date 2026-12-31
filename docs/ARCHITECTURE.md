@@ -209,8 +209,13 @@ attached to the live runtime and does not affect prompts or behavior.
 ### 7.3 Self-Evolution (Experimental)
 
 When enabled, the experimental engine observes task metrics, mines weakness
-patterns, and drafts candidate harness edits for review (see §2.4). Benchmark
-evaluation and snapshot approval are separate from proposal generation.
+patterns, and drafts candidate harness edits for review (see §2.4).
+An eligible cycle gives priority to a proposal staged in
+`evolution_dir/candidate/` with a full replacement `candidate.md`, its
+`audit.json`, and a split benchmark `gate-report.json`. Only
+`decision: accept` reaches Telegram review. Replace or remove the staged
+directory after review. Generated proposals are saved under
+`evolution_dir/candidates/` for separate benchmark evaluation.
 
 `evolution.enabled` defaults to false. The cycle, mining, proposal, benchmark,
 promotion and apply stages check both `app_state` flags (`estop_enabled` and
@@ -226,7 +231,20 @@ it. Missing delivery never grants approval. The cycle and callbacks check expiry
 (`evolution.approval_timeout_hours`, default 24 to cover one daily review window).
 The `evolution` evidence timeline records decisions, sources and UTC timestamps.
 
-**Files:** `internal/evolution/engine.go`, `internal/evolution/approval.go`,
+Approval rechecks all three files and the live document against the reviewed
+inputs. Each `evolution_dir/vN/` stores the previous HARNESS.md, audit, and a
+manifest with SHA-256 hashes, gate report and parent version. An atomic rename
+publishes the new document to the soul workspace for hot reload. SQLite tracks
+the applied hash, manifest hash and evidence. A failed commit restores the
+previous bytes. A process crash between rename and commit can leave drift.
+Use `ok-gobot evolution status` to compare the live hash with the active row.
+
+`ok-gobot evolution rollback` restores the latest pre-apply snapshot.
+`rollback vN` undoes vN and its active descendants. An absent original override
+returns to the embedded default. Rollback verifies snapshot integrity before
+writing and remains available with evolution disabled, paused or stopped.
+
+**Files:** `internal/evolution/engine.go`, `internal/evolution/harness.go`, `internal/evolution/approval.go`,
 `internal/bot/evolution_approval.go`, `internal/storage/proposal.go`
 
 ### 7.4 Agent Lifecycle Hooks

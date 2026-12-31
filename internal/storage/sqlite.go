@@ -1399,11 +1399,11 @@ func (s *Store) IsEmergencyStopEnabled() (bool, error) {
 
 // EmergencyStopState also returns a revision that changes on each estop write.
 func (s *Store) EmergencyStopState() (bool, string, error) {
-	return s.flagState(emergencyStopStateKey)
+	return flagState(s.db, emergencyStopStateKey)
 }
 
 func (s *Store) IsEvolutionPaused() (bool, error) {
-	paused, _, err := s.flagState(evolutionPausedKey)
+	paused, _, err := flagState(s.db, evolutionPausedKey)
 	return paused, err
 }
 
@@ -1411,9 +1411,9 @@ func (s *Store) SetEvolutionPaused(paused bool) error {
 	return s.setFlag(evolutionPausedKey, paused)
 }
 
-func (s *Store) flagState(key string) (bool, string, error) {
+func flagState(db interface{ QueryRow(string, ...any) *sql.Row }, key string) (bool, string, error) {
 	var raw, revision string
-	err := s.db.QueryRow(`SELECT value, updated_at FROM app_state WHERE key = ?`, key).Scan(&raw, &revision)
+	err := db.QueryRow(`SELECT value, updated_at FROM app_state WHERE key = ?`, key).Scan(&raw, &revision)
 	if err == sql.ErrNoRows {
 		return false, "", nil
 	}

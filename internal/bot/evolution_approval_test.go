@@ -2,11 +2,14 @@ package bot
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"gopkg.in/telebot.v4"
 
+	"ok-gobot/internal/bootstrap"
 	"ok-gobot/internal/evolution"
 	"ok-gobot/internal/tools"
 )
@@ -17,28 +20,22 @@ func TestEvolutionTelegramApproval(t *testing.T) {
 			tg := newFakeTelegramAPI(t)
 			bot, store := newHubTestBot(t, tg, &approvalAIClient{}, &tools.LocalCommand{WorkDir: t.TempDir()})
 			bot.adminID = 101
-			engine := evolution.New(evolution.Config{Enabled: true, TasksPerCycle: 1, EvolutionDir: t.TempDir()}, store)
+			root, soul := t.TempDir(), t.TempDir()
+			dir := filepath.Join(root, "candidate")
+			if err := os.Mkdir(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			next := bootstrap.DefaultHarness() + "\nCheck the result.\n"
+			for name, content := range map[string]string{"candidate.md": next, "audit.json": "{}", "gate-report.json": `{"decision":"accept","delta_held_in":0.1,"delta_held_out":0,"baseline":{"held_in":0.7,"held_out":0.8},"candidate":{"held_in":0.8,"held_out":0.8}}`} {
+				if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			engine := evolution.New(evolution.Config{Enabled: true, TasksPerCycle: 1, EvolutionDir: root, SoulPath: soul}, store)
 			bot.RegisterEvolutionApprovals(engine)
-			// Use a gated snapshot to exercise the Telegram decision flow.
-			candidate := evolution.CandidateMutation{
-				Patterns: []string{"retry-loop"}, PromptDiff: "+ Verify before retrying",
-				PromptDiffPercent: 0.05, Files: map[string]string{"candidate.md": "Review snapshot"},
-			}
-			payload, err := json.Marshal(candidate)
-			if err != nil {
-				t.Fatal(err)
-			}
-			id, err := store.CreateProposal(string(payload), 0.9, false)
-			if err != nil || id == 0 {
-				t.Fatalf("queue approval: id=%d err=%v", id, err)
-			}
-			if err := bot.sendEvolutionApproval(evolution.ApprovalCard{
-				ID: id, Pattern: "retry-loop", Section: "Retry discipline", Diff: candidate.PromptDiff, Gate: "0.90",
-			}); err != nil {
-				t.Fatal(err)
-			}
+			engine.ObserveTask("failed", "chat", false, 10, 20, 0, nil)
 			prompt := tg.waitForText(t, "Evolution proposal #", botIntegrationWait)
-			if prompt.ChatID != bot.adminID || prompt.ParseMode != "" || !strings.Contains(prompt.Text, "retry-loop") || !strings.Contains(prompt.Text, "Section: Retry discipline") || !strings.Contains(prompt.Text, "Gate: 0.90") || !strings.Contains(prompt.Text, "Diff:") {
+			if prompt.ChatID != bot.adminID || prompt.ParseMode != "" || !strings.Contains(prompt.Text, "Check the result.") || !strings.Contains(prompt.Text, "Section: HARNESS.md") || !strings.Contains(prompt.Text, "Gate: accept") || !strings.Contains(prompt.Text, "Diff:") {
 				t.Fatalf("bad card: %+v", prompt)
 			}
 			var markup telebot.ReplyMarkup
@@ -63,8 +60,18 @@ func TestEvolutionTelegramApproval(t *testing.T) {
 			if err != nil || (version != nil) != (decision == "approve") {
 				t.Fatalf("version: %+v %v", version, err)
 			}
+			live, err := os.ReadFile(filepath.Join(soul, "HARNESS.md"))
+			count := 1
+			if decision == "approve" {
+				count++
+				if err != nil || string(live) != next {
+					t.Fatalf("live harness: %v", err)
+				}
+			} else if !os.IsNotExist(err) {
+				t.Fatalf("rejected file: %v", err)
+			}
 			events, err := store.ListEvidenceEvents("evolution", 10)
-			if err != nil || len(events) != 1 || events[0].Payload["decision"] != decision || events[0].Payload["source"] != "telegram" {
+			if err != nil || len(events) != count || events[0].Payload["decision"] != decision || events[0].Payload["source"] != "telegram" {
 				t.Fatalf("decision: %+v %v", events, err)
 			}
 		})

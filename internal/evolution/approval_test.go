@@ -18,7 +18,7 @@ func testEngine(t *testing.T) (*Engine, *storage.Store) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { store.Close() })
-	return New(Config{Enabled: true, TasksPerCycle: 1, EvolutionDir: t.TempDir()}, store), store
+	return New(Config{Enabled: true, TasksPerCycle: 1, SoulPath: t.TempDir(), EvolutionDir: t.TempDir()}, store), store
 }
 
 func TestGate(t *testing.T) {
@@ -43,6 +43,7 @@ func TestEvolutionFreeze(t *testing.T) {
 	for _, reason := range []string{"estop", "paused"} {
 		t.Run(reason, func(t *testing.T) {
 			engine, store := testEngine(t)
+			stageHarness(t, engine, "extra")
 			set := store.SetEmergencyStopEnabled
 			if reason == "paused" {
 				set = store.SetEvolutionPaused
@@ -66,10 +67,7 @@ func TestEvolutionFreeze(t *testing.T) {
 			}
 			cards := make(chan ApprovalCard, 1)
 			engine.SetApprovalSender(func(card ApprovalCard) error { cards <- card; return nil })
-			candidate := &CandidateMutation{Patterns: []string{"timeout"}, PromptDiff: "+ verify", PromptDiffPercent: 0.01}
-			if _, err := engine.promote(candidate, 0.9, nil); err != nil {
-				t.Fatal(err)
-			}
+			engine.maybeEvolve()
 			var card ApprovalCard
 			select {
 			case card = <-cards:
@@ -107,7 +105,7 @@ func TestProposalDecisions(t *testing.T) {
 			release := make(chan struct{})
 			defer close(release)
 			engine.SetApprovalSender(func(card ApprovalCard) error { cards <- card; <-release; return nil })
-			candidate := &CandidateMutation{Patterns: []string{"verification"}, PromptDiff: "+ check", PromptDiffPercent: 0.01, Files: map[string]string{"nested/candidate.md": "check"}}
+			candidate := &CandidateMutation{NotesOnly: true, Patterns: []string{"verification"}, PromptDiff: "+ check", PromptDiffPercent: 0.01, Files: map[string]string{"nested/candidate.md": "check"}}
 			if decision == "auto-reject" {
 				candidate.PromptDiffPercent = 0.21
 			}
@@ -169,9 +167,8 @@ func TestProposalDecisions(t *testing.T) {
 				t.Fatal(err)
 			}
 			if decision == "approve" {
-				data, err := os.ReadFile(filepath.Join(engine.cfg.EvolutionDir, "v1", "nested", "candidate.md"))
-				if status != "approved" || err != nil || string(data) != "check" {
-					t.Fatalf("approval: %s %s %v", status, data, err)
+				if status != "approved" || len(files) != 0 {
+					t.Fatalf("notes-only approval: %s %v", status, files)
 				}
 			} else if status != "rejected" || len(files) != 0 {
 				t.Fatalf("%s: %v", status, files)
