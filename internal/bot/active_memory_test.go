@@ -3,7 +3,6 @@ package bot
 import (
 	"context"
 	"errors"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -31,14 +30,7 @@ func (s *stubRecaller) Recall(ctx context.Context, query string, topK int) ([]ag
 func newActiveMemoryTestBot(t *testing.T) (*Bot, *storage.Store) {
 	t.Helper()
 
-	root := t.TempDir()
-	store, err := storage.New(filepath.Join(root, "bot.db"))
-	if err != nil {
-		t.Fatalf("storage.New() error = %v", err)
-	}
-	t.Cleanup(func() {
-		_ = store.Close()
-	})
+	store := newBotTestStore(t)
 	return &Bot{store: store}, store
 }
 

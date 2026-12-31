@@ -7,8 +7,6 @@ import (
 	"net/http/httptest"
 	"ok-gobot/internal/config"
 	"ok-gobot/internal/runtime"
-	"ok-gobot/internal/storage"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -249,11 +247,7 @@ func TestVideoURLNativeSubmissionAndDelivery(t *testing.T) {
 				t.Fatal(err)
 			}
 			api.Me = &telebot.User{ID: 1, Username: "testbot", IsBot: true}
-			store, err := storage.New(filepath.Join(t.TempDir(), "bot.db") + botTestDSNOptions)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer store.Close()
+			store := newBotTestStore(t)
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			vault := t.TempDir()
