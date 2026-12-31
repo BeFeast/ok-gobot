@@ -362,7 +362,10 @@ soul_path: "~/ok-gobot-soul"  # Default personality directory (deprecated, use a
 log_level: "info"
 
 # Tool traces are collected independently of the optional evolution engine.
+# Every snapshot requires approval in auth.admin_id's DM.
 evolution:
   gate_attempts: 2  # Attempts per task. A single attempt must pass all checks.
   enabled: false
+  max_diff_percent: 0.2  # Hard cap (fraction); larger changes are rejected.
+  approval_timeout_hours: 24  # Unanswered proposals expire without applying.
   trace_retention_days: 30  # Nonpositive values use 30 days. Restart to apply.

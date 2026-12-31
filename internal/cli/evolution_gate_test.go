@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"ok-gobot/internal/config"
+	"ok-gobot/internal/evidence"
 	"ok-gobot/internal/storage"
 )
 
@@ -23,6 +24,38 @@ func gateWrite(t *testing.T, dir, name, content string) {
 	t.Helper()
 	if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0600); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestEvolutionGateHonorsFreeze(t *testing.T) {
+	for _, reason := range []string{"estop", "paused"} {
+		t.Run(reason, func(t *testing.T) {
+			cfg, dir := gateFixture(t)
+			store, err := storage.New(cfg.StoragePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			set := store.SetEmergencyStopEnabled
+			if reason == "paused" {
+				set = store.SetEvolutionPaused
+			}
+			if err := set(true); err != nil {
+				t.Fatal(err)
+			}
+			gateWrite(t, dir, "gate-report.json", `{"decision":"accept"}`)
+			if err := executeGate(cfg, dir); err == nil || !strings.Contains(err.Error(), "gate skipped ("+reason+")") {
+				t.Fatalf("error: %v", err)
+			}
+			if _, err := os.Stat(filepath.Join(dir, "gate-report.json")); !os.IsNotExist(err) {
+				t.Fatal("stale acceptance")
+			}
+			events, err := store.ListEvidenceEvents("evolution", 10)
+			if err != nil || len(events) != 1 || events[0].Type != evidence.EventEvolutionSkipped ||
+				events[0].Payload["stage"] != "gate" || events[0].Payload["reason"] != reason {
+				t.Fatalf("skip evidence: %+v %v", events, err)
+			}
+		})
 	}
 }
 

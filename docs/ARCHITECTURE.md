@@ -187,10 +187,25 @@ attached to the live runtime and does not affect prompts or behavior.
 
 **Files:** `internal/agent/reflection.go`
 
-### 7.3 Self-Evolution (Not Shipped)
+### 7.3 Self-Evolution (Experimental)
 
 The optional observer records metrics and generates analysis notes. Notes alone
 cannot pass the gate. Applying a proposed harness is a separate operation.
+
+`evolution.enabled` defaults to false. The cycle, mining, proposal, benchmark,
+promotion and apply stages check both `app_state` flags (`estop_enabled` and
+`evolution_paused`). A blocked stage records one `evolution_skipped` event;
+rollback remains available. Metrics collection continues while paused.
+The manual `evolution mine` and `evolution gate` commands honor both flags and
+are available when the automatic loop is disabled.
+
+Above `evolution.max_diff_percent` (default fraction 0.2) promotion is rejected
+automatically. A single pending `proposal_decision` stores the exact candidate
+and its accepted non-regression gate result. Only `auth.admin_id` in their own
+Telegram chat can approve or reject it. Missing delivery never grants approval.
+The cycle and callbacks check expiry
+(`evolution.approval_timeout_hours`, default 24 to cover one daily review window).
+The `evolution` evidence timeline records decisions, sources and UTC timestamps.
 
 Run `ok-gobot evolution gate --candidate <dir> [--fail-on-reject]` with a
 full proposed `HARNESS.md` stored as `candidate.md` in the candidate directory.
@@ -212,6 +227,9 @@ one. Rejection always returns nonzero, as do input and execution errors.
 `delta_held_out` in the same units. `gate-report.md` shows percentages and
 attempts. The evidence session `evolution:gate` records each `gate_result`.
 Neither artifact includes model responses or the hidden task prompts.
+
+**Files:** `internal/evolution/engine.go`, `internal/evolution/approval.go`,
+`internal/bot/evolution_approval.go`, `internal/storage/proposal.go`
 
 ### 7.4 Agent Lifecycle Hooks
 
@@ -791,7 +809,12 @@ single source of truth for configuration keys, types, defaults, and descriptions
         "max_diff_percent": {
           "type": "number",
           "default": 0.2,
-          "description": "Change threshold for manual approval."
+          "description": "Hard upper bound on prompt diff fraction."
+        },
+        "approval_timeout_hours": {
+          "type": "integer",
+          "default": 24,
+          "description": "Hours until unanswered proposals are rejected."
         },
         "benchmarks_dir": {
           "type": "string",

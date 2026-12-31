@@ -79,6 +79,14 @@ func (g Executor) Run(ctx context.Context, dir string) (GateResult, error) {
 			return zero, err
 		}
 	}
+	// Manual evaluation remains available when the automatic loop is disabled.
+	reason, err := CheckStage(true, g.Store, "gate")
+	if err != nil {
+		return zero, fmt.Errorf("check gate state: %w", err)
+	}
+	if reason != "" {
+		return zero, fmt.Errorf("gate skipped (%s)", reason)
+	}
 	data, err := readCandidate(dir)
 	if err != nil {
 		return zero, err
