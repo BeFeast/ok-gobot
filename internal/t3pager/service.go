@@ -89,11 +89,16 @@ type reqLock struct {
 // the shell. User-only notices represent secret or link items instead.
 type openRequest struct {
 	runtimeInput bool
-	firstDue     time.Time // cleared when either worker claims the first attempt
-	retryAfter   time.Time // keep the next tick from repeating a timer attempt
-	nextCheck    time.Time
-	backoff      time.Duration
-	missing      bool
+	// incident records whether the request was admitted only via a
+	// temporary incident watch; admissionKnown is false for requests
+	// restored at startup until their thread is first seen.
+	incident       bool
+	admissionKnown bool
+	firstDue       time.Time // cleared when either worker claims the first attempt
+	retryAfter     time.Time // keep the next tick from repeating a timer attempt
+	nextCheck      time.Time
+	backoff        time.Duration
+	missing        bool
 }
 
 // New builds a pager service.
@@ -283,11 +288,21 @@ func (s *Service) incidentWatched(t Thread) bool {
 	return !t.Gone() && s.watch[t.ID] && !s.explicitlyWatched(t)
 }
 
-func (s *Service) isIncidentWatched(threadID string) bool {
+// Only explicitly watched threads get every question. For an already open
+// request, the temporary watch may expire during the delay or a retry, so
+// delivery uses the admission reason recorded when the request was opened
+// rather than the thread's current title or watch state.
+func (s *Service) filterIncidentQuestions(threadID string, requestID string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	t, ok := s.threads[threadID]
-	return ok && s.incidentWatched(t)
+	if r := s.open[threadID][requestID]; r != nil && r.admissionKnown {
+		return r.incident
+	}
+	if !ok || t.Gone() {
+		return false
+	}
+	return s.incidentWatched(t)
 }
 
 func (s *Service) pendingDeferrable(threadID, requestID string) bool {
@@ -332,9 +347,11 @@ func (s *Service) HandleEvent(ev ShellEvent) {
 					// cannot contribute an omission after reconnect.
 					for id, state := range reqs {
 						reqs[id] = &openRequest{
-							runtimeInput: state.runtimeInput,
-							firstDue:     state.firstDue,
-							retryAfter:   state.retryAfter,
+							runtimeInput:   state.runtimeInput,
+							incident:       state.incident,
+							admissionKnown: state.admissionKnown,
+							firstDue:       state.firstDue,
+							retryAfter:     state.retryAfter,
 						}
 					}
 					continue
@@ -382,6 +399,9 @@ func (s *Service) applyThread(t Thread) []string {
 	for id, r := range s.open[t.ID] {
 		if id == current {
 			r.nextCheck, r.backoff, r.missing = time.Time{}, 0, false
+			if !r.admissionKnown {
+				r.incident, r.admissionKnown = s.incidentWatched(t), true
+			}
 			continue
 		}
 		// The shell selects just one pending request. A different ID can
@@ -409,6 +429,9 @@ func (s *Service) applyThread(t Thread) []string {
 			log.Printf("[t3_pager] store request: %v", err)
 		} else if r.Open() {
 			s.markOpen(r)
+			if state := s.open[t.ID][current]; state != nil {
+				state.incident, state.admissionKnown = s.incidentWatched(t), true
+			}
 		}
 	}
 	return closed
@@ -586,7 +609,7 @@ func (s *Service) buildCards(ctx context.Context, r Request, detail *RequestDeta
 	if r.UserOnly {
 		return notice("Нужен ты в T3: этот вопрос только для тебя (секрет или ссылка), в Telegram его не пересылаю.")
 	}
-	incident := s.isIncidentWatched(r.ThreadID)
+	incident := s.filterIncidentQuestions(r.ThreadID, r.RequestID)
 	if incident && s.pendingDeferrable(r.ThreadID, r.RequestID) {
 		s.suppressRequest(r)
 		return nil, nil

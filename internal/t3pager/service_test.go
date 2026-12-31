@@ -1257,3 +1257,61 @@ func TestIncidentOmittedUrgencyPagingBackwardCompatible(t *testing.T) {
 		t.Fatalf("responds: %+v", h.t3.responds)
 	}
 }
+
+func TestExplicitlyWatchedRequestSurvivesRename(t *testing.T) {
+	h := newHarness(t)
+	urgent := question("approve", false, "Approve", "Abort")
+	urgent.Urgency = UrgencyUrgent
+	followup := question("followup", false, "Later", "Skip")
+	followup.Urgency = UrgencyDeferrable
+	h.t3.details["mixed"] = live(urgent, followup)
+	p := pending("mixed", h.now)
+	p.Paging = PagingPage
+	// Admitted via the title pattern while an incident watch is also
+	// active, then renamed so it no longer matches before delivery: the
+	// request was not an incident admission and must keep every question
+	// card, also across a shell reconnect.
+	h.snapshot(thread("m1", "Okilum manager", nil))
+	if _, err := h.svc.Notify(NotifyRequest{ThreadID: "m1", Level: LevelShowstopper, Text: "incident blocker"}); err != nil {
+		t.Fatal(err)
+	}
+	h.snapshot(thread("m1", "Okilum manager", p))
+	h.update(thread("m1", "Worker", p))
+	h.svc.fullPending = true // shell reconnect: first snapshot recreates state
+	h.snapshot(thread("m1", "Worker", p))
+	h.advance(h.svc.cfg.Delay + time.Second)
+	found := 0
+	for _, c := range h.tg.sent {
+		if strings.Contains(c.Text, "Q followup?") {
+			found++
+		}
+	}
+	if found == 0 {
+		t.Fatalf("want the deferrable card after rename, got %+v", h.tg.sent)
+	}
+}
+
+func TestIncidentMixedRequestOutlivesWatch(t *testing.T) {
+	h := newHarness(t)
+	h.snapshot(thread("worker", "Worker", nil))
+	if _, err := h.svc.Notify(NotifyRequest{ThreadID: "worker", Level: LevelShowstopper, Text: "incident blocker"}); err != nil {
+		t.Fatal(err)
+	}
+	// The request arrives just before the watch ends. Its grace period
+	// expires after Tick has refreshed the list of temporary watches.
+	h.advance(h.svc.cfg.ShowstopperWatch - time.Second)
+	urgent := question("approve", false, "Approve", "Abort")
+	urgent.Urgency = UrgencyUrgent
+	followup := question("followup", false, "Later", "Skip")
+	followup.Urgency = UrgencyDeferrable
+	h.t3.details["mixed"] = live(urgent, followup)
+	p := pending("mixed", h.now)
+	p.Paging = PagingPage
+	h.update(thread("worker", "Worker", p))
+	before := len(h.tg.sent)
+	h.advance(h.svc.cfg.Delay + time.Second)
+	cards := h.tg.sent[before:]
+	if len(cards) != 1 || !strings.Contains(cards[0].Text, "Q approve?") || strings.Contains(cards[0].Text, "Q followup?") {
+		t.Fatalf("want only the urgent card after watch expiry, got %+v", cards)
+	}
+}
