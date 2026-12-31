@@ -1258,6 +1258,32 @@ func TestIncidentOmittedUrgencyPagingBackwardCompatible(t *testing.T) {
 	}
 }
 
+func TestExplicitlyWatchedRequestSurvivesRename(t *testing.T) {
+	h := newHarness(t)
+	urgent := question("approve", false, "Approve", "Abort")
+	urgent.Urgency = UrgencyUrgent
+	followup := question("followup", false, "Later", "Skip")
+	followup.Urgency = UrgencyDeferrable
+	h.t3.details["mixed"] = live(urgent, followup)
+	p := pending("mixed", h.now)
+	p.Paging = PagingPage
+	// Admitted via the title pattern, then renamed so it no longer matches
+	// before delivery: the request was not an incident admission and must
+	// keep every question card.
+	h.snapshot(thread("m1", "Okilum manager", p))
+	h.update(thread("m1", "Worker", p))
+	h.advance(h.svc.cfg.Delay + time.Second)
+	found := 0
+	for _, c := range h.tg.sent {
+		if strings.Contains(c.Text, "Q followup?") {
+			found++
+		}
+	}
+	if found == 0 {
+		t.Fatalf("want the deferrable card after rename, got %+v", h.tg.sent)
+	}
+}
+
 func TestIncidentMixedRequestOutlivesWatch(t *testing.T) {
 	h := newHarness(t)
 	h.snapshot(thread("worker", "Worker", nil))
