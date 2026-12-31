@@ -2,6 +2,7 @@ package storage
 
 import (
 	"crypto/sha256"
+	"database/sql"
 	"fmt"
 	"time"
 
@@ -95,6 +96,10 @@ func (s *Store) toolInvocations(filter string, arg any) ([]ToolInvocation, error
 		return nil, err
 	}
 	defer rows.Close()
+	return scanToolInvocations(rows)
+}
+
+func scanToolInvocations(rows *sql.Rows) ([]ToolInvocation, error) {
 	var calls []ToolInvocation
 	for rows.Next() {
 		var c ToolInvocation

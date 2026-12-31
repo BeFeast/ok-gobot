@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -437,20 +438,19 @@ func writeResult(ctx context.Context, cfg Config, submission Submission, statusD
 	}
 
 	transcriptSlug := transcriptSlugFromSummary(summaryText, title)
-	transcriptTarget := TranscriptsDirName + "/" + transcriptSlug
+	transcriptPath, err := writeUnique(filepath.Join(transcriptDir, transcriptSlug+".md"), submission.JobID, transcriptText)
+	if err != nil {
+		return Result{}, fmt.Errorf("write transcript: %w", err)
+	}
+	transcriptTarget := TranscriptsDirName + "/" + strings.TrimSuffix(filepath.Base(transcriptPath), ".md")
 	if match := transcriptRefRE.FindStringSubmatchIndex(summaryText); len(match) >= 4 {
 		summaryText = summaryText[:match[2]] + transcriptTarget + summaryText[match[3]:]
 	} else {
 		summaryText = fmt.Sprintf("> Transcript: [[%s|Transcript]]\n\n%s", transcriptTarget, summaryText)
 	}
-	summaryPath := uniquePath(filepath.Join(digestDir, title+".md"), submission.JobID)
-	transcriptPath := uniquePath(filepath.Join(transcriptDir, transcriptSlug+".md"), submission.JobID)
-
-	if err := os.WriteFile(summaryPath, []byte(summaryText), 0o644); err != nil {
-		return Result{}, fmt.Errorf("write summary: %w", err)
-	}
-	if err := os.WriteFile(transcriptPath, []byte(transcriptText), 0o644); err != nil {
-		return Result{}, fmt.Errorf("write transcript: %w", err)
+	summaryPath, err := writeUnique(filepath.Join(digestDir, title+".md"), submission.JobID, summaryText)
+	if err != nil {
+		return Result{}, fmt.Errorf("write summary: %w", errors.Join(err, os.Remove(transcriptPath)))
 	}
 
 	duration := cfg.now().Sub(submission.SubmittedAt).Round(time.Second)
@@ -576,14 +576,29 @@ func truncateRunes(value string, maxLength int) string {
 	return string(runes[:maxLength])
 }
 
-func uniquePath(path, jobID string) string {
-	if _, err := os.Stat(path); os.IsNotExist(err) {
-		return path
-	}
+// Reserve each name exclusively so simultaneous completions cannot overwrite notes.
+func writeUnique(path, jobID, text string) (string, error) {
 	ext := filepath.Ext(path)
-	stem := strings.TrimSuffix(filepath.Base(path), ext)
-	suffix := safeSlug(jobID, "job", maxJobSuffixLength)
-	return filepath.Join(filepath.Dir(path), stem+" - "+suffix+ext)
+	stem := strings.TrimSuffix(path, ext) + " - " + safeSlug(jobID, "job", maxJobSuffixLength)
+	candidate := path
+	for n := 1; ; n++ {
+		f, err := os.OpenFile(candidate, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+		if os.IsExist(err) {
+			candidate = stem + ext
+			if n > 1 {
+				candidate = stem + " - " + strconv.Itoa(n) + ext
+			}
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		_, writeErr := f.WriteString(text)
+		if err := errors.Join(writeErr, f.Close()); err != nil {
+			return "", errors.Join(err, os.Remove(candidate))
+		}
+		return candidate, nil
+	}
 }
 
 func obsidianURL(vaultDir, filePath string) string {

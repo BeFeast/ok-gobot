@@ -25,6 +25,8 @@ const (
 	EventProposalDecision = "proposal_decision"
 	EventEvolutionSkipped = "evolution_skipped"
 	EventTraceSummary     = "trace_summary"
+	EventWeaknessReport   = "weakness_report"
+	EventFailureSource    = "failure_source"
 )
 
 const (
@@ -340,6 +342,10 @@ func eventLabel(eventType string) string {
 		return "Artifact"
 	case EventJob:
 		return "Job"
+	case EventWeaknessReport:
+		return "Weakness report"
+	case EventFailureSource:
+		return "Failed run"
 	default:
 		if eventType == "" {
 			return "Evidence"

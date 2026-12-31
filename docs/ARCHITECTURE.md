@@ -197,6 +197,8 @@ prompts used at runtime.
 promotion and apply stages check both `app_state` flags (`estop_enabled` and
 `evolution_paused`). A blocked stage records one `evolution_skipped` event;
 rollback remains available. Metrics collection continues while paused.
+The manual `evolution mine` command honors both flags and is available when
+the automatic loop is disabled.
 
 Above `evolution.max_diff_percent` (default fraction 0.2) promotion is rejected
 automatically. Otherwise a single pending `proposal_decision` stores the exact

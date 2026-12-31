@@ -179,14 +179,17 @@ func TestTranscriptSlugFromSummarySanitizesTraversalAndCapsLength(t *testing.T) 
 	}
 }
 
-func TestUniquePathSanitizesServerJobIDSuffix(t *testing.T) {
+func TestWriteUniqueSanitizesServerJobIDSuffix(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "summary.md")
 	if err := os.WriteFile(path, []byte("existing"), 0o644); err != nil {
 		t.Fatalf("write collision fixture: %v", err)
 	}
 
-	got := uniquePath(path, `../../escape\\bad:*?`+strings.Repeat("x", 100))
+	got, err := writeUnique(path, `../../escape\\bad:*?`+strings.Repeat("x", 100), "new")
+	if err != nil {
+		t.Fatal(err)
+	}
 	assertPathWithin(t, dir, got)
 	base := filepath.Base(got)
 	if strings.ContainsAny(base, `\/:*?"<>|`) || strings.Contains(base, "..") {
@@ -239,6 +242,23 @@ func TestWriteResultKeepsMaliciousNamesInsideDailyNotes(t *testing.T) {
 		t.Fatalf("collision writeResult() error = %v", err)
 	}
 
+	third, err := writeResult(t.Context(), cfg, submission, status)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, result := range []Result{first, second, third} {
+		summary, err := os.ReadFile(result.SummaryPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := "[[" + TranscriptsDirName + "/" + strings.TrimSuffix(filepath.Base(result.TranscriptPath), ".md") + "|Transcript]]"
+		if !strings.Contains(string(summary), want) {
+			t.Errorf("summary %q missing %q", summary, want)
+		}
+	}
+	if third.SummaryPath == second.SummaryPath || third.TranscriptPath == second.TranscriptPath {
+		t.Fatal("repeated job reused an existing output path")
+	}
 	digestsDir := filepath.Join(vaultDir, "Clippings", "Videos")
 	for _, path := range []string{first.SummaryPath, first.TranscriptPath, second.SummaryPath, second.TranscriptPath} {
 		assertPathWithin(t, digestsDir, path)

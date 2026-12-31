@@ -370,6 +370,7 @@ func (a *App) Start(ctx context.Context) error {
 	if a.config.Evolution.Enabled {
 		evoCfg := a.config.Evolution
 		evoEngine = evolution.NewConfigured(evoCfg, a.store)
+		evoEngine.SetMiningClient(a.ai)
 		jobService.SetTaskObserver(evoEngine)
 		log.Printf("🧬 Self-evolution loop enabled (tasks_per_cycle=%d threshold=%.0f%%)",
 			evoCfg.TasksPerCycle, evoCfg.PassThreshold*100)
@@ -908,7 +909,7 @@ func (a *App) startMemoryIndexer(ctx context.Context, rootPath string, store *me
 		return
 	}
 
-	indexer := memory.NewIndexer(rootPath, store, embedder)
+	indexer := memory.NewIndexer(rootPath, store, embedder, memory.WithIndexerRateLimitRetry())
 
 	extras, extraErr := a.normalizedExtraPaths()
 	if extraErr != nil {
@@ -916,13 +917,8 @@ func (a *App) startMemoryIndexer(ctx context.Context, rootPath string, store *me
 		reporter.SetLastError("extra paths config error", extraErr)
 	}
 
-	// The initial pass runs in the background: it re-embeds every changed
-	// chunk and, run inline, held Telegram registration for the whole corpus
-	// re-embed (2026-09-03: ~44k chunks). Watchers start first; a watcher
-	// event and the initial pass may index the same file twice, which is
-	// harmless (identical chunks and hashes, SQLite serialises the upserts).
-	// The indexer itself holds no mutable state, and ctx cancels the pass on
-	// shutdown.
+	// Run the startup pass in the background so indexing or a provider
+	// cooldown cannot delay Telegram registration.
 	go a.runInitialMemoryIndex(ctx, rootPath, extras, indexer, reporter)
 
 	watcher, err := memory.NewWatcher(rootPath)
@@ -983,73 +979,82 @@ func (a *App) runInitialMemoryIndex(ctx context.Context, rootPath string, extras
 }
 
 func (a *App) runMemoryWatcher(ctx context.Context, rootPath string, watcher *memory.Watcher, indexer *memory.Indexer, reporter *memory.StatusReporter) {
-	for {
-		select {
-		case <-ctx.Done():
-			watcher.Stop()
-			return
-		case err, ok := <-watcher.Errors():
-			if !ok {
-				return
-			}
-			log.Printf("⚠️ [memory] watcher error: %v", err)
-			reporter.SetWatcherState(memory.WatcherStateError)
-			reporter.SetLastError("memory watcher error", err)
-		case event, ok := <-watcher.Events():
-			if !ok {
-				return
-			}
-			rel, ok := memory.ManagedRelativePath(rootPath, event.Path)
-			if !ok {
-				continue
-			}
-			if err := indexer.IndexFile(ctx, event.Path, rel); err != nil {
-				log.Printf("⚠️ [memory] reindex failed for %s: %v", rel, err)
-				reporter.SetLastError("reindex failed for "+rel, err)
-				continue
-			}
-			reporter.SetWatcherState(memory.WatcherStateActive)
-			reporter.ClearLastError()
-			log.Printf("🧠 [memory] reindexed %s", rel)
-		}
-	}
+	runIndexWatcher(ctx, watcher, "memory watcher error", indexer, reporter, func(path string) (string, bool) {
+		return memory.ManagedRelativePath(rootPath, path)
+	})
 }
 
 func (a *App) runExtraPathWatcher(ctx context.Context, extra memory.ExtraPath, watcher *memory.Watcher, indexer *memory.Indexer, reporter *memory.StatusReporter) {
+	runIndexWatcher(ctx, watcher, extraWatcherError(extra.Name), indexer, reporter, func(path string) (string, bool) {
+		rel, ok := memory.ExtraPathRelative(extra, path)
+		if !ok {
+			return "", false
+		}
+		return memory.SourceLabelForExtra(extra.Name, rel), true
+	})
+}
+
+// Keep draining watcher events during long provider cooldowns. The worker
+// reads files from disk, so a single pending entry per path covers repeated
+// writes, renames and deletions while it is waiting.
+func runIndexWatcher(ctx context.Context, watcher *memory.Watcher, watcherError string, indexer *memory.Indexer, reporter *memory.StatusReporter, sourceLabel func(string) (string, bool)) {
+	defer watcher.Stop()
+	work := make(chan memory.ManagedSource)
+	defer close(work)
+	go func() {
+		for source := range work {
+			reindexError := "reindex failed for " + source.RelativePath
+			err := indexer.IndexFile(ctx, source.Path, source.RelativePath)
+			if ctx.Err() != nil {
+				return
+			}
+			if err != nil {
+				log.Printf("⚠️ [memory] %s: %v", reindexError, err)
+				reporter.SetLastError(reindexError, err)
+				continue
+			}
+			if reporter.ClearLastErrorIfPrefix(watcherError, reindexError) || reporter.WatcherState() != memory.WatcherStateError {
+				reporter.SetWatcherState(memory.WatcherStateActive)
+				reporter.ClearLastError()
+			}
+			log.Printf("🧠 [memory] reindexed %s", source.RelativePath)
+		}
+	}()
+
+	pending := make(map[string]string)
+	var paths []string
 	for {
+		var next memory.ManagedSource
+		var ready chan<- memory.ManagedSource
+		if len(paths) > 0 {
+			next = memory.ManagedSource{Path: paths[0], RelativePath: pending[paths[0]]}
+			ready = work
+		}
+
 		select {
 		case <-ctx.Done():
-			watcher.Stop()
 			return
 		case err, ok := <-watcher.Errors():
 			if !ok {
 				return
 			}
-			log.Printf("⚠️ [memory] extra path %q watcher error: %v", extra.Name, err)
+			log.Printf("⚠️ [memory] %s: %v", watcherError, err)
 			reporter.SetWatcherState(memory.WatcherStateError)
-			reporter.SetLastError(extraWatcherError(extra.Name), err)
+			reporter.SetLastError(watcherError, err)
 		case event, ok := <-watcher.Events():
 			if !ok {
 				return
 			}
-			rel, ok := memory.ExtraPathRelative(extra, event.Path)
-			if !ok {
-				continue
+			if label, ok := sourceLabel(event.Path); ok {
+				if _, queued := pending[event.Path]; !queued {
+					paths = append(paths, event.Path)
+				}
+				pending[event.Path] = label
 			}
-			label := memory.SourceLabelForExtra(extra.Name, rel)
-			reindexError := "reindex failed for " + label
-			if err := indexer.IndexFile(ctx, event.Path, label); err != nil {
-				log.Printf("⚠️ [memory] reindex failed for %s: %v", label, err)
-				reporter.SetLastError(reindexError, err)
-				continue
-			}
-			if reporter.ClearLastErrorIfPrefix(extraWatcherError(extra.Name), reindexError) {
-				reporter.SetWatcherState(memory.WatcherStateActive)
-			} else if reporter.WatcherState() != memory.WatcherStateError {
-				reporter.SetWatcherState(memory.WatcherStateActive)
-				reporter.ClearLastError()
-			}
-			log.Printf("🧠 [memory] reindexed %s", label)
+		case ready <- next:
+			delete(pending, next.Path)
+			paths[0] = ""
+			paths = paths[1:]
 		}
 	}
 }

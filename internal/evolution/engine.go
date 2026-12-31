@@ -18,6 +18,7 @@
 package evolution
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -74,11 +75,12 @@ type Config struct {
 
 // Engine drives the self-evolution loop.
 type Engine struct {
-	mu     sync.Mutex
-	cfg    Config
-	store  MetricsStore
-	cycle  sync.Mutex
-	notify func(ApprovalCard) error
+	mu           sync.Mutex
+	cfg          Config
+	store        MetricsStore
+	cycle        sync.Mutex
+	notify       func(ApprovalCard) error
+	miningClient MiningClient
 
 	// productionFailures tracks post-promotion failures for the current version.
 	productionFailures int
@@ -106,6 +108,13 @@ func (e *Engine) SetApprovalSender(send func(ApprovalCard) error) {
 	e.cycle.Lock()
 	defer e.cycle.Unlock()
 	e.notify = send
+}
+
+// SetMiningClient optionally enables one refinement completion per mining run.
+func (e *Engine) SetMiningClient(client MiningClient) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.miningClient = client
 }
 
 // ObserveTask records a single task metric and, if conditions are met, triggers
@@ -211,6 +220,22 @@ func (e *Engine) runCycle() {
 		summary.Total, summary.SuccessRate, summary.AvgTokens, summary.AvgDurationMS)
 
 	patterns := analyzeFailurePatterns(summary)
+	if store, ok := e.store.(MiningStore); ok {
+		e.mu.Lock()
+		client := e.miningClient
+		e.mu.Unlock()
+		until := time.Now()
+		clusters, err := MineWeaknesses(context.Background(), store, client, until.Add(-DefaultMiningWindow), until)
+		if err != nil {
+			log.Printf("[evolution] weakness mining failed: %v", err)
+			return
+		}
+		for _, cluster := range clusters {
+			if cluster.Signature.Mechanism != "unclassified" {
+				patterns = append(patterns, fmt.Sprintf("%s (support=%d)", cluster.Symptoms, cluster.Support))
+			}
+		}
+	}
 	if len(patterns) == 0 {
 		log.Printf("[evolution] no actionable failure patterns — skipping cycle")
 		return

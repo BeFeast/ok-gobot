@@ -81,14 +81,24 @@ func New(dbPath string) (*Store, error) {
 		return nil, err
 	}
 
-	// Open database
-	db, err := sql.Open("sqlite3", dbPath)
+	dsn, singleConn, err := sqliteWriteDSN(dbPath)
+	if err != nil {
+		return nil, fmt.Errorf("invalid database options: %w", err)
+	}
+	db, err := sql.Open("sqlite3", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open database: %w", err)
+	}
+	// Keep concurrent readers available under WAL without letting bursts of
+	// writes create an unbounded number of connections waiting on one writer.
+	db.SetMaxOpenConns(8)
+	if singleConn {
+		db.SetMaxOpenConns(1)
 	}
 
 	// Test connection
 	if err := db.Ping(); err != nil {
+		db.Close() //nolint:errcheck
 		return nil, fmt.Errorf("failed to ping database: %w", err)
 	}
 
@@ -96,10 +106,40 @@ func New(dbPath string) (*Store, error) {
 
 	// Run migrations
 	if err := store.migrate(); err != nil {
+		db.Close() //nolint:errcheck
 		return nil, fmt.Errorf("failed to migrate database: %w", err)
 	}
 
 	return store, nil
+}
+
+func sqliteWriteDSN(dbPath string) (dsn string, singleConn bool, err error) {
+	if dbPath == "" {
+		return dbPath, true, nil
+	}
+	path, options, _ := strings.Cut(dbPath, "?")
+	q, err := url.ParseQuery(options)
+	if err != nil {
+		return "", false, err
+	}
+	singleConn = path == ":memory:" || path == "file::memory:" || q.Get("mode") == "memory"
+	// Driver DSN options apply to every connection opened by database/sql.
+	if !q.Has("_busy_timeout") && !q.Has("_timeout") {
+		q.Set("_busy_timeout", "10000")
+	}
+	// Take the write lock before reading in a transaction. SQLite cannot
+	// wait on a read-to-write upgrade after another writer commits.
+	if !q.Has("_txlock") {
+		q.Set("_txlock", "immediate")
+	}
+	if !singleConn && !q.Has("_journal_mode") && !q.Has("_journal") {
+		q.Set("_journal_mode", "WAL")
+		// Keep acknowledged durable writes across an OS crash under WAL.
+		if !q.Has("_synchronous") && !q.Has("_sync") {
+			q.Set("_synchronous", "FULL")
+		}
+	}
+	return path + "?" + q.Encode(), singleConn, nil
 }
 
 // OpenReadOnly opens an existing SQLite database without creating directories,
@@ -521,7 +561,7 @@ func (s *Store) migrateCanonicalSchema() error {
 	s.db.Exec(`UPDATE sessions_v2 SET queue_mode = 'interrupt' WHERE queue_mode = 'collect'`)
 
 	// Evolution tables.
-	for _, stmt := range append(evolutionMigrations(), toolInvocationMigrations()...) {
+	for _, stmt := range append(append(evolutionMigrations(), toolInvocationMigrations()...), patternMigrations()...) {
 		if _, err := s.db.Exec(stmt); err != nil {
 			if strings.Contains(err.Error(), "duplicate column") || strings.Contains(err.Error(), "already exists") {
 				continue
@@ -1999,33 +2039,30 @@ func (s *Store) ListJobEvents(jobID string, limit int) ([]JobEvent, error) {
 // through ListEvidenceEventsForJob. Completely unscoped evidence is rejected so
 // accidental writes cannot disappear into an ambiguous empty-session bucket.
 func (s *Store) AddEvidenceEvent(event evidence.Event) error {
-	return addEvidenceEvent(s.db, event)
+	_, err := insertEvidenceEvent(s.db, event)
+	return err
 }
 
-func addEvidenceEvent(db sqlExecutor, event evidence.Event) error {
+func insertEvidenceEvent(db sqlExecutor, event evidence.Event) (int64, error) {
 	event = evidence.SanitizeEvent(event)
-	if strings.TrimSpace(event.Type) == "" {
-		return fmt.Errorf("evidence event type is required")
+	if event.Type == "" {
+		return 0, fmt.Errorf("evidence event type is required")
 	}
 	if event.SessionKey == "" && event.JobID == "" {
-		return fmt.Errorf("evidence session_key or job_id is required")
+		return 0, fmt.Errorf("evidence session_key or job_id is required")
 	}
 	payload, err := evidence.MarshalPayload(event.Payload)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	if strings.TrimSpace(event.CreatedAt) != "" {
-		_, err = db.Exec(`
-			INSERT INTO evidence_events (session_key, job_id, event_type, status, summary, payload, created_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?)
-		`, event.SessionKey, event.JobID, event.Type, event.Status, event.Summary, payload, event.CreatedAt)
-		return err
+	res, err := db.Exec(`
+		INSERT INTO evidence_events (session_key, job_id, event_type, status, summary, payload, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, COALESCE(NULLIF(?, ''), CURRENT_TIMESTAMP))
+	`, event.SessionKey, event.JobID, event.Type, event.Status, event.Summary, payload, strings.TrimSpace(event.CreatedAt))
+	if err != nil {
+		return 0, err
 	}
-	_, err = db.Exec(`
-		INSERT INTO evidence_events (session_key, job_id, event_type, status, summary, payload)
-		VALUES (?, ?, ?, ?, ?, ?)
-	`, event.SessionKey, event.JobID, event.Type, event.Status, event.Summary, payload)
-	return err
+	return res.LastInsertId()
 }
 
 // ListEvidenceEvents returns the newest evidence rows for a session in chronological order.

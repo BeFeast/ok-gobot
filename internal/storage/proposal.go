@@ -85,6 +85,7 @@ func decideProposal(tx *sql.Tx, id int64, decision string, now time.Time) error 
 	if count != 1 {
 		return sql.ErrNoRows
 	}
-	return addEvidenceEvent(tx, evidence.Event{SessionKey: "evolution", Type: evidence.EventProposalDecision, CreatedAt: stamp,
+	_, err = insertEvidenceEvent(tx, evidence.Event{SessionKey: "evolution", Type: evidence.EventProposalDecision, CreatedAt: stamp,
 		Payload: map[string]any{"proposal_id": id, "decision": decision, "source": source, "timestamp": stamp}})
+	return err
 }

@@ -35,19 +35,27 @@ func Gate(enabled bool, state GateState) (string, error) {
 	return "", nil
 }
 
+// CheckStage checks the evolution gate and records any block in the evidence ledger.
+func CheckStage(enabled bool, store interface {
+	GateState
+	AddEvidenceEvent(evidence.Event) error
+}, stage string) (string, error) {
+	reason, err := Gate(enabled, store)
+	if reason != "" && store != nil {
+		err = errors.Join(err, store.AddEvidenceEvent(evidence.Event{
+			SessionKey: "evolution", Type: evidence.EventEvolutionSkipped,
+			Payload: map[string]any{"reason": reason, "stage": stage},
+		}))
+	}
+	return reason, err
+}
+
 func (e *Engine) allowed(stage string) bool {
-	reason, err := Gate(e.cfg.Enabled, e.store)
+	reason, err := CheckStage(e.cfg.Enabled, e.store, stage)
 	if err != nil {
-		log.Printf("[evolution] gate: %v", err)
+		log.Printf("[evolution] %s gate: %v", stage, err)
 	}
-	if reason == "" {
-		return true
-	}
-	if err := e.store.AddEvidenceEvent(evidence.Event{SessionKey: "evolution", Type: evidence.EventEvolutionSkipped,
-		Payload: map[string]any{"reason": reason, "stage": stage}}); err != nil {
-		log.Printf("[evolution] skip evidence: %v", err)
-	}
-	return false
+	return reason == ""
 }
 
 type ApprovalCard struct {
