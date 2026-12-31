@@ -15,7 +15,9 @@ import (
 
 	"ok-gobot/internal/ai"
 	"ok-gobot/internal/delegation"
+	"ok-gobot/internal/evidence"
 	"ok-gobot/internal/memory"
+	"ok-gobot/internal/redact"
 	"ok-gobot/internal/storage"
 	"ok-gobot/internal/tools"
 	"ok-gobot/internal/untrusted"
@@ -423,6 +425,24 @@ func (h *RuntimeHub) Submit(req RunRequest) <-chan RunEvent {
 			tokens := 0
 			if result != nil {
 				tokens = result.TotalTokens
+			}
+			if !success {
+				if ledger, ok := h.resolver.Store.(interface{ AddEvidenceEvent(evidence.Event) error }); ok {
+					event := evidence.Event{
+						SessionKey: sessionKey, Type: evidence.EventFinalDecision, Status: "failed",
+						Summary: "Run ended without a result",
+						Payload: map[string]any{"run_id": runID, "model": info.Model, "backend": info.Backend},
+					}
+					if err != nil {
+						event.Summary = redact.Assignments(err.Error())
+					}
+					if errors.Is(err, context.DeadlineExceeded) {
+						event.Status = "timed_out"
+					}
+					if ledgerErr := ledger.AddEvidenceEvent(event); ledgerErr != nil {
+						log.Printf("[hub] persist failed run evidence: %v", ledgerErr)
+					}
+				}
 			}
 			obs.ObserveTask(runID, sessionKey, success, tokens, durationMS, 0, names)
 		}

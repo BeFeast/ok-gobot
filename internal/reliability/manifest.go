@@ -76,7 +76,7 @@ func validateFakeScenario(prefix string, fake FakeScenario) error {
 	if fake.Outcome != "" && !validOutcome(fake.Outcome) {
 		return fmt.Errorf("%s: invalid fake.outcome %q", prefix, fake.Outcome)
 	}
-	if fake.FailureCategory != "" && !validCategory(fake.FailureCategory) {
+	if fake.FailureCategory != "" && !ValidFailureCategory(fake.FailureCategory) {
 		return fmt.Errorf("%s: invalid fake.failure_category %q", prefix, fake.FailureCategory)
 	}
 	if fake.RetryAttempts < 0 {
@@ -129,7 +129,8 @@ func validOutcome(outcome Outcome) bool {
 	}
 }
 
-func validCategory(category FailureCategory) bool {
+// ValidFailureCategory reports whether category belongs to the reliability taxonomy.
+func ValidFailureCategory(category FailureCategory) bool {
 	switch category {
 	case CategoryNone, CategoryAgentFailure, CategoryEnvironmentFailure, CategoryCIFailure, CategoryReviewFailure, CategoryPolicyGatedSkip:
 		return true

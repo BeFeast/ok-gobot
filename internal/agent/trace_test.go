@@ -82,7 +82,11 @@ func RunHubToolTraces(t *testing.T, observer func(*storage.Store) storage.TaskOb
 					if err != nil {
 						t.Fatal(err)
 					}
-					if j.Status == "succeeded" {
+					metrics, err := store.GetRecentTaskMetrics(1)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if j.Status == "succeeded" && len(metrics) == 1 {
 						rows, err := store.ListToolInvocationsForJob(j.JobID)
 						if err != nil || len(rows) != 2 || j.ToolCallCount != len(rows) {
 							t.Fatalf("job count=%d rows=%v err=%v", j.ToolCallCount, rows, err)
@@ -90,7 +94,7 @@ func RunHubToolTraces(t *testing.T, observer func(*storage.Store) storage.TaskOb
 						break
 					}
 					if time.Now().After(deadline) {
-						t.Fatalf("unfinished job: %+v", j)
+						t.Fatalf("job or task observation unfinished: job=%+v metrics=%+v", j, metrics)
 					}
 					time.Sleep(10 * time.Millisecond)
 				}

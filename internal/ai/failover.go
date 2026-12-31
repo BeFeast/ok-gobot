@@ -254,14 +254,14 @@ func (fc *FailoverClient) completeStream(ctx context.Context, operation string, 
 				case <-ctx.Done():
 					cancel()
 					drainStream(chunks)
-					out <- StreamChunk{Error: ctx.Err(), Done: true}
+					sendStreamChunk(ctx, out, StreamChunk{Error: ctx.Err(), Done: true})
 					return
 
 				case chunk, ok := <-chunks:
 					if err := ctx.Err(); err != nil {
 						cancel()
 						drainStream(chunks)
-						out <- StreamChunk{Error: err, Done: true}
+						sendStreamChunk(ctx, out, StreamChunk{Error: err, Done: true})
 						return
 					}
 					if !ok {
@@ -270,7 +270,7 @@ func (fc *FailoverClient) completeStream(ctx context.Context, operation string, 
 							decision := fc.partialStopDecision(BackendFailureUnavailable, entry.model, "partial response already emitted; fallback suppressed")
 							fc.setDecision(decision)
 							log.Printf("[failover] %s: model %s closed after partial content; preserving the partial response", operation, entry.model)
-							out <- StreamChunk{Done: true, FinishReason: "incomplete"}
+							sendStreamChunk(ctx, out, StreamChunk{Done: true, FinishReason: "incomplete"})
 							return
 						}
 
@@ -298,7 +298,7 @@ func (fc *FailoverClient) completeStream(ctx context.Context, operation string, 
 						if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 							cancel()
 							drainStream(chunks)
-							out <- StreamChunk{Error: err, Done: true}
+							sendStreamChunk(ctx, out, StreamChunk{Error: err, Done: true})
 							return
 						}
 
@@ -309,7 +309,7 @@ func (fc *FailoverClient) completeStream(ctx context.Context, operation string, 
 							cancel()
 							drainStream(chunks)
 							log.Printf("[failover] %s: model %s failed after partial content (%s); preserving partial response without switching: %v", operation, entry.model, kind, err)
-							out <- StreamChunk{Done: true, FinishReason: "incomplete"}
+							sendStreamChunk(ctx, out, StreamChunk{Done: true, FinishReason: "incomplete"})
 							return
 						}
 
@@ -348,7 +348,7 @@ func (fc *FailoverClient) completeStream(ctx context.Context, operation string, 
 					if err := ctx.Err(); err != nil {
 						cancel()
 						drainStream(chunks)
-						out <- StreamChunk{Error: err, Done: true}
+						sendStreamChunk(ctx, out, StreamChunk{Error: err, Done: true})
 						return
 					}
 					if chunk.Done && chunk.FinishReason == "incomplete" {
@@ -359,7 +359,11 @@ func (fc *FailoverClient) completeStream(ctx context.Context, operation string, 
 						decision := fc.partialStopDecision(BackendFailureUnavailable, entry.model, reason)
 						fc.setDecision(decision)
 					}
-					out <- chunk
+					if !sendStreamChunk(ctx, out, chunk) {
+						cancel()
+						drainStream(chunks)
+						return
+					}
 					if chunk.Done {
 						cancel()
 						if entry.model != primaryModel && chunk.FinishReason != "incomplete" {
