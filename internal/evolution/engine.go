@@ -20,7 +20,6 @@ package evolution
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/json"
 	"fmt"
 	"log"
 	"os"
@@ -30,6 +29,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"ok-gobot/internal/bootstrap"
 	"ok-gobot/internal/config"
 	"ok-gobot/internal/evidence"
 	"ok-gobot/internal/storage"
@@ -53,8 +53,8 @@ type MetricsStore interface {
 	RecordTaskMetric(m storage.EvolutionMetric) error
 	GetRecentTaskMetrics(limit int) ([]storage.EvolutionMetric, error)
 	SummarizeRecentMetrics(limit int) (*storage.EvolutionMetricsSummary, error)
-	RecordEvolutionVersion(v storage.EvolutionVersion) (int64, error)
-	MarkVersionRolledBack(version int) error
+	CommitEvolution(storage.EvolutionChange, func(storage.EvolutionFlags) error, func() error) error
+	EvolutionManifestHash(int) (string, error)
 	GetLatestEvolutionVersion() (*storage.EvolutionVersion, error)
 	ListEvolutionVersions(limit int) ([]storage.EvolutionVersion, error)
 	GetEvolutionVersion(version int) (*storage.EvolutionVersion, error)
@@ -71,6 +71,7 @@ type Config struct {
 	ApprovalTimeoutHours int
 	BenchmarksDir        string
 	EvolutionDir         string
+	SoulPath             string
 }
 
 // Engine drives the self-evolution loop.
@@ -101,7 +102,13 @@ func New(cfg Config, store MetricsStore) *Engine {
 	if cfg.ApprovalTimeoutHours <= 0 {
 		cfg.ApprovalTimeoutHours = 24
 	}
-	return &Engine{cfg: cfg, store: store}
+	e := &Engine{cfg: cfg, store: store}
+	if store != nil {
+		if v, err := store.GetLatestEvolutionVersion(); err == nil && v != nil {
+			e.currentVersion = v.Version
+		}
+	}
+	return e
 }
 
 func (e *Engine) SetApprovalSender(send func(ApprovalCard) error) {
@@ -140,7 +147,20 @@ func (e *Engine) ObserveTask(taskID, sessionKey string, success bool, tokens int
 
 	// Track production failures for the current version (rollback guard).
 	if !success {
+		active, err := e.store.GetLatestEvolutionVersion()
+		if err != nil {
+			log.Printf("[evolution] check active version: %v", err)
+			return
+		}
+		if active == nil {
+			go e.maybeEvolve()
+			return
+		}
 		e.mu.Lock()
+		if active.Version != e.currentVersion {
+			e.currentVersion = active.Version
+			e.productionFailures = 0
+		}
 		e.productionFailures++
 		failures := e.productionFailures
 		version := e.currentVersion
@@ -209,6 +229,16 @@ func (e *Engine) runCycle() {
 		return
 	}
 	log.Printf("[evolution] cycle start")
+
+	// A split-gated candidate is ready for review. Never substitute the
+	// legacy heuristic score for a missing or rejecting split report.
+	dir := filepath.Join(e.cfg.EvolutionDir, "candidate")
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		if err := e.proposeHarness(dir); err != nil {
+			log.Printf("[evolution] candidate: %v", err)
+		}
+		return
+	}
 
 	// 1. Analyze failure patterns.
 	summary, err := e.store.SummarizeRecentMetrics(e.cfg.TasksPerCycle)
@@ -313,6 +343,8 @@ func analyzeFailurePatterns(summary *storage.EvolutionMetricsSummary) []string {
 
 // CandidateMutation describes a proposed agent configuration change.
 type CandidateMutation struct {
+	Directory         string
+	NotesOnly         bool
 	Patterns          []string
 	Notes             string
 	PromptDiff        string
@@ -326,9 +358,10 @@ type CandidateMutation struct {
 func (e *Engine) generateCandidate(patterns []string, summary *storage.EvolutionMetricsSummary) (*CandidateMutation, error) {
 	notes := buildMutationNotes(patterns, summary)
 	candidate := &CandidateMutation{
-		Patterns: patterns,
-		Notes:    notes,
-		Files:    make(map[string]string),
+		NotesOnly: true,
+		Patterns:  patterns,
+		Notes:     notes,
+		Files:     make(map[string]string),
 	}
 
 	// Write a mutation notes file to the evolution directory.
@@ -555,111 +588,10 @@ func (e *Engine) evaluateBenchmarkTask(task BenchmarkTask, candidate *CandidateM
 	return result
 }
 
-func (e *Engine) applyApproved(id int64, candidate *CandidateMutation, score float64) error {
-	if !e.allowed("apply") {
-		return fmt.Errorf("evolution frozen")
-	}
-	if err := e.store.DecideProposal(id, "approve", time.Now()); err != nil {
-		return err
-	}
-	version, err := e.nextVersion()
-	if err != nil {
-		return fmt.Errorf("next version: %w", err)
-	}
-
-	// Write snapshot files to evolution directory.
-	versionDir := filepath.Join(e.cfg.EvolutionDir, fmt.Sprintf("v%d", version))
-	if err := os.MkdirAll(versionDir, 0750); err != nil {
-		return fmt.Errorf("create version dir: %w", err)
-	}
-
-	for relPath, content := range candidate.Files {
-		if !filepath.IsLocal(relPath) {
-			return fmt.Errorf("invalid snapshot path")
-		}
-		dst := filepath.Join(versionDir, relPath)
-		if err := os.MkdirAll(filepath.Dir(dst), 0750); err != nil {
-			return fmt.Errorf("create snapshot directory for %s: %w", relPath, err)
-		}
-		if err := os.WriteFile(dst, []byte(content), 0640); err != nil {
-			return fmt.Errorf("write %s: %w", relPath, err)
-		}
-	}
-
-	// Write a machine-readable manifest.
-	manifest := map[string]interface{}{
-		"version":          version,
-		"config_hash":      candidate.ConfigHash,
-		"benchmark_score":  score,
-		"promoted_at":      time.Now().UTC().Format(time.RFC3339),
-		"failure_patterns": candidate.Patterns,
-		"notes":            candidate.Notes,
-	}
-	manifestJSON, err := json.MarshalIndent(manifest, "", "  ")
-	if err == nil {
-		os.WriteFile(filepath.Join(versionDir, "manifest.json"), manifestJSON, 0640) //nolint:errcheck
-	}
-
-	// Write diff log.
-	diffLog := fmt.Sprintf("# Evolution Diff — v%d\n\nPromoted: %s\nScore: %.2f\n\n## Mutation Notes\n\n%s\n",
-		version, time.Now().UTC().Format(time.RFC3339), score, candidate.Notes)
-	os.WriteFile(filepath.Join(versionDir, "diff.md"), []byte(diffLog), 0640) //nolint:errcheck
-
-	// Persist version record.
-	_, err = e.store.RecordEvolutionVersion(storage.EvolutionVersion{
-		Version:        version,
-		ConfigHash:     candidate.ConfigHash,
-		BenchmarkScore: score,
-		Notes:          candidate.Notes,
-	})
-	if err != nil {
-		return fmt.Errorf("record version: %w", err)
-	}
-
-	e.mu.Lock()
-	e.currentVersion = version
-	e.productionFailures = 0
-	e.mu.Unlock()
-
-	log.Printf("[evolution] promoted v%d (score=%.2f hash=%s) to %s",
-		version, score, candidate.ConfigHash, versionDir)
-	return nil
-}
-
-// rollback reverts to the previous stable version.
 func (e *Engine) rollback(failingVersion int) {
-	log.Printf("[evolution] rolling back from v%d", failingVersion)
-	if err := e.store.MarkVersionRolledBack(failingVersion); err != nil {
-		log.Printf("[evolution] rollback mark failed: %v", err)
-		return
+	if _, err := e.rollbackVersion(failingVersion, true); err != nil {
+		log.Printf("[evolution] automatic rollback: %v", err)
 	}
-
-	// Find the previous stable version.
-	versions, err := e.store.ListEvolutionVersions(10)
-	if err != nil {
-		log.Printf("[evolution] rollback: list versions failed: %v", err)
-		return
-	}
-
-	var prev *storage.EvolutionVersion
-	for i := range versions {
-		v := &versions[i]
-		if v.Version < failingVersion && v.RolledBackAt == "" {
-			prev = v
-			break
-		}
-	}
-
-	e.mu.Lock()
-	e.productionFailures = 0
-	if prev != nil {
-		e.currentVersion = prev.Version
-		log.Printf("[evolution] rolled back to v%d (score=%.2f)", prev.Version, prev.BenchmarkScore)
-	} else {
-		e.currentVersion = 0
-		log.Printf("[evolution] no previous stable version — reset to baseline")
-	}
-	e.mu.Unlock()
 }
 
 // Status returns a snapshot of the current evolution engine state.
@@ -685,9 +617,14 @@ func (e *Engine) GetStatus() Status {
 }
 
 // NewConfigured shares the service configuration with standalone role jobs.
-func NewConfigured(cfg config.EvolutionConfig, store MetricsStore) *Engine {
+func NewConfigured(app *config.Config, store MetricsStore) *Engine {
+	cfg := app.Evolution
+	soul := app.GetSoulPath()
+	if soul == "" {
+		soul = bootstrap.DefaultPath
+	}
 	return New(Config{
-		Enabled: cfg.Enabled, TasksPerCycle: cfg.TasksPerCycle,
+		SoulPath: bootstrap.ExpandPath(soul), Enabled: cfg.Enabled, TasksPerCycle: cfg.TasksPerCycle,
 		PassThreshold: cfg.PassThreshold, MaxDiffPercent: cfg.MaxDiffPercent,
 		ApprovalTimeoutHours: cfg.ApprovalTimeoutHours,
 		BenchmarksDir:        cfg.BenchmarksDir, EvolutionDir: cfg.EvolutionDir,
