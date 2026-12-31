@@ -16,7 +16,7 @@ import (
 func createSourceDB(t *testing.T, dir string) string {
 	t.Helper()
 	path := filepath.Join(dir, "openclaw.db")
-	db, err := sql.Open("sqlite3", path)
+	db, err := sql.Open("sqlite3", path+"?_synchronous=OFF")
 	if err != nil {
 		t.Fatalf("open source db: %v", err)
 	}
@@ -87,7 +87,7 @@ func createSourceDB(t *testing.T, dir string) string {
 func createTargetDB(t *testing.T, dir string) string {
 	t.Helper()
 	path := filepath.Join(dir, "gobot.db")
-	db, err := sql.Open("sqlite3", path)
+	db, err := sql.Open("sqlite3", path+"?_synchronous=OFF")
 	if err != nil {
 		t.Fatalf("open target db: %v", err)
 	}
@@ -313,7 +313,7 @@ func TestKeyMapping_CanonicalKeys(t *testing.T) {
 func TestSourceSchemaValidation_FailsWithoutSessionsTable(t *testing.T) {
 	dir := t.TempDir()
 	badDB := filepath.Join(dir, "bad.db")
-	db, err := sql.Open("sqlite3", badDB)
+	db, err := sql.Open("sqlite3", badDB+"?_synchronous=OFF")
 	if err != nil {
 		t.Fatal(err)
 	}

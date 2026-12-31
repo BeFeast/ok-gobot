@@ -45,7 +45,7 @@ func RunHubToolTraces(t *testing.T, observer func(*storage.Store) storage.TaskOb
 		attempt     int
 	}{{"chat", "", 0}, {"durable", "job-trace", 3}} {
 		t.Run(tc.name, func(t *testing.T) {
-			store, err := storage.New(filepath.Join(t.TempDir(), "traces.db") + "?_busy_timeout=30000")
+			store, err := storage.New(filepath.Join(t.TempDir(), "traces.db") + "?_busy_timeout=30000&_synchronous=OFF")
 			if err != nil {
 				t.Fatal(err)
 			}

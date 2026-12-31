@@ -51,7 +51,7 @@ func (s *preflightStubAdapter) Stream(_ context.Context, _ Request) <-chan Event
 
 func newBridgeTestStore(t *testing.T) *storage.Store {
 	t.Helper()
-	store, err := storage.New(filepath.Join(t.TempDir(), "bridge-test.db"))
+	store, err := storage.New(filepath.Join(t.TempDir(), "bridge-test.db") + "?_synchronous=OFF")
 	if err != nil {
 		t.Fatalf("storage.New failed: %v", err)
 	}

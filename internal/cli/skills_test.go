@@ -264,7 +264,7 @@ func TestSkillsAuditCommand_ExplainsTrustedWorkspaceScripts(t *testing.T) {
 func TestSkillsSuggestCommand_CreatesReviewOnlyDraft(t *testing.T) {
 	t.Parallel()
 	workspace := t.TempDir()
-	storePath := filepath.Join(t.TempDir(), "jobs.db")
+	storePath := filepath.Join(t.TempDir(), "jobs.db") + cliTestDSNOptions
 	store, err := storage.New(storePath)
 	if err != nil {
 		t.Fatalf("storage.New: %v", err)
@@ -313,7 +313,7 @@ func TestSkillsSuggestCommand_CreatesReviewOnlyDraft(t *testing.T) {
 func TestSkillsSuggestCommand_RequiresSuccessfulJob(t *testing.T) {
 	t.Parallel()
 	workspace := t.TempDir()
-	storePath := filepath.Join(t.TempDir(), "jobs.db")
+	storePath := filepath.Join(t.TempDir(), "jobs.db") + cliTestDSNOptions
 	store, err := storage.New(storePath)
 	if err != nil {
 		t.Fatalf("storage.New: %v", err)
@@ -340,7 +340,7 @@ func TestSkillsSuggestCommand_RequiresSuccessfulJob(t *testing.T) {
 func TestSkillsSuggestCommand_PrintsUnsafeAudit(t *testing.T) {
 	t.Parallel()
 	workspace := t.TempDir()
-	storePath := filepath.Join(t.TempDir(), "jobs.db")
+	storePath := filepath.Join(t.TempDir(), "jobs.db") + cliTestDSNOptions
 	store, err := storage.New(storePath)
 	if err != nil {
 		t.Fatalf("storage.New: %v", err)

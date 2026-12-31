@@ -9,7 +9,7 @@ import (
 func newPatternsTestStore(t *testing.T) *Store {
 	t.Helper()
 	dir := t.TempDir()
-	s, err := New(filepath.Join(dir, "test.db"))
+	s, err := New(filepath.Join(dir, "test.db") + storageTestDSNOptions)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}

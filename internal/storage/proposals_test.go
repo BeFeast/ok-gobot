@@ -8,7 +8,7 @@ import (
 
 func TestClaimAutomaticProposalCycle(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "evolution.db")
-	store, err := New(path)
+	store, err := New(path + storageTestDSNOptions)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -28,7 +28,7 @@ func TestClaimAutomaticProposalCycle(t *testing.T) {
 	}
 	check(store, now, true)
 
-	other, err := New(path)
+	other, err := New(path + storageTestDSNOptions)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -16,7 +16,7 @@ import (
 
 func TestEvolutionStatusAndRollback(t *testing.T) {
 	t.Setenv("OKGOBOT_SOUL_PATH", t.TempDir())
-	cfg := &config.Config{StoragePath: filepath.Join(t.TempDir(), "state.db"), Evolution: config.EvolutionConfig{Enabled: true, EvolutionDir: t.TempDir()}}
+	cfg := &config.Config{StoragePath: filepath.Join(t.TempDir(), "state.db") + cliTestDSNOptions, Evolution: config.EvolutionConfig{Enabled: true, EvolutionDir: t.TempDir()}}
 	s, err := storage.New(cfg.StoragePath)
 	if err != nil {
 		t.Fatal(err)

@@ -95,7 +95,7 @@ func TestWebSocketRejectsUnconfiguredOriginWithValidToken(t *testing.T) {
 
 func TestMissionArtifactDisposition(t *testing.T) {
 	dir := t.TempDir()
-	store, err := storage.New(filepath.Join(dir, "jobs.db"))
+	store, err := storage.New(filepath.Join(dir, "jobs.db") + "?_synchronous=OFF")
 	if err != nil {
 		t.Fatal(err)
 	}

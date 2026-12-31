@@ -275,7 +275,7 @@ func TestControlServerHandlesTUISessionCommands(t *testing.T) {
 }
 
 func TestControlServerListsJobArtifactsWithDisplayMetadata(t *testing.T) {
-	store, err := storage.New(filepath.Join(t.TempDir(), "jobs.db"))
+	store, err := storage.New(filepath.Join(t.TempDir(), "jobs.db") + "?_synchronous=OFF")
 	if err != nil {
 		t.Fatalf("storage.New: %v", err)
 	}
