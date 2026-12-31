@@ -2,7 +2,6 @@ package bot
 
 import (
 	"context"
-	"path"
 	"strings"
 	"testing"
 	"time"
@@ -115,11 +114,7 @@ func newEmptyFinalTestBot(t *testing.T, tg *fakeTelegramAPI) (*Bot, *storage.Sto
 	t.Helper()
 
 	root := t.TempDir()
-	store, err := storage.New(path.Join(root, "bot.db"))
-	if err != nil {
-		t.Fatalf("storage.New() error = %v", err)
-	}
-	t.Cleanup(func() { _ = store.Close() })
+	store := newBotTestStore(t)
 
 	api, err := telebot.NewBot(telebot.Settings{
 		Token:   "TEST",

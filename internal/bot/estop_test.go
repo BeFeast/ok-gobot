@@ -3,7 +3,6 @@ package bot
 import (
 	"context"
 	"errors"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -20,11 +19,7 @@ import (
 func TestHandleEstopCommand_AdminCanToggleAndReadStatus(t *testing.T) {
 	t.Parallel()
 
-	store, err := storage.New(filepath.Join(t.TempDir(), "bot.db"))
-	if err != nil {
-		t.Fatalf("storage.New() error = %v", err)
-	}
-	defer store.Close() //nolint:errcheck
+	store := newBotTestStore(t)
 
 	bot := &Bot{
 		store: store,
@@ -84,11 +79,7 @@ func TestHandleEstopCommand_AdminCanToggleAndReadStatus(t *testing.T) {
 func TestHandleEstopCommand_RejectsUnauthorizedToggle(t *testing.T) {
 	t.Parallel()
 
-	store, err := storage.New(filepath.Join(t.TempDir(), "bot.db"))
-	if err != nil {
-		t.Fatalf("storage.New() error = %v", err)
-	}
-	defer store.Close() //nolint:errcheck
+	store := newBotTestStore(t)
 
 	bot := &Bot{
 		store: store,
@@ -182,11 +173,7 @@ func TestJobCancelStopsRunningDurableJob(t *testing.T) {
 
 func newJobCancellationTestBot(t *testing.T) (*Bot, *fakeContext) {
 	t.Helper()
-	store, err := storage.New(filepath.Join(t.TempDir(), "bot.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = store.Close() })
+	store := newBotTestStore(t)
 	b := &Bot{
 		store:        store,
 		jobService:   runtime.NewJobService(store),

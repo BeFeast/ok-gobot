@@ -3,7 +3,6 @@ package bot
 import (
 	"context"
 	"errors"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -13,7 +12,6 @@ import (
 	"ok-gobot/internal/ai"
 	"ok-gobot/internal/bootstrap"
 	"ok-gobot/internal/memory"
-	"ok-gobot/internal/storage"
 )
 
 type fakeMemoryStatusProvider struct {
@@ -186,15 +184,7 @@ func TestBackendStatusLineUsesDynamicHealthOverStaticStartupSnapshot(t *testing.
 }
 
 func TestGetStatusExposesOAuthChatGPTRuntimeHealthWithoutAPIKey(t *testing.T) {
-	store, err := storage.New(filepath.Join(t.TempDir(), "bot.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if err := store.Close(); err != nil {
-			t.Errorf("close store: %v", err)
-		}
-	})
+	store := newBotTestStore(t)
 
 	dynamic := ai.BackendHealth{
 		Identity:    ai.BackendIdentity{Backend: "chatgpt", Model: "gpt-5.6-sol"},
