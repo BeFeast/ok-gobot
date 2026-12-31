@@ -41,7 +41,7 @@ func readFile(t *testing.T, path string) string {
 
 func TestProposalsValidatePersistAndRememberOutcomes(t *testing.T) {
 	ctx := t.Context()
-	store, err := storage.New(filepath.Join(t.TempDir(), "evolution.db"))
+	store, err := storage.New(filepath.Join(t.TempDir(), "evolution.db") + "?_synchronous=OFF")
 	requireOK(t, err)
 	t.Cleanup(func() { store.Close() })
 	now := time.Now()

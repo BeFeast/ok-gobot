@@ -19,7 +19,7 @@ import (
 )
 
 const runtimeJobTestWait = time.Minute
-const runtimeJobTestDSNOptions = "?_busy_timeout=30000"
+const runtimeJobTestDSNOptions = "?_busy_timeout=30000&_synchronous=OFF"
 
 func TestJobServiceStartDetachedPersistsSuccess(t *testing.T) {
 	t.Parallel()

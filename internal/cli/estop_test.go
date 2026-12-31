@@ -13,7 +13,7 @@ import (
 func TestEstopCommand_TogglesAndReportsStatus(t *testing.T) {
 	t.Parallel()
 
-	dbPath := filepath.Join(t.TempDir(), "cli.db")
+	dbPath := filepath.Join(t.TempDir(), "cli.db") + cliTestDSNOptions
 	cfg := &config.Config{StoragePath: dbPath}
 	cmd := newEstopCommand(cfg)
 

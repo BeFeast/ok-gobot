@@ -54,11 +54,7 @@ func (m missionHygieneProvider) GetHygieneReport(context.Context) (hygiene.Repor
 func TestMissionEvidenceRendersSessionTimeline(t *testing.T) {
 	t.Parallel()
 
-	store, err := storage.New(filepath.Join(t.TempDir(), "mission-evidence.db"))
-	if err != nil {
-		t.Fatalf("storage.New failed: %v", err)
-	}
-	defer store.Close() //nolint:errcheck
+	store := newControlTestStore(t)
 
 	const sessionKey = "agent:maestro:main"
 	if err := store.AddEvidenceEvent(evidence.Event{
@@ -88,11 +84,7 @@ func TestMissionEvidenceRendersSessionTimeline(t *testing.T) {
 func TestMissionEvidenceRequiresSessionKey(t *testing.T) {
 	t.Parallel()
 
-	store, err := storage.New(filepath.Join(t.TempDir(), "mission-evidence-missing.db"))
-	if err != nil {
-		t.Fatalf("storage.New failed: %v", err)
-	}
-	defer store.Close() //nolint:errcheck
+	store := newControlTestStore(t)
 
 	req := httptest.NewRequest(http.MethodGet, "/api/mission/evidence", nil)
 	w := httptest.NewRecorder()
@@ -106,11 +98,7 @@ func TestMissionEvidenceRequiresSessionKey(t *testing.T) {
 func TestMissionRunsReturnsNormalizedPreflightError(t *testing.T) {
 	t.Parallel()
 
-	store, err := storage.New(filepath.Join(t.TempDir(), "mission-runs-preflight.db"))
-	if err != nil {
-		t.Fatalf("storage.New failed: %v", err)
-	}
-	defer store.Close() //nolint:errcheck
+	store := newControlTestStore(t)
 
 	const summary = "preflight failed: [network.allowlist] required network target is not allowed by the network allowlist. Hint: Add the required GitHub/backend hosts to the network allowlist."
 	if err := store.CreateJob(storage.Job{
@@ -145,7 +133,7 @@ func TestMissionRunsReturnsNormalizedPreflightError(t *testing.T) {
 func TestMissionEvidenceListFailureUsesGenericError(t *testing.T) {
 	t.Parallel()
 
-	store, err := storage.New(filepath.Join(t.TempDir(), "mission-evidence-closed.db"))
+	store, err := storage.New(filepath.Join(t.TempDir(), "mission-evidence-closed.db") + "?_synchronous=OFF")
 	if err != nil {
 		t.Fatalf("storage.New failed: %v", err)
 	}
@@ -215,11 +203,7 @@ func TestMissionProvidersIncludesBackendHealth(t *testing.T) {
 func TestMissionHygieneReturnsReadOnlySummary(t *testing.T) {
 	t.Parallel()
 
-	store, err := storage.New(filepath.Join(t.TempDir(), "mission-hygiene.db"))
-	if err != nil {
-		t.Fatalf("storage.New failed: %v", err)
-	}
-	defer store.Close() //nolint:errcheck
+	store := newControlTestStore(t)
 
 	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
 	provider := missionHygieneProvider{

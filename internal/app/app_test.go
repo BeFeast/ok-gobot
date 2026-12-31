@@ -106,7 +106,7 @@ printf '%s\n' '[]'
 
 func seedAppQMDTestIndex(t *testing.T, dbPath string) {
 	t.Helper()
-	db, err := sql.Open("sqlite3", dbPath)
+	db, err := sql.Open("sqlite3", dbPath+"?_synchronous=OFF")
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}

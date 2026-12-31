@@ -147,7 +147,7 @@ func TestSuggestSkillFromJobMarksUnsafeDraft(t *testing.T) {
 
 func newSkillSuggestTestStore(t *testing.T) *storage.Store {
 	t.Helper()
-	store, err := storage.New(filepath.Join(t.TempDir(), "skill-suggest.db"))
+	store, err := storage.New(filepath.Join(t.TempDir(), "skill-suggest.db") + "?_synchronous=OFF")
 	if err != nil {
 		t.Fatalf("storage.New: %v", err)
 	}

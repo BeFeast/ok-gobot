@@ -16,7 +16,7 @@ func (f *toolTesseraTransport) Call(_ context.Context, p tessera.Intent) (json.R
 	return json.Marshal(map[string]any{"capture_id": "capture", "receipt": map[string]any{"operation_id": p.Command["operation_id"], "status": "committed"}})
 }
 func TestTesseraToolRequiresTrustAndRejectsAuthorityArgs(t *testing.T) {
-	s, err := storage.New(filepath.Join(t.TempDir(), "bot.db"))
+	s, err := storage.New(filepath.Join(t.TempDir(), "bot.db") + "?_synchronous=OFF")
 	if err != nil {
 		t.Fatal(err)
 	}

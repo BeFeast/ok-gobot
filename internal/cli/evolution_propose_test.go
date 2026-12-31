@@ -22,7 +22,7 @@ func TestEvolutionProposeCommand(t *testing.T) {
 	workspace := t.TempDir()
 	output := t.TempDir()
 	cfg := &config.Config{
-		StoragePath: filepath.Join(t.TempDir(), "propose.db"),
+		StoragePath: filepath.Join(t.TempDir(), "propose.db") + cliTestDSNOptions,
 		SoulPath:    workspace,
 		Evolution:   config.EvolutionConfig{EvolutionDir: output},
 	}

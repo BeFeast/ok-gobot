@@ -206,7 +206,7 @@ func TestDoctorReadOnlyConnectionAllowsWALWriter(t *testing.T) {
 func openDoctorTestDB(t *testing.T) (*config.Config, *sql.DB) {
 	t.Helper()
 	cfg := &config.Config{StoragePath: filepath.Join(t.TempDir(), "doctor.db")}
-	db, err := sql.Open("sqlite3", cfg.StoragePath+"?_busy_timeout=0")
+	db, err := sql.Open("sqlite3", cfg.StoragePath+"?_busy_timeout=0&_synchronous=OFF")
 	if err != nil {
 		t.Fatal(err)
 	}

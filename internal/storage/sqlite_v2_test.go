@@ -10,7 +10,7 @@ import (
 func newV2TestStore(t *testing.T) *Store {
 	t.Helper()
 	dir := t.TempDir()
-	s, err := New(filepath.Join(dir, "test.db"))
+	s, err := New(filepath.Join(dir, "test.db") + storageTestDSNOptions)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -133,7 +133,7 @@ func TestSaveAndGetSessionMessagesV2(t *testing.T) {
 }
 
 func TestSaveSessionMessagePairV2StoresRunID(t *testing.T) {
-	db, err := sql.Open("sqlite3", filepath.Join(t.TempDir(), "pair.db"))
+	db, err := sql.Open("sqlite3", filepath.Join(t.TempDir(), "pair.db")+storageTestDSNOptions)
 	if err != nil {
 		t.Fatalf("sql.Open: %v", err)
 	}
