@@ -265,7 +265,8 @@ func newRolesRunCommand(cfg *config.Config, deps roleRunDeps) *cobra.Command {
 
 			js := runtime.NewJobService(store)
 			if cfg.Evolution.Enabled {
-				js.SetTaskObserver(evolution.NewConfigured(cfg, store))
+				// Standalone role commands can exit as soon as the job completes.
+				js.SetTaskObserver(evolution.New(evolution.Config{Enabled: true}, store))
 			}
 			job, err := js.StartDetached(cmd.Context(), spec, rolejob.AgentJobRunner(submitter, m, input, opts))
 			if err != nil {

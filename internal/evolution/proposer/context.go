@@ -62,9 +62,9 @@ func buildContext(ctx context.Context, store Store, base string, patterns []stor
 	if err != nil {
 		return "", fmt.Errorf("load proposal outcomes: %w", err)
 	}
-	metrics, err := store.GetRecentTaskMetrics(50)
+	passing, err := store.RecentPassingTasks(ctx, 8)
 	if err != nil {
-		return "", fmt.Errorf("load recent task metrics: %w", err)
+		return "", fmt.Errorf("load recent passing tasks: %w", err)
 	}
 
 	type pattern struct {
@@ -74,6 +74,8 @@ func buildContext(ctx context.Context, store Store, base string, patterns []stor
 		Symptoms  string `json:"symptoms"`
 	}
 	type passingTask struct {
+		Kind       string   `json:"kind,omitempty"`
+		Summary    string   `json:"summary,omitempty"`
 		Tools      []string `json:"tools"`
 		DurationMS int64    `json:"duration_ms"`
 		Retries    int      `json:"retries"`
@@ -89,18 +91,15 @@ func buildContext(ctx context.Context, store Store, base string, patterns []stor
 	for _, p := range patterns {
 		input.Patterns = append(input.Patterns, pattern{p.ClusterID, p.Support, clean(p.Signature.Mechanism), clean(p.Symptoms)})
 	}
-	for _, m := range metrics {
-		if !m.Success {
-			continue
-		}
+	for _, task := range passing {
 		var tools []string
-		for _, tool := range m.ToolCalls[:min(12, len(m.ToolCalls))] {
+		for _, tool := range task.Tools[:min(12, len(task.Tools))] {
 			tools = append(tools, clean(tool))
 		}
-		input.Passing = append(input.Passing, passingTask{tools, m.DurationMS, m.Retries})
-		if len(input.Passing) == 8 {
-			break
-		}
+		input.Passing = append(input.Passing, passingTask{
+			Kind: clean(task.Kind), Summary: clean(task.Summary), Tools: tools,
+			DurationMS: task.DurationMS, Retries: task.Retries,
+		})
 	}
 	data, err := json.Marshal(input)
 	return string(data), err

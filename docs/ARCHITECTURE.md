@@ -98,13 +98,13 @@ Model Aliases and Reasoning also remain compiled.
 Run `ok-gobot evolution mine` to persist ranked production failure patterns,
 then `ok-gobot evolution propose` to draft candidates against the workspace
 `HARNESS.md`. With no stored patterns the command exits successfully without
-calling the model. Enabled automatic cycles also mine and propose, at most
-once per 24 hours after the configured task threshold.
+calling the model. When automatic evolution is enabled, the service also mines
+and proposes at most once per 24 hours after the configured task threshold.
 
 `evolution.proposal_width` defaults to 3 to give reviewers a small set of
 alternatives from one completion. Each proposal can edit one declared
 section body. The model sees stored production failure patterns, the harness,
-recent passing-task metrics, and prior accepted and rejected proposal
+recent passing-task summaries, and prior accepted and rejected proposal
 summaries. The proposer has no benchmark input. It drops invalid edits,
 duplicate sibling diffs, and previously rejected diffs.
 

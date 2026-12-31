@@ -53,6 +53,7 @@ func TestProposalsValidatePersistAndRememberOutcomes(t *testing.T) {
 	requireOK(t, store.CommitWeaknessMining(ctx, evidence.Event{
 		Type: evidence.EventWeaknessReport, SessionKey: "mining-test",
 	}, []storage.WeaknessPattern{pattern}, nil))
+	requireOK(t, store.CreateJob(storage.Job{JobID: "passed-job", Kind: "successful-workflow", Status: "succeeded"}))
 	requireOK(t, store.RecordTaskMetric(storage.EvolutionMetric{Success: true, ToolCalls: []string{"passing-tool"}}))
 	requireOK(t, store.RecordTaskMetric(storage.EvolutionMetric{Success: false, ToolCalls: []string{"failing-tool"}}))
 
@@ -99,7 +100,7 @@ func TestProposalsValidatePersistAndRememberOutcomes(t *testing.T) {
 	if result.Count != 2 {
 		t.Fatalf("expected 2 valid distinct proposals, got %+v", result)
 	}
-	for _, want := range []string{pattern.ClusterID, pattern.Symptoms, "passing-tool", "current_harness"} {
+	for _, want := range []string{pattern.ClusterID, pattern.Symptoms, "passing-tool", "successful-workflow", "current_harness"} {
 		if !strings.Contains(prompt, want) {
 			t.Errorf("proposal context missing %q", want)
 		}

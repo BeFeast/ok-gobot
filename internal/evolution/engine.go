@@ -64,7 +64,9 @@ func (e *Engine) ObserveTask(taskID, sessionKey string, success bool, tokens int
 		log.Printf("[evolution] failed to record metric for task %s: %v", taskID, err)
 		return
 	}
-	go e.maybeEvolve()
+	if e.cfg.Proposal.OpenClient != nil {
+		go e.maybeEvolve()
+	}
 }
 
 func (e *Engine) maybeEvolve() {
@@ -117,7 +119,7 @@ func (e *Engine) runCycle() {
 	log.Printf("[evolution] proposal cycle finished: candidates=%d no_patterns=%t", result.Count, result.NoPatterns)
 }
 
-// NewConfigured shares the service configuration with standalone role jobs.
+// NewConfigured enables proposal cycles for the long-running service.
 func NewConfigured(cfg *config.Config, store MetricsStore) *Engine {
 	return New(Config{
 		Enabled: cfg.Evolution.Enabled, TasksPerCycle: cfg.Evolution.TasksPerCycle,

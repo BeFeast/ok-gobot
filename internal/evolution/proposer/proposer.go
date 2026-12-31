@@ -30,7 +30,7 @@ type Client interface {
 type Store interface {
 	ListWeaknessPatterns(context.Context) ([]storage.WeaknessPattern, error)
 	RecentProposalOutcomes(context.Context, int) ([]storage.ProposalSummary, error)
-	GetRecentTaskMetrics(int) ([]storage.EvolutionMetric, error)
+	RecentPassingTasks(context.Context, int) ([]storage.PassingTaskSummary, error)
 	HasRejectedProposalDiff(context.Context, string) (bool, error)
 	RecordProposal(context.Context, string, int, storage.ProposalAudit) (bool, error)
 }

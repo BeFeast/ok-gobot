@@ -147,6 +147,51 @@ func (s *Store) RecentProposalOutcomes(ctx context.Context, limitPerOutcome int)
 	return summaries, rows.Err()
 }
 
+// PassingTaskSummary describes a successful durable job or standalone task.
+type PassingTaskSummary struct {
+	Kind       string
+	Summary    string
+	Tools      []string
+	DurationMS int64
+	Retries    int
+}
+
+// RecentPassingTasks includes durable jobs even when automatic evolution is disabled.
+func (s *Store) RecentPassingTasks(ctx context.Context, limit int) ([]PassingTaskSummary, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT kind, summary, tools, duration_ms, retries
+		FROM (
+			SELECT j.kind, j.summary, COALESCE(m.tool_calls, '[]') AS tools, COALESCE(m.duration_ms, 0) AS duration_ms,
+			       MAX(0, j.attempt - 1) AS retries, COALESCE(j.completed_at, j.updated_at) AS finished, j.job_id AS task_id
+			FROM jobs j
+			LEFT JOIN evolution_metrics m ON m.id = (
+				SELECT id FROM evolution_metrics WHERE task_id = j.job_id AND success = 1 ORDER BY id DESC LIMIT 1)
+			WHERE j.status = 'succeeded'
+			UNION ALL
+			SELECT '', '', m.tool_calls, m.duration_ms, m.retries, m.created_at, m.task_id
+			FROM evolution_metrics m
+			WHERE m.success = 1 AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.job_id = m.task_id)
+		) ORDER BY finished DESC, task_id LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var tasks []PassingTaskSummary
+	for rows.Next() {
+		var task PassingTaskSummary
+		var tools string
+		if err := rows.Scan(&task.Kind, &task.Summary, &tools, &task.DurationMS, &task.Retries); err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal([]byte(tools), &task.Tools); err != nil {
+			return nil, err
+		}
+		tasks = append(tasks, task)
+	}
+	return tasks, rows.Err()
+}
+
 const automaticProposalState = "evolution.last_automatic_proposal"
 
 // ClaimAutomaticProposalCycle atomically reserves one attempt when enough tasks
