@@ -302,17 +302,20 @@ func newRoleJobTestStore(t *testing.T) *storage.Store {
 
 // Each fixture runs one job. JobService publishes its terminal observation
 // after persisting artifacts, evidence and status.
-type roleJobDone chan struct{}
+type roleJobDone struct {
+	done chan struct{}
+	once sync.Once
+}
 
-func (done roleJobDone) ObserveTask(string, string, bool, int, int64, int, []string) {
-	close(done)
+func (obs *roleJobDone) ObserveTask(string, string, bool, int, int64, int, []string) {
+	obs.once.Do(func() { close(obs.done) })
 }
 
 func newRoleJobTestService(store *storage.Store) (*jobruntime.JobService, <-chan struct{}) {
 	svc := jobruntime.NewJobService(store)
-	done := make(roleJobDone)
-	svc.SetTaskObserver(done)
-	return svc, done
+	obs := &roleJobDone{done: make(chan struct{})}
+	svc.SetTaskObserver(obs)
+	return svc, obs.done
 }
 
 func waitForRoleJobStatus(t *testing.T, store *storage.Store, done <-chan struct{}, jobID, want string) *storage.Job {
