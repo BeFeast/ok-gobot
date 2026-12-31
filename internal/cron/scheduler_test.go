@@ -15,6 +15,28 @@ import (
 const cronTestWait = 45 * time.Second
 const cronTestSchedule = "0 0 0 1 1 *"
 
+func TestWaitAndDeliverStopsWhenDurableJobIsMissing(t *testing.T) {
+	store := newTestStore(t)
+	t.Cleanup(func() { _ = store.Close() })
+	sched := &Scheduler{store: store}
+	reports := captureJobReport(sched)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		sched.waitAndDeliver(storage.CronJob{ID: 1}, "deleted-job", time.Now(), nil)
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("delivery polling did not stop for a missing durable job")
+	}
+	select {
+	case report := <-reports:
+		t.Fatalf("unexpected report for a missing durable job: %+v", report)
+	default:
+	}
+}
+
 func newTestStore(t *testing.T) *storage.Store {
 	t.Helper()
 	// These isolated files exercise persistence across connections. Flushing

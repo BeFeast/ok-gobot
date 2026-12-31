@@ -448,6 +448,9 @@ func IndexExtraPaths(ctx context.Context, extras []ExtraPath, indexer *Indexer) 
 			}
 			if err := indexer.IndexFile(ctx, source.Path, source.RelativePath); err != nil {
 				errs = append(errs, fmt.Errorf("index %s: %w", source.RelativePath, err))
+				if embeddingRateLimit(err) != nil {
+					return stats, errs
+				}
 				continue
 			}
 			stats.FilesIndexed++
