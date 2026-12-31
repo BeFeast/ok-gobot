@@ -370,10 +370,12 @@ func (a *App) Start(ctx context.Context) error {
 	if a.config.Evolution.Enabled {
 		evoCfg := a.config.Evolution
 		evoEngine = evolution.NewConfigured(a.config, a.store)
-		evoEngine.SetMiningClient(a.ai)
+		if a.ai != nil && providerName != "droid" {
+			evoEngine.SetMiningClient(a.ai)
+		}
 		jobService.SetTaskObserver(evoEngine)
-		log.Printf("🧬 Self-evolution loop enabled (tasks_per_cycle=%d threshold=%.0f%%)",
-			evoCfg.TasksPerCycle, evoCfg.PassThreshold*100)
+		log.Printf("🧬 Self-evolution loop enabled (tasks_per_cycle=%d proposal_width=%d)",
+			evoCfg.TasksPerCycle, evoCfg.ProposalWidth)
 	}
 
 	go sweepToolTraces(ctx, a.store, a.config.Evolution.TraceRetentionDays)

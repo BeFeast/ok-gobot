@@ -368,3 +368,4 @@ evolution:
   max_diff_percent: 0.2  # Hard cap (fraction); larger changes are rejected.
   approval_timeout_hours: 24  # Unanswered proposals expire without applying.
   trace_retention_days: 30  # Nonpositive values use 30 days. Restart to apply.
+  proposal_width: 3         # Maximum review-only HARNESS.md candidates per cycle.

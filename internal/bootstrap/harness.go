@@ -27,6 +27,44 @@ func ValidateHarnessDoc(doc string) error {
 	return err
 }
 
+// ValidateHarnessEdit requires a change confined to the body of one declared section.
+func ValidateHarnessEdit(base, candidate, section string) error {
+	if err := ValidateHarnessDoc(candidate); err != nil {
+		return err
+	}
+	prefix, body, suffix, found := harnessSection(base, section)
+	if !found {
+		return fmt.Errorf("edited_section must name a declared section")
+	}
+	newPrefix, newBody, newSuffix, _ := harnessSection(candidate, section)
+	if prefix != newPrefix || suffix != newSuffix || strings.TrimSpace(body) == strings.TrimSpace(newBody) {
+		return fmt.Errorf("edit must change exactly the declared section body")
+	}
+	return nil
+}
+
+// harnessSection retains the original bytes, including headings and line endings.
+func harnessSection(doc, name string) (prefix, body, suffix string, found bool) {
+	offset, start := 0, 0
+	for line := range strings.SplitAfterSeq(doc, "\n") {
+		if heading, ok := harnessHeading(line); ok {
+			if found {
+				return doc[:start], doc[start:offset], doc[offset:], true
+			}
+			if heading == name {
+				found = true
+				start = offset + len(line)
+			}
+		}
+		offset += len(line)
+	}
+	return doc[:start], doc[start:], "", found
+}
+
+func harnessHeading(line string) (string, bool) {
+	return strings.CutPrefix(strings.TrimSpace(line), "## ")
+}
+
 func parseHarness(doc string) (map[string]string, error) {
 	if len(doc) > maxHarnessBytes || !utf8.ValidString(doc) {
 		return nil, fmt.Errorf("expected UTF-8 text of at most %d bytes", maxHarnessBytes)
@@ -39,8 +77,7 @@ func parseHarness(doc string) (map[string]string, error) {
 	var body strings.Builder
 	for i, line := range strings.Split(strings.ReplaceAll(doc, "\r\n", "\n"), "\n") {
 		heading := strings.TrimSpace(line)
-		if strings.HasPrefix(heading, "## ") {
-			name := strings.TrimPrefix(heading, "## ")
+		if name, ok := harnessHeading(line); ok {
 			if _, ok := sections[name]; !ok {
 				return nil, fmt.Errorf("unknown section at line %d", i+1)
 			}
@@ -83,18 +120,25 @@ func parseHarness(doc string) (map[string]string, error) {
 	return sections, nil
 }
 
-func loadHarness(dir string) string {
+// ReadHarnessDoc reads and validates the workspace file without modifying it.
+func ReadHarnessDoc(dir string) (string, error) {
 	f, err := os.Open(filepath.Join(dir, harnessFile))
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxHarnessBytes+1))
+	if err != nil {
+		return "", err
+	}
+	doc := string(data)
+	return doc, ValidateHarnessDoc(doc)
+}
+
+func loadHarness(dir string) string {
+	doc, err := ReadHarnessDoc(dir)
 	if err == nil {
-		defer f.Close()
-		var data []byte
-		data, err = io.ReadAll(io.LimitReader(f, maxHarnessBytes+1))
-		if err == nil {
-			doc := string(data)
-			if err = ValidateHarnessDoc(doc); err == nil {
-				return doc
-			}
-		}
+		return doc
 	}
 	log.Printf("WARNING: %s unavailable or invalid (%v), using embedded default", harnessFile, err)
 	return defaultHarness

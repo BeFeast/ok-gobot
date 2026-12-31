@@ -38,6 +38,8 @@ type EvolutionVersion struct {
 // These are appended to the main migration list via AddEvolutionMigrations.
 func evolutionMigrations() []string {
 	return []string{
+		proposalTable,
+		`CREATE INDEX IF NOT EXISTS idx_evolution_proposals_rejected ON evolution_proposals(diff_hash) WHERE outcome = 'rejected'`,
 		`CREATE TABLE IF NOT EXISTS proposal_decision (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			candidate TEXT NOT NULL, score REAL NOT NULL,

@@ -490,6 +490,11 @@
           "description": "Benchmark pass threshold.",
           "type": "number"
         },
+        "proposal_width": {
+          "default": 3,
+          "description": "Maximum review-only HARNESS.md candidates per cycle. Nonpositive values use 3.",
+          "type": "integer"
+        },
         "tasks_per_cycle": {
           "default": 50,
           "description": "Tasks between evolution cycles.",

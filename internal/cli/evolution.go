@@ -11,6 +11,7 @@ import (
 
 	"ok-gobot/internal/config"
 	"ok-gobot/internal/evolution"
+	"ok-gobot/internal/evolution/proposer"
 	"ok-gobot/internal/storage"
 )
 
@@ -26,6 +27,7 @@ func newEvolutionCommand(cfg *config.Config) *cobra.Command {
 	cmd.AddCommand(newEvolutionRollbackCommand(cfg))
 	cmd.AddCommand(newEvolutionMetricsCommand(cfg))
 	cmd.AddCommand(newEvolutionMineCommand(cfg))
+	cmd.AddCommand(newEvolutionProposeCommand(cfg))
 
 	return cmd
 }
@@ -41,6 +43,7 @@ func newEvolutionStatusCommand(cfg *config.Config) *cobra.Command {
 
 			fmt.Fprintf(out, "Evolution loop:   %v\n", cfg.Evolution.Enabled)
 			fmt.Fprintf(out, "Tasks per cycle:  %d\n", cfg.Evolution.TasksPerCycle)
+			fmt.Fprintf(out, "Proposal width:   %d\n", cfg.Evolution.ProposalWidth)
 			fmt.Fprintf(out, "Pass threshold:   %.0f%%\n", cfg.Evolution.PassThreshold*100)
 			fmt.Fprintf(out, "Max diff:         %.0f%%\n", cfg.Evolution.MaxDiffPercent*100)
 			fmt.Fprintf(out, "Benchmarks dir:   %s\n", cfg.Evolution.BenchmarksDir)
@@ -319,4 +322,35 @@ func newEvolutionMineCommand(cfg *config.Config) *cobra.Command {
 func miningTableCell(text string) string {
 	escape := strings.NewReplacer("\\", "\\\\", "|", "\\|", "<", "&lt;", ">", "&gt;", "&", "&amp;")
 	return escape.Replace(strings.Join(strings.Fields(text), " "))
+}
+
+func newEvolutionProposeCommand(cfg *config.Config) *cobra.Command {
+	return &cobra.Command{
+		Use:   "propose",
+		Short: "Generate review-only HARNESS.md proposals from stored failure patterns",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			store, err := storage.New(cfg.StoragePath)
+			if err != nil {
+				return fmt.Errorf("open storage: %w", err)
+			}
+			defer store.Close()
+			result, err := evolution.Propose(cmd.Context(), store, proposer.NewConfigured(cfg))
+			if err != nil {
+				return err
+			}
+			out := cmd.OutOrStdout()
+			switch {
+			case result.SkipReason != "" && result.Count == 0:
+				fmt.Fprintf(out, "Proposals skipped (%s).\n", result.SkipReason)
+			case result.NoPatterns:
+				fmt.Fprintln(out, "No stored failure patterns. No proposals created.")
+			case result.Count == 0:
+				fmt.Fprintln(out, "No valid proposals created.")
+			default:
+				fmt.Fprintf(out, "Created %d proposal(s) in cycle %s.\n", result.Count, result.CycleID)
+			}
+			return nil
+		},
+	}
 }

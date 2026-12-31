@@ -1,37 +1,19 @@
-// Package evolution implements the self-evolution loop for ok-gobot.
-//
-// The loop follows the A-Evolve cycle:
-//
-//	Solve → Observe → Evolve → Gate → Reload
-//
-// After every N completed tasks (configurable), the engine:
-//  1. Analyzes failure patterns in the collected metrics.
-//  2. Generates candidate mutations (updated prompts, skill files, etc.).
-//  3. Runs a benchmark suite to gate the candidate.
-//  4. Promotes the candidate if it scores above the threshold.
-//  5. Persists a versioned snapshot and logs the evolution event.
-//
-// Safety constraints:
-//   - At most 1 evolution cycle per 24 hours.
-//   - Rollback if the new version accumulates 3 production failures.
-//   - Every promotion requires approval, subject to a hard diff cap.
+// Package evolution records task observations and runs periodic weakness mining
+// and proposal cycles. Approved snapshots are handled separately.
 package evolution
 
 import (
 	"context"
-	"crypto/sha256"
-	"fmt"
 	"log"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	"ok-gobot/internal/bootstrap"
 	"ok-gobot/internal/config"
 	"ok-gobot/internal/evidence"
+	"ok-gobot/internal/evolution/proposer"
 	"ok-gobot/internal/storage"
 )
 
@@ -51,8 +33,6 @@ type MetricsStore interface {
 	PendingProposal() (*storage.Proposal, error)
 	DecideProposal(int64, string, time.Time) error
 	RecordTaskMetric(m storage.EvolutionMetric) error
-	GetRecentTaskMetrics(limit int) ([]storage.EvolutionMetric, error)
-	SummarizeRecentMetrics(limit int) (*storage.EvolutionMetricsSummary, error)
 	CommitEvolution(storage.EvolutionChange, func(storage.EvolutionFlags) error, func() error) error
 	EvolutionManifestHash(int) (string, error)
 	GetLatestEvolutionVersion() (*storage.EvolutionVersion, error)
@@ -60,6 +40,7 @@ type MetricsStore interface {
 	GetEvolutionVersion(version int) (*storage.EvolutionVersion, error)
 	GetLastEvolutionTime() (time.Time, error)
 	CountTaskMetricsSince(since time.Time) (int, error)
+	ClaimAutomaticProposalCycle(time.Time, time.Duration, int) (bool, error)
 }
 
 // Config holds evolution engine configuration.
@@ -69,7 +50,7 @@ type Config struct {
 	PassThreshold        float64
 	MaxDiffPercent       float64
 	ApprovalTimeoutHours int
-	BenchmarksDir        string
+	Proposal             proposer.Request
 	EvolutionDir         string
 	SoulPath             string
 }
@@ -205,140 +186,71 @@ func (e *Engine) maybeEvolve() {
 		return
 	}
 
-	// Check if we have enough tasks since the last cycle.
-	since := lastEvolution
-	if since.IsZero() {
-		since = time.Time{} // count all tasks
+	if e.reviewStagedHarness(lastEvolution) || e.cfg.Proposal.OpenClient == nil {
+		return
+	}
+	claimed, err := e.store.ClaimAutomaticProposalCycle(time.Now(), minCycleInterval, e.cfg.TasksPerCycle)
+	if err != nil {
+		log.Printf("[evolution] failed to claim proposal cycle: %v", err)
+		return
+	}
+	if claimed {
+		e.runCycle()
+	}
+}
+
+// reviewStagedHarness gives an explicitly staged, split-gated proposal priority.
+func (e *Engine) reviewStagedHarness(since time.Time) bool {
+	if e.cfg.EvolutionDir == "" {
+		return false
+	}
+	dir := filepath.Join(e.cfg.EvolutionDir, "candidate")
+	if _, err := os.Stat(dir); os.IsNotExist(err) {
+		return false
+	} else if err != nil {
+		log.Printf("[evolution] inspect staged candidate: %v", err)
+		return true
 	}
 	count, err := e.store.CountTaskMetricsSince(since)
 	if err != nil {
-		log.Printf("[evolution] failed to count metrics: %v", err)
-		return
+		log.Printf("[evolution] count task metrics: %v", err)
+		return true
 	}
-	if count < e.cfg.TasksPerCycle {
-		return
+	if count >= e.cfg.TasksPerCycle {
+		if err := e.proposeHarness(dir); err != nil {
+			log.Printf("[evolution] candidate: %v", err)
+		}
 	}
-
-	log.Printf("[evolution] %d tasks since last cycle — starting evolution", count)
-	e.runCycle()
+	return true
 }
 
-// runCycle executes one full Evolve→Gate→Reload cycle.
 func (e *Engine) runCycle() {
 	if !e.allowed("mine") {
 		return
 	}
-	log.Printf("[evolution] cycle start")
-
-	// A split-gated candidate is ready for review. Never substitute the
-	// legacy heuristic score for a missing or rejecting split report.
-	dir := filepath.Join(e.cfg.EvolutionDir, "candidate")
-	if _, err := os.Stat(dir); !os.IsNotExist(err) {
-		if err := e.proposeHarness(dir); err != nil {
-			log.Printf("[evolution] candidate: %v", err)
-		}
-		return
-	}
-
-	// 1. Analyze failure patterns.
-	summary, err := e.store.SummarizeRecentMetrics(e.cfg.TasksPerCycle)
-	if err != nil {
-		log.Printf("[evolution] summarize failed: %v", err)
-		return
-	}
-	log.Printf("[evolution] metrics summary: total=%d success_rate=%.2f avg_tokens=%.0f avg_duration_ms=%.0f",
-		summary.Total, summary.SuccessRate, summary.AvgTokens, summary.AvgDurationMS)
-
-	patterns := analyzeFailurePatterns(summary)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
 	if store, ok := e.store.(MiningStore); ok {
 		e.mu.Lock()
 		client := e.miningClient
 		e.mu.Unlock()
 		until := time.Now()
-		clusters, err := MineWeaknesses(context.Background(), store, client, until.Add(-DefaultMiningWindow), until)
-		if err != nil {
+		if _, err := MineWeaknesses(ctx, store, client, until.Add(-DefaultMiningWindow), until); err != nil {
 			log.Printf("[evolution] weakness mining failed: %v", err)
 			return
 		}
-		for _, cluster := range clusters {
-			if cluster.Signature.Mechanism != "unclassified" {
-				patterns = append(patterns, fmt.Sprintf("%s (support=%d)", cluster.Symptoms, cluster.Support))
-			}
-		}
-	}
-	if len(patterns) == 0 {
-		log.Printf("[evolution] no actionable failure patterns — skipping cycle")
-		return
 	}
 
-	// 2. Generate candidate mutations.
-	if !e.allowed("propose") {
+	store, ok := e.store.(ProposalSource)
+	if !ok || e.cfg.Proposal.OpenClient == nil {
 		return
 	}
-	candidate, err := e.generateCandidate(patterns, summary)
+	result, err := Propose(ctx, store, e.cfg.Proposal)
 	if err != nil {
 		log.Printf("[evolution] candidate generation failed: %v", err)
 		return
 	}
-
-	if !e.allowed("gate") {
-		return
-	}
-	score, err := e.runBenchmarks(candidate)
-	if err != nil {
-		log.Printf("[evolution] benchmark run failed: %v", err)
-		return
-	}
-	log.Printf("[evolution] benchmark score: %.2f (threshold: %.2f)", score, e.cfg.PassThreshold)
-
-	// Get current version score to ensure strict improvement.
-	currentVersion, err := e.store.GetLatestEvolutionVersion()
-	if err != nil {
-		log.Printf("[evolution] failed to get current version: %v", err)
-		return
-	}
-	if currentVersion != nil && score <= currentVersion.BenchmarkScore {
-		log.Printf("[evolution] candidate score %.2f not better than current %.2f — not promoting",
-			score, currentVersion.BenchmarkScore)
-		return
-	}
-
-	if score < e.cfg.PassThreshold {
-		log.Printf("[evolution] candidate score %.2f below threshold %.2f — not promoting", score, e.cfg.PassThreshold)
-		return
-	}
-
-	if outcome, err := e.promote(candidate, score, currentVersion); err != nil {
-		log.Printf("[evolution] request approval: %v", err)
-	} else {
-		log.Printf("[evolution] promotion: %s", outcome)
-	}
-}
-
-// analyzeFailurePatterns identifies recurring failure modes from the summary.
-func analyzeFailurePatterns(summary *storage.EvolutionMetricsSummary) []string {
-	var patterns []string
-
-	if summary.SuccessRate < 0.6 {
-		patterns = append(patterns, fmt.Sprintf("high_failure_rate:%.2f", summary.SuccessRate))
-	}
-
-	if summary.AvgTokens > 50000 {
-		patterns = append(patterns, fmt.Sprintf("high_token_usage:%.0f", summary.AvgTokens))
-	}
-
-	if summary.AvgDurationMS > 120000 { // 2 minutes
-		patterns = append(patterns, fmt.Sprintf("slow_completion:%.0fms", summary.AvgDurationMS))
-	}
-
-	// Flag tools that appear in failed tasks disproportionately.
-	for tool, count := range summary.TopToolCalls {
-		if count > summary.Total/3 {
-			patterns = append(patterns, fmt.Sprintf("overused_tool:%s:%d", tool, count))
-		}
-	}
-
-	return patterns
+	log.Printf("[evolution] proposal cycle finished: candidates=%d no_patterns=%t", result.Count, result.NoPatterns)
 }
 
 // CandidateMutation describes a proposed agent configuration change.
@@ -353,76 +265,6 @@ type CandidateMutation struct {
 	ConfigHash        string
 }
 
-// generateCandidate builds a candidate mutation based on observed failure patterns.
-// This produces a lightweight mutation focused on the most impactful patterns.
-func (e *Engine) generateCandidate(patterns []string, summary *storage.EvolutionMetricsSummary) (*CandidateMutation, error) {
-	notes := buildMutationNotes(patterns, summary)
-	candidate := &CandidateMutation{
-		NotesOnly: true,
-		Patterns:  patterns,
-		Notes:     notes,
-		Files:     make(map[string]string),
-	}
-
-	// Write a mutation notes file to the evolution directory.
-	version, err := e.nextVersion()
-	if err != nil {
-		return nil, err
-	}
-	notesContent := fmt.Sprintf("# Evolution Candidate v%d\n\nGenerated: %s\n\n## Failure Patterns\n\n%s\n\n## Metrics\n\n- Success rate: %.2f%%\n- Avg tokens: %.0f\n- Avg duration: %.0fs\n",
-		version,
-		time.Now().UTC().Format(time.RFC3339),
-		strings.Join(patterns, "\n"),
-		summary.SuccessRate*100,
-		summary.AvgTokens,
-		summary.AvgDurationMS/1000,
-	)
-	candidate.Files["candidate.md"] = notesContent + "\n" + notes
-
-	// Compute a config hash from the patterns + metrics snapshot.
-	h := sha256.New()
-	h.Write([]byte(notes))
-	h.Write([]byte(fmt.Sprintf("%.4f", summary.SuccessRate)))
-	candidate.ConfigHash = fmt.Sprintf("%x", h.Sum(nil))[:16]
-
-	// Estimate prompt diff as a fraction of the notes length vs a baseline.
-	baselineLen := 1000 // approximate current prompt token count
-	diffLen := utf8.RuneCountInString(notes)
-	candidate.PromptDiffPercent = float64(diffLen) / float64(baselineLen)
-	if candidate.PromptDiffPercent > 1.0 {
-		candidate.PromptDiffPercent = 1.0
-	}
-	candidate.PromptDiff = notes
-
-	return candidate, nil
-}
-
-// buildMutationNotes generates a human-readable description of the proposed mutation.
-func buildMutationNotes(patterns []string, summary *storage.EvolutionMetricsSummary) string {
-	var sb strings.Builder
-	sb.WriteString("## Proposed Adjustments\n\n")
-	for _, p := range patterns {
-		switch {
-		case strings.HasPrefix(p, "high_failure_rate:"):
-			sb.WriteString("- Strengthen task verification steps and error handling prompts.\n")
-		case strings.HasPrefix(p, "high_token_usage:"):
-			sb.WriteString("- Reduce verbosity: prefer concise tool calls over lengthy reasoning.\n")
-		case strings.HasPrefix(p, "slow_completion:"):
-			sb.WriteString("- Encourage parallel tool execution to reduce wall-clock time.\n")
-		case strings.HasPrefix(p, "overused_tool:"):
-			parts := strings.SplitN(p, ":", 3)
-			if len(parts) == 3 {
-				sb.WriteString(fmt.Sprintf("- Review usage of tool '%s' — consider alternative approaches.\n", parts[1]))
-			}
-		}
-	}
-	if summary.Failures > 0 {
-		topFail := summary.Failures
-		sb.WriteString(fmt.Sprintf("\n%d failure(s) observed in the last %d tasks.\n", topFail, summary.Total))
-	}
-	return sb.String()
-}
-
 // nextVersion returns the next sequential version number.
 func (e *Engine) nextVersion() (int, error) {
 	versions, err := e.store.ListEvolutionVersions(1)
@@ -433,159 +275,6 @@ func (e *Engine) nextVersion() (int, error) {
 		return 1, nil
 	}
 	return versions[0].Version + 1, nil
-}
-
-// BenchmarkResult holds the outcome of a single benchmark task.
-type BenchmarkResult struct {
-	Name    string
-	Passed  bool
-	Score   float64
-	Details string
-}
-
-// runBenchmarks evaluates the candidate against all benchmark tasks.
-// Returns the aggregate pass rate.
-func (e *Engine) runBenchmarks(candidate *CandidateMutation) (float64, error) {
-	tasks, err := e.loadBenchmarkTasks()
-	if err != nil {
-		return 0, fmt.Errorf("load benchmarks: %w", err)
-	}
-	if len(tasks) == 0 {
-		log.Printf("[evolution] no benchmark tasks found in %s — using baseline score 0.8", e.cfg.BenchmarksDir)
-		// No benchmarks configured: assume baseline pass so we don't block evolution setup.
-		return 0.8, nil
-	}
-
-	var results []BenchmarkResult
-	for _, task := range tasks {
-		result := e.evaluateBenchmarkTask(task, candidate)
-		results = append(results, result)
-		log.Printf("[evolution] benchmark %q: passed=%v score=%.2f", result.Name, result.Passed, result.Score)
-	}
-
-	if len(results) == 0 {
-		return 0, nil
-	}
-	var total float64
-	for _, r := range results {
-		total += r.Score
-	}
-	return total / float64(len(results)), nil
-}
-
-// BenchmarkTask is a parsed benchmark task file.
-type BenchmarkTask struct {
-	Name        string
-	Description string
-	Expected    string
-	Rubric      string
-	Path        string
-}
-
-// loadBenchmarkTasks reads all *.md files from the benchmarks directory.
-func (e *Engine) loadBenchmarkTasks() ([]BenchmarkTask, error) {
-	dir := e.cfg.BenchmarksDir
-	if dir == "" {
-		return nil, nil
-	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
-		return nil, err
-	}
-
-	var tasks []BenchmarkTask
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".md") {
-			continue
-		}
-		path := filepath.Join(dir, entry.Name())
-		content, err := os.ReadFile(path)
-		if err != nil {
-			log.Printf("[evolution] skipping benchmark %s: %v", path, err)
-			continue
-		}
-		task := parseBenchmarkTask(entry.Name(), string(content), path)
-		tasks = append(tasks, task)
-	}
-	return tasks, nil
-}
-
-// parseBenchmarkTask extracts fields from a benchmark markdown file.
-// Expected format:
-//
-//	# Task Name
-//	## Description
-//	...
-//	## Expected Output
-//	...
-//	## Scoring Rubric
-//	...
-func parseBenchmarkTask(name, content, path string) BenchmarkTask {
-	task := BenchmarkTask{
-		Name: strings.TrimSuffix(name, ".md"),
-		Path: path,
-	}
-
-	sections := strings.Split(content, "\n## ")
-	for i, section := range sections {
-		if i == 0 {
-			// First section: may contain the task name as H1
-			lines := strings.SplitN(section, "\n", 2)
-			if len(lines) > 0 {
-				task.Name = strings.TrimPrefix(strings.TrimSpace(lines[0]), "# ")
-			}
-			if len(lines) > 1 {
-				task.Description = strings.TrimSpace(lines[1])
-			}
-			continue
-		}
-		lower := strings.ToLower(section)
-		switch {
-		case strings.HasPrefix(lower, "description"):
-			task.Description = strings.TrimSpace(section[len("description"):])
-		case strings.HasPrefix(lower, "expected output"):
-			task.Expected = strings.TrimSpace(section[len("expected output"):])
-		case strings.HasPrefix(lower, "scoring rubric"):
-			task.Rubric = strings.TrimSpace(section[len("scoring rubric"):])
-		}
-	}
-	return task
-}
-
-// evaluateBenchmarkTask scores a single benchmark task against the candidate.
-// Since we can't run a live agent during gate evaluation (no runtime dependency),
-// we use a heuristic scoring model based on whether the candidate addresses
-// the failure patterns mentioned in the task's rubric.
-func (e *Engine) evaluateBenchmarkTask(task BenchmarkTask, candidate *CandidateMutation) BenchmarkResult {
-	result := BenchmarkResult{Name: task.Name}
-
-	// Heuristic: check if the candidate's notes address the task type.
-	score := 0.7 // base passing score
-	notes := strings.ToLower(candidate.Notes)
-
-	if strings.Contains(strings.ToLower(task.Rubric), "verification") &&
-		strings.Contains(notes, "verification") {
-		score += 0.1
-	}
-	if strings.Contains(strings.ToLower(task.Rubric), "token") &&
-		strings.Contains(notes, "token") {
-		score += 0.1
-	}
-	if strings.Contains(strings.ToLower(task.Rubric), "parallel") &&
-		strings.Contains(notes, "parallel") {
-		score += 0.1
-	}
-
-	if score > 1.0 {
-		score = 1.0
-	}
-	result.Score = score
-	result.Passed = score >= e.cfg.PassThreshold
-	result.Details = fmt.Sprintf("heuristic score=%.2f patterns=%v", score, candidate.Patterns)
-	return result
 }
 
 func (e *Engine) rollback(failingVersion int) {
@@ -623,10 +312,13 @@ func NewConfigured(app *config.Config, store MetricsStore) *Engine {
 	if soul == "" {
 		soul = bootstrap.DefaultPath
 	}
+	soul = bootstrap.ExpandPath(soul)
+	request := proposer.NewConfigured(app)
+	request.Workspace = soul
 	return New(Config{
-		SoulPath: bootstrap.ExpandPath(soul), Enabled: cfg.Enabled, TasksPerCycle: cfg.TasksPerCycle,
+		SoulPath: soul, Enabled: cfg.Enabled, TasksPerCycle: cfg.TasksPerCycle,
 		PassThreshold: cfg.PassThreshold, MaxDiffPercent: cfg.MaxDiffPercent,
 		ApprovalTimeoutHours: cfg.ApprovalTimeoutHours,
-		BenchmarksDir:        cfg.BenchmarksDir, EvolutionDir: cfg.EvolutionDir,
+		Proposal:             request, EvolutionDir: cfg.EvolutionDir,
 	}, store)
 }
