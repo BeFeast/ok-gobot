@@ -24,6 +24,12 @@ owner's answers back.
 - **Which threads.** Thread IDs in `threads`, top-level threads whose title matches
   `title_patterns`, and any thread that sent a showstopper page during the last
   `showstopper_watch`. Delegated and child threads are not watched otherwise.
+- **Incident questions.** For threads watched only because of a showstopper, T3 must mark
+  the follow-up itself with `urgency: "deferrable"` or `paging: "silent"`. An explicit
+  `paging: "page"` on that question overrides deferrable urgency. Unmarked questions still
+  get cards. The filter applies even if the watch expires while delivery is pending.
+  If an omitted answer is required, the pager sends one notice directing the owner to
+  complete the request in T3. Explicitly watched threads keep all question cards.
 - **Pages.** Agents send milestones, artifacts and showstoppers to the page endpoint. Showstoppers
   are sent at once and never capped. Milestones and artifacts of one thread closer than
   `milestone_interval` are merged into one message; beyond `max_per_hour` they are held for the

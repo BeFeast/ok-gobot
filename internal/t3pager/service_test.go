@@ -1257,3 +1257,28 @@ func TestIncidentOmittedUrgencyPagingBackwardCompatible(t *testing.T) {
 		t.Fatalf("responds: %+v", h.t3.responds)
 	}
 }
+
+func TestIncidentMixedRequestOutlivesWatch(t *testing.T) {
+	h := newHarness(t)
+	h.snapshot(thread("worker", "Worker", nil))
+	if _, err := h.svc.Notify(NotifyRequest{ThreadID: "worker", Level: LevelShowstopper, Text: "incident blocker"}); err != nil {
+		t.Fatal(err)
+	}
+	// The request arrives just before the watch ends. Its grace period
+	// expires after Tick has refreshed the list of temporary watches.
+	h.advance(h.svc.cfg.ShowstopperWatch - time.Second)
+	urgent := question("approve", false, "Approve", "Abort")
+	urgent.Urgency = UrgencyUrgent
+	followup := question("followup", false, "Later", "Skip")
+	followup.Urgency = UrgencyDeferrable
+	h.t3.details["mixed"] = live(urgent, followup)
+	p := pending("mixed", h.now)
+	p.Paging = PagingPage
+	h.update(thread("worker", "Worker", p))
+	before := len(h.tg.sent)
+	h.advance(h.svc.cfg.Delay + time.Second)
+	cards := h.tg.sent[before:]
+	if len(cards) != 1 || !strings.Contains(cards[0].Text, "Q approve?") || strings.Contains(cards[0].Text, "Q followup?") {
+		t.Fatalf("want only the urgent card after watch expiry, got %+v", cards)
+	}
+}

@@ -283,11 +283,13 @@ func (s *Service) incidentWatched(t Thread) bool {
 	return !t.Gone() && s.watch[t.ID] && !s.explicitlyWatched(t)
 }
 
-func (s *Service) isIncidentWatched(threadID string) bool {
+// Only explicitly watched threads get every question. For an already open
+// request, the temporary watch may expire during the delay or a retry.
+func (s *Service) filterIncidentQuestions(threadID string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	t, ok := s.threads[threadID]
-	return ok && s.incidentWatched(t)
+	return ok && !t.Gone() && !s.explicitlyWatched(t)
 }
 
 func (s *Service) pendingDeferrable(threadID, requestID string) bool {
@@ -586,7 +588,7 @@ func (s *Service) buildCards(ctx context.Context, r Request, detail *RequestDeta
 	if r.UserOnly {
 		return notice("Нужен ты в T3: этот вопрос только для тебя (секрет или ссылка), в Telegram его не пересылаю.")
 	}
-	incident := s.isIncidentWatched(r.ThreadID)
+	incident := s.filterIncidentQuestions(r.ThreadID)
 	if incident && s.pendingDeferrable(r.ThreadID, r.RequestID) {
 		s.suppressRequest(r)
 		return nil, nil
