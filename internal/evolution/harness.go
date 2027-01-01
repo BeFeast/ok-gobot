@@ -9,7 +9,6 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"time"
 
 	"ok-gobot/internal/bootstrap"
 	"ok-gobot/internal/evidence"
@@ -178,9 +177,6 @@ func (e *Engine) applyApproved(id int64, c *CandidateMutation, score float64) er
 	}
 	n, err := e.nextVersion()
 	if err != nil {
-		return err
-	}
-	if err = e.store.DecideProposal(id, "approve", time.Now()); err != nil {
 		return err
 	}
 	if err = os.MkdirAll(e.cfg.EvolutionDir, 0700); err != nil {
