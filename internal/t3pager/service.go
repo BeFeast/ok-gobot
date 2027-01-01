@@ -91,7 +91,7 @@ type openRequest struct {
 	runtimeInput bool
 	// incident records whether the request was admitted only via a
 	// temporary incident watch; admissionKnown is false for requests
-	// restored at startup until their thread is first seen.
+	// restored from legacy rows until their thread is first seen.
 	incident       bool
 	admissionKnown bool
 	firstDue       time.Time // cleared when either worker claims the first attempt
@@ -139,6 +139,9 @@ func (s *Service) markOpen(r Request) {
 		s.open[r.ThreadID] = m
 	}
 	state := &openRequest{runtimeInput: r.Kind == KindUserInput && !r.UserOnly}
+	if r.incidentAdmission != nil {
+		state.incident, state.admissionKnown = *r.incidentAdmission, true
+	}
 	m[r.RequestID] = state
 	// Leave overdue requests restored at startup to normal reconciliation.
 	// A short delay may already have elapsed while recording a new request.
@@ -413,7 +416,8 @@ func (s *Service) applyThread(t Thread) []string {
 		s.unmarkOpen(t.ID, id)
 	}
 	if current != "" && s.open[t.ID][current] == nil && s.watched(t) {
-		if s.incidentWatched(t) && !t.Pending.UserOnly && t.Pending.Deferrable() {
+		incident := s.incidentWatched(t)
+		if incident && !t.Pending.UserOnly && t.Pending.Deferrable() {
 			return closed
 		}
 		created := t.Pending.CreatedAt
@@ -424,13 +428,16 @@ func (s *Service) applyThread(t Thread) []string {
 		if rem := created.Nanosecond() % int(time.Millisecond); rem != 0 {
 			created = created.Add(time.Millisecond - time.Duration(rem))
 		}
-		r, err := s.store.SeeRequest(Request{RequestID: current, ThreadID: t.ID, Kind: t.Pending.Kind, UserOnly: t.Pending.UserOnly, CreatedAt: created}, s.now())
+		r, err := s.store.SeeRequest(Request{
+			RequestID: current, ThreadID: t.ID, Kind: t.Pending.Kind, UserOnly: t.Pending.UserOnly,
+			CreatedAt: created, incidentAdmission: &incident,
+		}, s.now())
 		if err != nil {
 			log.Printf("[t3_pager] store request: %v", err)
 		} else if r.Open() {
 			s.markOpen(r)
-			if state := s.open[t.ID][current]; state != nil {
-				state.incident, state.admissionKnown = s.incidentWatched(t), true
+			if state := s.open[t.ID][current]; state != nil && !state.admissionKnown {
+				state.incident, state.admissionKnown = incident, true
 			}
 		}
 	}
