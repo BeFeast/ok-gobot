@@ -208,3 +208,51 @@ func assertNoBenchmarkText(t *testing.T, prompt string) {
 		}
 	}
 }
+
+func TestRunUsesDefaultHarnessWhenWorkspaceFileIsMissing(t *testing.T) {
+	ctx := t.Context()
+	store, err := storage.New(filepath.Join(t.TempDir(), "evolution.db") + "?_synchronous=OFF")
+	requireOK(t, err)
+	t.Cleanup(func() { store.Close() })
+	now := time.Now()
+	pattern := storage.WeaknessPattern{
+		ClusterID: strings.Repeat("b", 64), Support: 4, LastSeen: now, MinedAt: now,
+		Signature: storage.WeaknessSignature{Cause: reliability.CategoryAgentFailure, Mechanism: "retry-loop"},
+		Symptoms:  "Production retry behavior", EvidenceRefs: []int64{1},
+	}
+	requireOK(t, store.CommitWeaknessMining(ctx, evidence.Event{
+		Type: evidence.EventWeaknessReport, SessionKey: "mining-test",
+	}, []storage.WeaknessPattern{pattern}, nil))
+
+	base := bootstrap.DefaultHarness()
+	draft := candidate{
+		TargetedPatternID: pattern.ClusterID,
+		EditedSection:     "Verification",
+		ExpectedEffect:    "Check task success",
+		RegressionRisks:   []string{},
+		Harness: strings.Replace(base, "## Verification\n\n",
+			"## Verification\n\nVerify the exit status.\n", 1),
+	}
+	payload, err := json.Marshal([]candidate{draft})
+	requireOK(t, err)
+	workspace, output := t.TempDir(), t.TempDir()
+	result, err := Run(ctx, store, Request{
+		Workspace: workspace, OutputDir: output,
+		OpenClient: func() (Client, error) {
+			return mockCompletion(func(_ context.Context, _ []ai.Message) (string, error) {
+				return string(payload), nil
+			}), nil
+		},
+	})
+	requireOK(t, err)
+	if result.Count != 1 {
+		t.Fatalf("expected one proposal based on the embedded harness, got %+v", result)
+	}
+	doc := readFile(t, filepath.Join(output, "candidates", result.CycleID, "1", "candidate.md"))
+	if doc != draft.Harness {
+		t.Error("candidate differs from the edit of the embedded harness")
+	}
+	if _, err := os.Stat(filepath.Join(workspace, "HARNESS.md")); !os.IsNotExist(err) {
+		t.Fatalf("expected the workspace harness to remain absent, got %v", err)
+	}
+}

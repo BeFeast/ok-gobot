@@ -36,7 +36,7 @@ func TestProposerHasNoHarnessWriteDependency(t *testing.T) {
 					return true
 				}
 				pkg, ok := sel.X.(*ast.Ident)
-				if ok && pkg.Name == binding && sel.Sel.Name != "ReadHarnessDoc" && sel.Sel.Name != "ValidateHarnessEdit" {
+				if ok && pkg.Name == binding && sel.Sel.Name != "ReadHarnessDoc" && sel.Sel.Name != "DefaultHarness" && sel.Sel.Name != "ValidateHarnessEdit" {
 					t.Errorf("%s uses bootstrap.%s outside the read and validation surface", file, sel.Sel.Name)
 				}
 				return true

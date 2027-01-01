@@ -56,7 +56,7 @@ func NewConfigured(cfg *config.Config) Request {
 	}
 }
 
-// buildContext only accepts a validated workspace document and structured production records.
+// buildContext only accepts a validated harness document and structured production records.
 func buildContext(ctx context.Context, store Store, base string, patterns []storage.WeaknessPattern, width int) (string, error) {
 	outcomes, err := store.RecentProposalOutcomes(ctx, 8)
 	if err != nil {

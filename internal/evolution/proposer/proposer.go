@@ -96,7 +96,9 @@ func Run(ctx context.Context, store Store, req Request) (result Result, err erro
 		return result, fmt.Errorf("evolution output directory is required")
 	}
 	base, err := bootstrap.ReadHarnessDoc(req.Workspace)
-	if err != nil {
+	if errors.Is(err, os.ErrNotExist) {
+		base = bootstrap.DefaultHarness()
+	} else if err != nil {
 		return result, fmt.Errorf("read current HARNESS.md: %w", err)
 	}
 	if req.Width <= 0 {
