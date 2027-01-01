@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -45,9 +46,10 @@ func TestEvolutionStatusAndRollback(t *testing.T) {
 	}
 	for i := 1; i <= 3; i++ {
 		dir := t.TempDir()
+		candidate := bootstrap.DefaultHarness() + fmt.Sprint(i)
 		write(filepath.Join(dir, "audit.json"), "{}")
-		write(filepath.Join(dir, "gate-report.json"), `{"decision":"accept","delta_held_in":0.1,"delta_held_out":0,"baseline":{"held_in":0.7,"held_out":0.8},"candidate":{"held_in":0.8,"held_out":0.8}}`)
-		write(filepath.Join(dir, "candidate.md"), bootstrap.DefaultHarness()+fmt.Sprint(i))
+		write(filepath.Join(dir, "gate-report.json"), fmt.Sprintf(`{"candidate_sha256":"%x","decision":"accept","delta_held_in":0.1,"delta_held_out":0,"baseline":{"held_in":0.7,"held_out":0.8},"candidate":{"held_in":0.8,"held_out":0.8}}`, sha256.Sum256([]byte(candidate))))
+		write(filepath.Join(dir, "candidate.md"), candidate)
 		if err := e.ProposeHarness(dir); err != nil {
 			t.Fatal(err)
 		}

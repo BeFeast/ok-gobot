@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -149,7 +150,9 @@ func TestEvolutionGateCLI(t *testing.T) {
 			if err := json.Unmarshal(data, &got); err != nil {
 				t.Fatal(err)
 			}
-			want := map[string]any{"decision": tc.decision, "delta_held_in": float64(tc.nextIn - tc.in), "delta_held_out": float64(tc.nextOut - tc.out),
+			candidate := fmt.Sprintf(gateDoc, "PROPOSAL_MARKER")
+			want := map[string]any{"candidate_sha256": fmt.Sprintf("%x", sha256.Sum256([]byte(candidate))),
+				"decision": tc.decision, "delta_held_in": float64(tc.nextIn - tc.in), "delta_held_out": float64(tc.nextOut - tc.out),
 				"baseline":  map[string]any{"held_in": float64(tc.in), "held_out": float64(tc.out)},
 				"candidate": map[string]any{"held_in": float64(tc.nextIn), "held_out": float64(tc.nextOut)}}
 			if !reflect.DeepEqual(got, want) {
@@ -189,6 +192,14 @@ func TestEvolutionGateCLI(t *testing.T) {
 				cfg.Evolution.EvolutionDir = t.TempDir()
 				engine := evolution.NewConfigured(cfg, store)
 				engine.SetApprovalSender(func(evolution.ApprovalCard) error { return nil })
+				gateWrite(t, dir, "candidate.md", fmt.Sprintf(gateDoc, "REPLACEMENT_MARKER"))
+				if err := engine.ProposeHarness(dir); err == nil || !strings.Contains(err.Error(), "candidate_sha256 does not match") {
+					t.Fatalf("swapped candidate: %v", err)
+				}
+				if pending, err := store.PendingProposal(); err != nil || pending != nil {
+					t.Fatalf("swapped candidate created a pending proposal: %+v, %v", pending, err)
+				}
+				gateWrite(t, dir, "candidate.md", candidate)
 				if err := engine.ProposeHarness(dir); err != nil {
 					t.Fatal(err)
 				}
@@ -200,7 +211,7 @@ func TestEvolutionGateCLI(t *testing.T) {
 					t.Fatal(err)
 				}
 				active, err := os.ReadFile(filepath.Join(cfg.SoulPath, "HARNESS.md"))
-				if err != nil || string(active) != fmt.Sprintf(gateDoc, "PROPOSAL_MARKER") {
+				if err != nil || string(active) != candidate {
 					t.Fatalf("applied harness: %q, %v", active, err)
 				}
 				if _, err := engine.Rollback(0); err != nil {

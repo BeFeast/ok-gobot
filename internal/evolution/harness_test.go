@@ -14,13 +14,18 @@ import (
 
 const acceptedReport = `{"decision":"accept","delta_held_in":0.1,"delta_held_out":0,"baseline":{"held_in":0.7,"held_out":0.8},"candidate":{"held_in":0.8,"held_out":0.8}}`
 
+func reportWithCandidate(report string, candidate []byte) string {
+	return strings.TrimSuffix(report, "}") + `,"candidate_sha256":"` + digest(candidate) + `"}`
+}
+
 func stageHarness(t *testing.T, e *Engine, suffix string) string {
 	t.Helper()
 	dir := filepath.Join(e.cfg.EvolutionDir, "candidate")
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	for name, content := range map[string]string{"candidate.md": bootstrap.DefaultHarness() + suffix, "audit.json": "{}", "gate-report.json": acceptedReport} {
+	candidate := bootstrap.DefaultHarness() + suffix
+	for name, content := range map[string]string{"candidate.md": candidate, "audit.json": "{}", "gate-report.json": reportWithCandidate(acceptedReport, []byte(candidate))} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -94,7 +99,7 @@ func TestHarnessRejectsInconsistentSplitReport(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			e, store := testEngine(t)
 			dir := stageHarness(t, e, "\nCheck the result.\n")
-			mustMine(t, os.WriteFile(filepath.Join(dir, "gate-report.json"), []byte(tc.report), 0600))
+			mustMine(t, os.WriteFile(filepath.Join(dir, "gate-report.json"), []byte(reportWithCandidate(tc.report, []byte(bootstrap.DefaultHarness()+"\nCheck the result.\n"))), 0600))
 			if err := e.ProposeHarness(dir); err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("proposal: %v", err)
 			}
@@ -132,7 +137,7 @@ func TestHarnessRefusal(t *testing.T) {
 				_, err := s.DB().Exec(`CREATE TRIGGER fail_apply BEFORE INSERT ON evidence_events WHEN NEW.event_type='apply' BEGIN SELECT RAISE(ABORT,'fail'); END`)
 				mustMine(t, err)
 			default:
-				mustMine(t, os.WriteFile(report, []byte(strings.Replace(acceptedReport, "accept", reason, 1)), 0600))
+				mustMine(t, os.WriteFile(report, []byte(reportWithCandidate(strings.Replace(acceptedReport, "accept", reason, 1), []byte(base+"new"))), 0600))
 			}
 			err := e.ResolveApproval(id, true)
 			if err == nil {
@@ -196,5 +201,24 @@ func TestHarnessStopDuringApproval(t *testing.T) {
 	}
 	if v, err := s.GetLatestEvolutionVersion(); err != nil || v != nil {
 		t.Fatalf("version: %+v %v", v, err)
+	}
+}
+
+func TestReadHarnessProposalRejectsInvalidCandidateDigest(t *testing.T) {
+	for _, tc := range []struct{ name, digestField, want string }{
+		{"missing", "", "missing candidate_sha256"},
+		{"empty", `,"candidate_sha256":""`, "missing candidate_sha256"},
+		{"null", `,"candidate_sha256":null`, "missing candidate_sha256"},
+		{"mismatch", `,"candidate_sha256":"` + digest([]byte("other candidate")) + `"`, "candidate_sha256 does not match"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, _ := testEngine(t)
+			dir := stageHarness(t, e, "\nCheck the result.\n")
+			report := strings.TrimSuffix(acceptedReport, "}") + tc.digestField + "}"
+			mustMine(t, os.WriteFile(filepath.Join(dir, "gate-report.json"), []byte(report), 0600))
+			if _, _, err := readHarnessProposal(dir); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("proposal: %v", err)
+			}
+		})
 	}
 }

@@ -71,6 +71,13 @@ func readHarnessProposal(dir string) (map[string]string, GateResult, error) {
 	if math.Abs(r.DeltaHeldIn-result.DeltaHeldIn) > deltaTolerance || math.Abs(r.DeltaHeldOut-result.DeltaHeldOut) > deltaTolerance {
 		return nil, zero, errors.New("gate-report.json: split deltas disagree with pass rates")
 	}
+	if r.CandidateSHA256 == "" {
+		return nil, zero, errors.New("gate-report.json: missing candidate_sha256; rerun evolution gate")
+	}
+	if r.CandidateSHA256 != digest([]byte(files["candidate.md"])) {
+		return nil, zero, errors.New("gate-report.json: candidate_sha256 does not match candidate.md; rerun evolution gate")
+	}
+	result.CandidateSHA256 = r.CandidateSHA256
 	if !json.Valid([]byte(files["audit.json"])) {
 		return nil, zero, errors.New("invalid audit.json")
 	}
