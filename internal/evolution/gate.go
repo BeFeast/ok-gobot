@@ -35,12 +35,13 @@ type Rates struct {
 }
 
 type GateResult struct {
-	Decision     string  `json:"decision"`
-	DeltaHeldIn  float64 `json:"delta_held_in"`
-	DeltaHeldOut float64 `json:"delta_held_out"`
-	Baseline     Rates   `json:"baseline"`
-	Candidate    Rates   `json:"candidate"`
-	markdown     string
+	Decision        string  `json:"decision"`
+	DeltaHeldIn     float64 `json:"delta_held_in"`
+	DeltaHeldOut    float64 `json:"delta_held_out"`
+	Baseline        Rates   `json:"baseline"`
+	Candidate       Rates   `json:"candidate"`
+	CandidateSHA256 string  `json:"candidate_sha256"`
+	markdown        string
 }
 
 type splitReports struct {
@@ -185,11 +186,11 @@ func (g Executor) evaluate(ctx context.Context, doc string) (GateResult, error) 
 		md.WriteString(report.Markdown() + "\n")
 	}
 	result.markdown = md.String()
+	result.CandidateSHA256 = digest([]byte(doc))
 	payload, err := evidence.PayloadMap(result)
 	if err != nil {
 		return zero, err
 	}
-	payload["candidate_sha256"] = fmt.Sprintf("%x", sha256.Sum256([]byte(doc)))
 	err = g.Store.AddEvidenceEvent(evidence.Event{SessionKey: "evolution:gate", Type: evidence.EventGateResult, Status: result.Decision, Summary: result.Decision, Payload: payload})
 	return result, err
 }

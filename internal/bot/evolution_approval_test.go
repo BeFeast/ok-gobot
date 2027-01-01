@@ -1,7 +1,9 @@
 package bot
 
 import (
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -26,7 +28,7 @@ func TestEvolutionTelegramApproval(t *testing.T) {
 				t.Fatal(err)
 			}
 			next := bootstrap.DefaultHarness() + "\nCheck the result.\n"
-			for name, content := range map[string]string{"candidate.md": next, "audit.json": "{}", "gate-report.json": `{"decision":"accept","delta_held_in":0.1,"delta_held_out":0,"baseline":{"held_in":0.7,"held_out":0.8},"candidate":{"held_in":0.8,"held_out":0.8}}`} {
+			for name, content := range map[string]string{"candidate.md": next, "audit.json": "{}", "gate-report.json": fmt.Sprintf(`{"candidate_sha256":"%x","decision":"accept","delta_held_in":0.1,"delta_held_out":0,"baseline":{"held_in":0.7,"held_out":0.8},"candidate":{"held_in":0.8,"held_out":0.8}}`, sha256.Sum256([]byte(next)))} {
 				if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0600); err != nil {
 					t.Fatal(err)
 				}
