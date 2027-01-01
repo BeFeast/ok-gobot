@@ -256,6 +256,15 @@ func TestClusterRunsUsesRecencyAndCapsRepresentatives(t *testing.T) {
 }
 
 func TestEngineCycleMinesDurableFailures(t *testing.T) {
+	testGeneratedProposalApproval(t, true)
+}
+
+func TestRejectedApprovalSuppressesRepeatedDiff(t *testing.T) {
+	testGeneratedProposalApproval(t, false)
+}
+
+func testGeneratedProposalApproval(t *testing.T, approve bool) {
+	t.Helper()
 	engine, store := testEngine(t)
 	mustMine(t, store.CreateJob(storage.Job{JobID: "engine-job", Kind: "test"}))
 	mustMine(t, store.MarkJobTimedOut("engine-job", "deadline exceeded"))
@@ -324,6 +333,29 @@ func TestEngineCycleMinesDurableFailures(t *testing.T) {
 		t.Fatal("staged proposal did not enter approval")
 	}
 	checkFile(t, live, base)
-	mustMine(t, engine.ResolveApproval(card.ID, true))
-	checkFile(t, live, candidate)
+	mustMine(t, engine.ResolveApproval(card.ID, approve))
+	outcomes, err := store.RecentProposalOutcomes(t.Context(), 1)
+	mustMine(t, err)
+	want := storage.ProposalRejected
+	if approve {
+		want = storage.ProposalAccepted
+	}
+	if len(outcomes) != 1 || outcomes[0].Outcome != string(want) {
+		t.Fatalf("expected %s outcome, got %+v", want, outcomes)
+	}
+	if approve {
+		checkFile(t, live, candidate)
+		return
+	}
+	checkFile(t, live, base)
+	repeated, err := proposer.Run(t.Context(), store, engine.cfg.Proposal)
+	mustMine(t, err)
+	if calls != 2 || repeated.Count != 0 || repeated.CycleID != "" {
+		t.Fatalf("rejected diff was not suppressed: %+v after %d model calls", repeated, calls)
+	}
+	events, err = store.ListEvidenceEvents(storage.ProposalEvidenceSession, 10)
+	mustMine(t, err)
+	if len(events) != 1 {
+		t.Fatalf("retry recorded another proposal: %+v", events)
+	}
 }

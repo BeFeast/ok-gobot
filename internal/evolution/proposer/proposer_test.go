@@ -131,7 +131,7 @@ func TestProposalsValidatePersistAndRememberOutcomes(t *testing.T) {
 			t.Errorf("invalid unified diff: %s", diff)
 		}
 		audit := readFile(t, filepath.Join(dir, "audit.json"))
-		checkAudit(t, store, audit, diff, expected)
+		checkAudit(t, store, audit, diff, expected, result.CycleID, i+1)
 	}
 	events, err := store.ListEvidenceEvents(storage.ProposalEvidenceSession, 10)
 	requireOK(t, err)
@@ -167,23 +167,24 @@ func TestProposalsValidatePersistAndRememberOutcomes(t *testing.T) {
 	}
 }
 
-func checkAudit(t *testing.T, store *storage.Store, text, diff string, expected candidate) {
+func checkAudit(t *testing.T, store *storage.Store, text, diff string, expected candidate, cycleID string, ordinal int) {
 	t.Helper()
 	var fields map[string]json.RawMessage
 	requireOK(t, json.Unmarshal([]byte(text), &fields))
-	for _, key := range []string{"targeted_pattern_id", "edited_section", "expected_effect", "regression_risks", "diff_hash"} {
+	for _, key := range []string{"targeted_pattern_id", "edited_section", "expected_effect", "regression_risks", "diff_hash", "cycle_id", "ordinal"} {
 		if _, ok := fields[key]; !ok {
 			t.Errorf("missing audit field %q", key)
 		}
 	}
-	if len(fields) != 5 {
+	if len(fields) != 7 {
 		t.Errorf("unexpected audit keys: %s", text)
 	}
-	var audit storage.ProposalAudit
+	var audit storage.ProposalArtifactAudit
 	requireOK(t, json.Unmarshal([]byte(text), &audit))
 	patterns, err := store.ListWeaknessPatterns(t.Context())
 	requireOK(t, err)
-	if len(patterns) != 1 || audit.TargetedPatternID != patterns[0].ClusterID ||
+	if audit.CycleID != cycleID || audit.Ordinal != ordinal ||
+		len(patterns) != 1 || audit.TargetedPatternID != patterns[0].ClusterID ||
 		audit.EditedSection != expected.EditedSection || audit.ExpectedEffect != expected.ExpectedEffect ||
 		!reflect.DeepEqual(audit.RegressionRisks, expected.RegressionRisks) ||
 		audit.DiffHash != fmt.Sprintf("%x", sha256.Sum256([]byte(diff))) {

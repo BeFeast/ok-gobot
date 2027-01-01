@@ -19,6 +19,13 @@ type ProposalAudit struct {
 	DiffHash          string   `json:"diff_hash"`
 }
 
+// ProposalArtifactAudit identifies the stored proposal even after staging copies its files.
+type ProposalArtifactAudit struct {
+	ProposalAudit
+	CycleID string `json:"cycle_id"`
+	Ordinal int    `json:"ordinal"`
+}
+
 type ProposalSummary struct {
 	ProposalAudit
 	Outcome string `json:"outcome"`
