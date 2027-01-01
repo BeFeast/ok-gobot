@@ -239,7 +239,10 @@ func clean(text string) string {
 }
 
 func persist(ctx context.Context, store Store, cycleDir string, ordinal int, doc, diff string, audit storage.ProposalAudit) (kept bool, err error) {
-	metadata, err := json.MarshalIndent(audit, "", "  ")
+	cycleID := filepath.Base(cycleDir)
+	metadata, err := json.MarshalIndent(storage.ProposalArtifactAudit{
+		ProposalAudit: audit, CycleID: cycleID, Ordinal: ordinal,
+	}, "", "  ")
 	if err != nil {
 		return false, err
 	}
@@ -272,5 +275,5 @@ func persist(ctx context.Context, store Store, cycleDir string, ordinal int, doc
 			return false, err
 		}
 	}
-	return store.RecordProposal(ctx, filepath.Base(cycleDir), ordinal, audit)
+	return store.RecordProposal(ctx, cycleID, ordinal, audit)
 }

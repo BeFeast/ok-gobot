@@ -2,6 +2,7 @@ package storage
 
 import (
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"time"
 
@@ -76,18 +77,45 @@ func decideProposal(tx *sql.Tx, id int64, decision string, now time.Time) error 
 		return fmt.Errorf("invalid proposal decision %q", decision)
 	}
 	stamp := now.UTC().Format(time.RFC3339Nano)
-	result, err := tx.Exec(`UPDATE proposal_decision SET status=?, decision=?, source=?, decided_at=? WHERE id=? AND status='pending'`, status, decision, source, stamp, id)
+	var candidate string
+	err := tx.QueryRow(`UPDATE proposal_decision SET status=?, decision=?, source=?, decided_at=?
+		WHERE id=? AND status='pending' RETURNING candidate`, status, decision, source, stamp, id).Scan(&candidate)
 	if err != nil {
 		return err
 	}
-	count, err := result.RowsAffected()
-	if err != nil {
-		return err
+	outcome := ProposalRejected
+	if status == "approved" {
+		outcome = ProposalAccepted
 	}
-	if count != 1 {
-		return sql.ErrNoRows
+	if err := recordApprovalOutcome(tx, candidate, outcome); err != nil {
+		return err
 	}
 	_, err = insertEvidenceEvent(tx, evidence.Event{SessionKey: "evolution", Type: evidence.EventProposalDecision, CreatedAt: stamp,
 		Payload: map[string]any{"proposal_id": id, "decision": decision, "source": source, "timestamp": stamp}})
+	return err
+}
+
+// The approval already stores a snapshot of the artifact, including its audit.
+// Older approvals can be linked by hash when it identifies a single row.
+func recordApprovalOutcome(tx *sql.Tx, candidate string, outcome ProposalOutcome) error {
+	var snapshot struct {
+		Files map[string]string
+	}
+	var audit ProposalArtifactAudit
+	if json.Unmarshal([]byte(candidate), &snapshot) != nil ||
+		json.Unmarshal([]byte(snapshot.Files["audit.json"]), &audit) != nil ||
+		audit.DiffHash == "" {
+		return nil
+	}
+	if audit.CycleID != "" && audit.Ordinal > 0 {
+		_, err := tx.Exec(`UPDATE evolution_proposals SET outcome = ?
+			WHERE cycle_id = ? AND ordinal = ? AND diff_hash = ? AND outcome = 'pending'`,
+			outcome, audit.CycleID, audit.Ordinal, audit.DiffHash)
+		return err
+	}
+	_, err := tx.Exec(`UPDATE evolution_proposals SET outcome = ?
+		WHERE diff_hash = ? AND outcome = 'pending'
+			AND (SELECT COUNT(*) FROM evolution_proposals WHERE diff_hash = ?) = 1`,
+		outcome, audit.DiffHash, audit.DiffHash)
 	return err
 }
