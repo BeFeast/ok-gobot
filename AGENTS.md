@@ -29,9 +29,14 @@ All Go commands need `GOFLAGS=-tags=sqlite_fts5` (the Makefile exports it; CI se
 | Secret scan | `make secret-scan` (gitleaks with `.gitleaks.toml`) | anywhere | CI job «Secret scan»: 32–55 s |
 | Vulnerability scan | `govulncheck ./...` | CI job «Vulnerability scan» | 62–76 s |
 
-## Merge gate
+## Stable and CI
 
-Workflow `CI / Security` on the PR head: «Build and test», «Secret scan», «Vulnerability scan». No branch protection is configured. The PR template's default-behavior checklist applies to every new or changed configurable option. One async review by another model family for data-loss, install/update, signing or security risk (tool permissions, shell access, auth).
+Features land on `main` after explicit owner acceptance. Fixes for regressions
+in stable can land under the project process. Stable verification runs
+at night. Forgejo's `CI / Security` workflow is available by manual dispatch for
+build and test, secret scanning, and vulnerability scanning. Run
+`make secret-scan` before pushing to this public repository. The PR template's
+default-behavior checklist applies to every new or changed configurable option.
 
 ## Hard rules
 
