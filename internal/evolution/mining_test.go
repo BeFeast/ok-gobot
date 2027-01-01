@@ -308,9 +308,9 @@ func TestEngineCycleMinesDurableFailures(t *testing.T) {
 		mustMine(t, err)
 		mustMine(t, os.WriteFile(filepath.Join(staged, name), data, 0600))
 	}
-	candidate, err := os.ReadFile(filepath.Join(staged, "candidate.md"))
+	stagedCandidate, err := os.ReadFile(filepath.Join(staged, "candidate.md"))
 	mustMine(t, err)
-	mustMine(t, os.WriteFile(filepath.Join(staged, "gate-report.json"), []byte(reportWithCandidate(acceptedReport, candidate)), 0600))
+	mustMine(t, os.WriteFile(filepath.Join(staged, "gate-report.json"), []byte(reportWithCandidate(acceptedReport, stagedCandidate)), 0600))
 	cards := make(chan ApprovalCard, 1)
 	engine.SetApprovalSender(func(card ApprovalCard) error { cards <- card; return nil })
 	engine.maybeEvolve()
