@@ -176,11 +176,12 @@ func TestEvolutionGateCLI(t *testing.T) {
 			if err != nil || len(events) != 2 {
 				t.Fatalf("events: %v %v", events, err)
 			}
+			wantPayload := evidence.SanitizeEvent(evidence.Event{Payload: want}).Payload
 			for _, event := range events {
 				if event.Type != "gate_result" || event.Status != tc.decision {
 					t.Errorf("event: %+v", event)
 				}
-				for key, value := range want {
+				for key, value := range wantPayload {
 					if !reflect.DeepEqual(event.Payload[key], value) {
 						t.Errorf("event %s: %v want %v", key, event.Payload[key], value)
 					}
