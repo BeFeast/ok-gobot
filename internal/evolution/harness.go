@@ -9,7 +9,6 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"time"
 
 	"ok-gobot/internal/bootstrap"
 	"ok-gobot/internal/evidence"
@@ -187,9 +186,6 @@ func (e *Engine) applyApproved(id int64, c *CandidateMutation, score float64) er
 	if err != nil {
 		return err
 	}
-	if err = e.store.DecideProposal(id, "approve", time.Now()); err != nil {
-		return err
-	}
 	if err = os.MkdirAll(e.cfg.EvolutionDir, 0700); err != nil {
 		return err
 	}
@@ -221,7 +217,7 @@ func (e *Engine) applyApproved(id int64, c *CandidateMutation, score float64) er
 		return err
 	}
 	for name, data := range map[string][]byte{harness: old, "audit.json": audit, "manifest.json": raw} {
-		if err = os.WriteFile(filepath.Join(dir, name), data, 0600); err != nil {
+		if err = e.writeSnapshotFile(filepath.Join(dir, name), data, 0600); err != nil {
 			return fmt.Errorf("incomplete snapshot %s: %w", dir, err)
 		}
 	}

@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"ok-gobot/internal/bootstrap"
@@ -87,6 +88,39 @@ func TestHarnessApplyRollback(t *testing.T) {
 	events, err := s.ListEvidenceEvents("evolution", 20)
 	if err != nil || len(events) != 6 || events[0].Payload["decision"] != "approve" || events[1].Type != evidence.EventEvolutionApply || events[3].Type != "apply" || events[4].Type != "rollback" || events[5].Type != "rollback" {
 		t.Fatalf("%+v %v", events, err)
+	}
+}
+
+func TestHarnessApprovalRetriesAfterSnapshotWriteFailure(t *testing.T) {
+	e, s := testEngine(t)
+	live := filepath.Join(e.cfg.SoulPath, harness)
+	base := bootstrap.DefaultHarness()
+	mustMine(t, os.WriteFile(live, []byte(base), 0600))
+	id := requestHarness(t, e, "next")
+
+	e.writeSnapshotFile = func(path string, data []byte, mode os.FileMode) error {
+		if filepath.Base(path) == "manifest.json" {
+			return &os.PathError{Op: "write", Path: path, Err: syscall.ENOSPC}
+		}
+		return os.WriteFile(path, data, mode)
+	}
+	if err := e.ResolveApproval(id, true); !errors.Is(err, syscall.ENOSPC) || !strings.Contains(err.Error(), "incomplete snapshot") {
+		t.Fatalf("expected snapshot write failure, got %v", err)
+	}
+	pending, err := s.PendingProposal()
+	if err != nil || pending == nil || pending.ID != id {
+		t.Fatalf("pending proposal: %+v %v", pending, err)
+	}
+	checkFile(t, live, base)
+	if version, err := s.GetLatestEvolutionVersion(); err != nil || version != nil {
+		t.Fatalf("version after snapshot failure: %+v %v", version, err)
+	}
+
+	e.writeSnapshotFile = os.WriteFile
+	mustMine(t, e.ResolveApproval(id, true))
+	checkFile(t, live, base+"next")
+	if pending, err := s.PendingProposal(); err != nil || pending != nil {
+		t.Fatalf("pending proposal after retry: %+v %v", pending, err)
 	}
 }
 
@@ -201,6 +235,9 @@ func TestHarnessStopDuringApproval(t *testing.T) {
 	}
 	if v, err := s.GetLatestEvolutionVersion(); err != nil || v != nil {
 		t.Fatalf("version: %+v %v", v, err)
+	}
+	if pending, err := s.PendingProposal(); err != nil || pending == nil || pending.ID != id {
+		t.Fatalf("pending proposal after late stop: %+v %v", pending, err)
 	}
 }
 

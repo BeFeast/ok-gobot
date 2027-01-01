@@ -226,17 +226,22 @@ func (s *Store) CommitEvolution(change EvolutionChange, publish func(EvolutionFl
 	if current != active {
 		return errors.New("active evolution version changed")
 	}
-	event := evidence.Event{SessionKey: "evolution", CreatedAt: time.Now().UTC().Format(time.RFC3339Nano), Payload: map[string]any{"version": v.Version, "previous": active}}
+	now := time.Now()
+	event := evidence.Event{SessionKey: "evolution", CreatedAt: now.UTC().Format(time.RFC3339Nano), Payload: map[string]any{"version": v.Version, "previous": active}}
 	if proposalID != 0 {
+		if err = decideProposal(tx, proposalID, "approve", now); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("proposal not pending: %w", err)
+			}
+			return fmt.Errorf("record approval: %w", err)
+		}
 		event.Type = evidence.EventEvolutionApply
 		event.Payload["proposal_id"] = proposalID
 		_, err = tx.Exec(`INSERT INTO evolution_versions(version,config_hash,benchmark_score,notes) VALUES(?,?,?,?)`, v.Version, v.ConfigHash, v.BenchmarkScore, v.Notes)
 		if err != nil {
 			return err
 		}
-		var id int64
-		err = tx.QueryRow(`INSERT INTO evolution_snapshots(version,proposal_id,manifest_hash)
-			SELECT ?,id,? FROM proposal_decision WHERE id=? AND decision='approve' AND status='approved' RETURNING proposal_id`, v.Version, change.ManifestHash, proposalID).Scan(&id)
+		_, err = tx.Exec(`INSERT INTO evolution_snapshots(version,proposal_id,manifest_hash) VALUES(?,?,?)`, v.Version, proposalID, change.ManifestHash)
 		if err != nil {
 			return fmt.Errorf("record approved snapshot: %w", err)
 		}
