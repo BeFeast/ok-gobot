@@ -57,12 +57,13 @@ type Config struct {
 
 // Engine drives the self-evolution loop.
 type Engine struct {
-	mu           sync.Mutex
-	cfg          Config
-	store        MetricsStore
-	cycle        sync.Mutex
-	notify       func(ApprovalCard) error
-	miningClient MiningClient
+	mu                sync.Mutex
+	cfg               Config
+	store             MetricsStore
+	cycle             sync.Mutex
+	notify            func(ApprovalCard) error
+	miningClient      MiningClient
+	writeSnapshotFile func(string, []byte, os.FileMode) error
 
 	// productionFailures tracks post-promotion failures for the current version.
 	productionFailures int
@@ -83,7 +84,7 @@ func New(cfg Config, store MetricsStore) *Engine {
 	if cfg.ApprovalTimeoutHours <= 0 {
 		cfg.ApprovalTimeoutHours = 24
 	}
-	e := &Engine{cfg: cfg, store: store}
+	e := &Engine{cfg: cfg, store: store, writeSnapshotFile: os.WriteFile}
 	if store != nil {
 		if v, err := store.GetLatestEvolutionVersion(); err == nil && v != nil {
 			e.currentVersion = v.Version

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -88,26 +87,19 @@ func TestHarnessApplyRollback(t *testing.T) {
 }
 
 func TestHarnessApprovalRetriesAfterSnapshotWriteFailure(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("uses Linux pathname length limits")
-	}
 	e, s := testEngine(t)
 	live := filepath.Join(e.cfg.SoulPath, harness)
 	base := bootstrap.DefaultHarness()
 	mustMine(t, os.WriteFile(live, []byte(base), 0600))
 	id := requestHarness(t, e, "next")
 
-	// The version directory fits in PATH_MAX, but opening any snapshot file
-	// inside it fails. This works even when the test runs as root.
-	dir := e.cfg.EvolutionDir
-	longDir := t.TempDir()
-	const maxSnapshotRoot = 4093
-	for maxSnapshotRoot-len(longDir) > 202 {
-		longDir = filepath.Join(longDir, strings.Repeat("d", 200))
+	e.writeSnapshotFile = func(path string, data []byte, mode os.FileMode) error {
+		if filepath.Base(path) == "manifest.json" {
+			return &os.PathError{Op: "write", Path: path, Err: syscall.ENOSPC}
+		}
+		return os.WriteFile(path, data, mode)
 	}
-	longDir = filepath.Join(longDir, strings.Repeat("d", maxSnapshotRoot-len(longDir)-1))
-	e.cfg.EvolutionDir = longDir
-	if err := e.ResolveApproval(id, true); !errors.Is(err, syscall.ENAMETOOLONG) || !strings.Contains(err.Error(), "incomplete snapshot") {
+	if err := e.ResolveApproval(id, true); !errors.Is(err, syscall.ENOSPC) || !strings.Contains(err.Error(), "incomplete snapshot") {
 		t.Fatalf("expected snapshot write failure, got %v", err)
 	}
 	pending, err := s.PendingProposal()
@@ -119,7 +111,7 @@ func TestHarnessApprovalRetriesAfterSnapshotWriteFailure(t *testing.T) {
 		t.Fatalf("version after snapshot failure: %+v %v", version, err)
 	}
 
-	e.cfg.EvolutionDir = dir
+	e.writeSnapshotFile = os.WriteFile
 	mustMine(t, e.ResolveApproval(id, true))
 	checkFile(t, live, base+"next")
 	if pending, err := s.PendingProposal(); err != nil || pending != nil {
