@@ -82,6 +82,8 @@ type Request struct {
 	Status    string
 	PagedAt   time.Time
 	Attempts  int
+	// nil means the request predates admission tracking.
+	incidentAdmission *bool
 }
 
 // Open reports whether the request still waits for an answer.
@@ -145,7 +147,8 @@ func NewStore(db *sql.DB) (*Store, error) {
 			status TEXT NOT NULL DEFAULT 'waiting',
 			paged_at INTEGER NOT NULL DEFAULT 0,
 			attempts INTEGER NOT NULL DEFAULT 0,
-			updated_at INTEGER NOT NULL DEFAULT 0
+			updated_at INTEGER NOT NULL DEFAULT 0,
+			incident_admission INTEGER
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_t3pager_requests_status ON t3pager_requests(status);`,
 		`CREATE TABLE IF NOT EXISTS t3pager_questions (
@@ -214,6 +217,11 @@ func NewStore(db *sql.DB) (*Store, error) {
 			return nil, err
 		}
 	}
+	// Existing rows have no recorded admission reason.
+	if _, err := db.Exec(`ALTER TABLE t3pager_requests ADD COLUMN incident_admission INTEGER`); err != nil &&
+		!strings.Contains(err.Error(), "duplicate column name: incident_admission") {
+		return nil, err
+	}
 	// A crash between claiming and recording leaves pages in "sending".
 	if _, err := db.Exec(`UPDATE t3pager_pages SET status = ? WHERE status = ?`, PageQueued, PageSending); err != nil {
 		return nil, err
@@ -237,15 +245,15 @@ func fromUnix(v int64) time.Time {
 
 // SeeRequest records a pending request once; it returns the stored row.
 func (s *Store) SeeRequest(r Request, now time.Time) (Request, error) {
-	_, err := s.db.Exec(`INSERT OR IGNORE INTO t3pager_requests(request_id, thread_id, kind, user_only, created_at, status, updated_at)
-		VALUES(?,?,?,?,?,?,?)`, r.RequestID, r.ThreadID, r.Kind, boolInt(r.UserOnly), unix(r.CreatedAt), ReqWaiting, unix(now))
+	_, err := s.db.Exec(`INSERT OR IGNORE INTO t3pager_requests(request_id, thread_id, kind, user_only, created_at, status, updated_at, incident_admission)
+		VALUES(?,?,?,?,?,?,?,?)`, r.RequestID, r.ThreadID, r.Kind, boolInt(r.UserOnly), unix(r.CreatedAt), ReqWaiting, unix(now), r.incidentAdmission)
 	if err != nil {
 		return Request{}, err
 	}
 	return s.Request(r.RequestID)
 }
 
-const requestCols = `request_id, thread_id, kind, user_only, created_at, status, paged_at, attempts`
+const requestCols = `request_id, thread_id, kind, user_only, created_at, status, paged_at, attempts, incident_admission`
 
 // Request loads one request.
 func (s *Store) Request(id string) (Request, error) {
@@ -258,7 +266,7 @@ func scanRequest(row scanner) (Request, error) {
 	var r Request
 	var userOnly int
 	var created, paged int64
-	if err := row.Scan(&r.RequestID, &r.ThreadID, &r.Kind, &userOnly, &created, &r.Status, &paged, &r.Attempts); err != nil {
+	if err := row.Scan(&r.RequestID, &r.ThreadID, &r.Kind, &userOnly, &created, &r.Status, &paged, &r.Attempts, &r.incidentAdmission); err != nil {
 		return Request{}, err
 	}
 	r.UserOnly, r.CreatedAt, r.PagedAt = userOnly == 1, fromUnix(created), fromUnix(paged)

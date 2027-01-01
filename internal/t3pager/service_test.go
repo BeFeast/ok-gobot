@@ -1292,6 +1292,12 @@ func TestExplicitlyWatchedRequestSurvivesRename(t *testing.T) {
 }
 
 func TestIncidentMixedRequestOutlivesWatch(t *testing.T) {
+	t.Run("same service", func(t *testing.T) { testIncidentMixedRequestOutlivesWatch(t, false) })
+	t.Run("after restart", func(t *testing.T) { testIncidentMixedRequestOutlivesWatch(t, true) })
+}
+
+func testIncidentMixedRequestOutlivesWatch(t *testing.T, restart bool) {
+	t.Helper()
 	h := newHarness(t)
 	h.snapshot(thread("worker", "Worker", nil))
 	if _, err := h.svc.Notify(NotifyRequest{ThreadID: "worker", Level: LevelShowstopper, Text: "incident blocker"}); err != nil {
@@ -1307,11 +1313,47 @@ func TestIncidentMixedRequestOutlivesWatch(t *testing.T) {
 	h.t3.details["mixed"] = live(urgent, followup)
 	p := pending("mixed", h.now)
 	p.Paging = PagingPage
-	h.update(thread("worker", "Worker", p))
+	worker := thread("worker", "Worker", p)
+	h.update(worker)
 	before := len(h.tg.sent)
+	if restart {
+		h.now = h.now.Add(time.Second)
+		h.svc = h.newService(t)
+		h.svc.Tick(context.Background()) // Refresh watches before the first shell snapshot.
+		h.snapshot(worker)
+	}
 	h.advance(h.svc.cfg.Delay + time.Second)
 	cards := h.tg.sent[before:]
 	if len(cards) != 1 || !strings.Contains(cards[0].Text, "Q approve?") || strings.Contains(cards[0].Text, "Q followup?") {
 		t.Fatalf("want only the urgent card after watch expiry, got %+v", cards)
+	}
+}
+
+func TestLegacyPermanentWatchRequestSurvivesAdmissionMigration(t *testing.T) {
+	h := newHarness(t)
+	db := h.store.db
+	if _, err := db.Exec(`ALTER TABLE t3pager_requests DROP COLUMN incident_admission`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO t3pager_requests(request_id, thread_id, kind, created_at) VALUES (?, ?, ?, ?)`,
+		"legacy", "assistant", KindUserInput, unix(h.now)); err != nil {
+		t.Fatal(err)
+	}
+
+	for i := 0; i < 2; i++ {
+		store, err := NewStore(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.store = store
+	}
+	followup := question("followup", false, "Later", "Skip")
+	followup.Urgency = UrgencyDeferrable
+	h.t3.details["legacy"] = live(followup)
+	h.svc = h.newService(t)
+	h.snapshot(thread("assistant", "Assistant", pending("legacy", h.now)))
+	h.advance(h.svc.cfg.Delay + time.Second)
+	if len(h.tg.sent) != 1 || !strings.Contains(h.tg.sent[0].Text, "Q followup?") {
+		t.Fatalf("want the deferrable card for a legacy permanent-watch request, got %+v", h.tg.sent)
 	}
 }
