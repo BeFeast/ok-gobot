@@ -30,9 +30,17 @@ func TestIndexerRateLimitPausesAndResumesPendingFiles(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		var requestsMu sync.Mutex
 		var calls []time.Time
 		var inputs []string
+		requestCount := func() int {
+			requestsMu.Lock()
+			defer requestsMu.Unlock()
+			return len(calls)
+		}
 		embedder := indexEmbedderFunc(func(_ context.Context, texts []string) ([][]float32, error) {
+			requestsMu.Lock()
+			defer requestsMu.Unlock()
 			calls = append(calls, time.Now())
 			inputs = append(inputs, texts...)
 			switch len(calls) {
@@ -57,8 +65,8 @@ func TestIndexerRateLimitPausesAndResumesPendingFiles(t *testing.T) {
 			errs <- err
 		})
 		synctest.Wait()
-		if len(calls) != 1 {
-			t.Fatalf("requests before cooldown = %d; want 1", len(calls))
+		if got := requestCount(); got != 1 {
+			t.Fatalf("requests before cooldown = %d; want 1", got)
 		}
 		if count := countSourceChunks(t, db, "MEMORY.md"); count != 0 {
 			t.Fatalf("persisted %d chunks while embeddings were rate limited", count)
@@ -76,8 +84,8 @@ func TestIndexerRateLimitPausesAndResumesPendingFiles(t *testing.T) {
 		})
 		time.Sleep(59 * time.Second)
 		synctest.Wait()
-		if len(calls) != 1 {
-			t.Fatalf("requests during cooldown = %d; want 1", len(calls))
+		if got := requestCount(); got != 1 {
+			t.Fatalf("requests during cooldown = %d; want 1", got)
 		}
 		wg.Wait()
 		close(errs)
@@ -86,6 +94,8 @@ func TestIndexerRateLimitPausesAndResumesPendingFiles(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
+		requestsMu.Lock()
+		defer requestsMu.Unlock()
 		if len(calls) != 6 || logs != 4 {
 			t.Fatalf("got %d requests and %d logs; want 6 requests and 4 cooldown logs", len(calls), logs)
 		}
