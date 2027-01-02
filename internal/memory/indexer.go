@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
+	"net"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -21,6 +23,11 @@ const (
 	defaultChunkTokenOverlap  = 64
 	initialIndexCooldown      = time.Minute
 	maxIndexCooldown          = time.Hour
+
+	// pendingHashPrefix marks a chunk whose text is stored but whose vector is
+	// still owed. It never equals a real content hash, so the next indexing
+	// pass embeds the chunk, including after a restart.
+	pendingHashPrefix = "pending:"
 )
 
 var markdownHeaderLineRegexp = regexp.MustCompile(`^(#{1,6})\s+(.+?)\s*$`)
@@ -181,16 +188,16 @@ func (i *Indexer) IndexFile(ctx context.Context, absPath, relativePath string) e
 
 	for ctx.Err() == nil {
 		err := i.indexFile(ctx, absPath, relativePath)
-		apiErr := embeddingRateLimit(err)
-		if apiErr == nil {
+		reason := embeddingPauseReason(err)
+		if reason == "" {
 			return err
 		}
 		i.rateLimitBackoff = min(maxIndexCooldown, max(initialIndexCooldown, 2*i.rateLimitBackoff))
 		delay := i.rateLimitBackoff
-		if apiErr.HasRetryAfter {
+		if apiErr := embeddingRateLimit(err); apiErr != nil && apiErr.HasRetryAfter {
 			delay = min(maxIndexCooldown, max(delay, apiErr.RetryAfter))
 		}
-		i.logf("[memory] embeddings rate limited (HTTP 429); indexing paused for %s", delay)
+		i.logf("[memory] embeddings %s; indexing paused for %s", reason, delay)
 		if err := sleepContext(ctx, delay); err != nil {
 			return err
 		}
@@ -199,55 +206,136 @@ func (i *Indexer) IndexFile(ctx context.Context, absPath, relativePath string) e
 	return ctx.Err()
 }
 
-func (i *Indexer) indexFile(ctx context.Context, absPath, relativePath string) error {
+// embeddingPauseReason describes errors that affect every file alike, so the
+// same request is worth repeating after a cooldown. It returns "" for errors
+// that may be specific to one file: retrying those would block all others.
+func embeddingPauseReason(err error) string {
+	if apiErr := embeddingRateLimit(err); apiErr != nil {
+		// The body separates an exhausted quota from short-term throttling.
+		body := []rune(strings.Join(strings.Fields(apiErr.Body), " "))
+		if len(body) == 0 {
+			return "rate limited (HTTP 429)"
+		}
+		return "rate limited (HTTP 429): " + string(body[:min(len(body), 200)])
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && opErr.Op == "dial" {
+		return "provider unreachable"
+	}
+	return ""
+}
+
+// StoreText makes a file's current text searchable without calling the
+// embedding provider. New and changed chunks are stored without a vector and
+// marked pending; unchanged chunks keep theirs. IndexFile adds the vectors.
+func (i *Indexer) StoreText(ctx context.Context, absPath, relativePath string) error {
+	if i == nil || i.store == nil {
+		return fmt.Errorf("indexer is not fully configured")
+	}
+	if i.embedder == nil {
+		return nil // IndexFile does not wait for a provider.
+	}
+	plan, err := i.planFile(ctx, absPath, relativePath)
+	if err != nil || plan == nil {
+		return err
+	}
+	unsaved := make([]int, 0, len(plan.changed))
+	for _, idx := range plan.changed {
+		chunk := &plan.chunks[idx]
+		chunk.ContentHash = pendingHashPrefix + chunk.ContentHash
+		if plan.stored[chunkKey{headerPath: chunk.HeaderPath, ordinal: chunk.ChunkOrdinal}] != chunk.ContentHash {
+			unsaved = append(unsaved, idx)
+		}
+	}
+	return i.persistChunks(ctx, plan.sourceFile, plan.chunks, unsaved, plan.stale)
+}
+
+// StoreSourcesText runs StoreText for every source. One unreadable file does
+// not keep the others out of text search.
+func (i *Indexer) StoreSourcesText(ctx context.Context, sources []ManagedSource) error {
+	var errs []error
+	for _, source := range sources {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := i.StoreText(ctx, source.Path, source.RelativePath); err != nil {
+			errs = append(errs, fmt.Errorf("store text of %s: %w", source.RelativePath, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// filePlan is the difference between a file on disk and its stored chunks.
+type filePlan struct {
+	sourceFile string
+	chunks     []indexedChunkRecord
+	changed    []int               // indexes into chunks without a current vector
+	stored     map[chunkKey]string // hashes of all stored chunks
+	stale      map[chunkKey]string // stored chunks that left the file
+}
+
+// planFile returns nil when the file is gone or empty and its chunks were deleted.
+func (i *Indexer) planFile(ctx context.Context, absPath, relativePath string) (*filePlan, error) {
 	sourceFile := normalizeSourceFile(i.rootPath, absPath, relativePath)
 	if sourceFile == "" {
-		return fmt.Errorf("source file is empty")
+		return nil, fmt.Errorf("source file is empty")
 	}
 
 	contentBytes, err := os.ReadFile(absPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return i.deleteBySourceFile(ctx, sourceFile)
+			return nil, i.deleteBySourceFile(ctx, sourceFile)
 		}
-		return fmt.Errorf("read changed file %s: %w", absPath, err)
+		return nil, fmt.Errorf("read changed file %s: %w", absPath, err)
 	}
 
 	chunks := i.chunkFile(sourceFile, string(contentBytes))
 	if len(chunks) == 0 {
-		return i.deleteBySourceFile(ctx, sourceFile)
+		return nil, i.deleteBySourceFile(ctx, sourceFile)
 	}
 
-	existingHashes, err := i.loadChunkHashes(ctx, sourceFile)
+	stored, err := i.loadChunkHashes(ctx, sourceFile)
 	if err != nil {
+		return nil, err
+	}
+
+	plan := &filePlan{
+		sourceFile: sourceFile,
+		chunks:     chunks,
+		changed:    make([]int, 0, len(chunks)),
+		stored:     stored,
+		stale:      maps.Clone(stored),
+	}
+	for idx := range chunks {
+		key := chunkKey{headerPath: chunks[idx].HeaderPath, ordinal: chunks[idx].ChunkOrdinal}
+		if hash, exists := stored[key]; !exists || hash != chunks[idx].ContentHash {
+			plan.changed = append(plan.changed, idx)
+		}
+		delete(plan.stale, key)
+	}
+	return plan, nil
+}
+
+func (i *Indexer) indexFile(ctx context.Context, absPath, relativePath string) error {
+	plan, err := i.planFile(ctx, absPath, relativePath)
+	if err != nil || plan == nil {
 		return err
 	}
 
-	changedIndexes := make([]int, 0, len(chunks))
-	for idx := range chunks {
-		key := chunkKey{headerPath: chunks[idx].HeaderPath, ordinal: chunks[idx].ChunkOrdinal}
-		if hash, exists := existingHashes[key]; exists && hash == chunks[idx].ContentHash {
-			delete(existingHashes, key)
-			continue
-		}
-		changedIndexes = append(changedIndexes, idx)
-		delete(existingHashes, key)
-	}
-
-	if len(changedIndexes) > 0 {
-		embeddings, err := i.embedChangedChunks(ctx, sourceFile, chunks, changedIndexes)
+	if len(plan.changed) > 0 {
+		embeddings, err := i.embedChangedChunks(ctx, plan.sourceFile, plan.chunks, plan.changed)
 		if err != nil {
 			return err
 		}
 		if i.indexGate != nil {
 			i.rateLimitBackoff = 0
 		}
-		for pos, chunkIndex := range changedIndexes {
-			chunks[chunkIndex].Embedding = embeddings[pos]
+		for pos, chunkIndex := range plan.changed {
+			plan.chunks[chunkIndex].Embedding = embeddings[pos]
 		}
 	}
 
-	return i.persistChunks(ctx, sourceFile, chunks, changedIndexes, existingHashes)
+	return i.persistChunks(ctx, plan.sourceFile, plan.chunks, plan.changed, plan.stale)
 }
 
 // embedJob is one file's worth of changed chunks being embedded.
