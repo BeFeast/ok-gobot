@@ -954,6 +954,22 @@ func (a *App) startMemoryIndexer(ctx context.Context, rootPath string, store *me
 // the same logging the synchronous version had. A cancelled context (shutdown)
 // ends the pass quietly.
 func (a *App) runInitialMemoryIndex(ctx context.Context, rootPath string, extras []memory.ExtraPath, indexer *memory.Indexer, reporter *memory.StatusReporter) {
+	// Make every source searchable by text before the first embedding request:
+	// the passes below can wait for the provider for hours.
+	sources, err := memory.ManagedSources(rootPath)
+	if err != nil {
+		log.Printf("⚠️ [memory] list managed sources: %v", err)
+	}
+	for _, extra := range extras {
+		// IndexExtraPaths reports unavailable paths below.
+		if extraSources, err := memory.ExtraPathSources(extra); err == nil {
+			sources = append(sources, extraSources...)
+		}
+	}
+	if err := indexer.StoreSourcesText(ctx, sources); err != nil && ctx.Err() == nil {
+		log.Printf("⚠️ [memory] text index: %v", err)
+	}
+
 	stats, err := memory.IndexManagedSources(ctx, rootPath, indexer)
 	if ctx.Err() != nil {
 		return
@@ -1048,6 +1064,10 @@ func runIndexWatcher(ctx context.Context, watcher *memory.Watcher, watcherError 
 				return
 			}
 			if label, ok := sourceLabel(event.Path); ok {
+				// The worker may be waiting for the provider; text search should not.
+				if err := indexer.StoreText(ctx, event.Path, label); err != nil && ctx.Err() == nil {
+					log.Printf("⚠️ [memory] text index of %s: %v", label, err)
+				}
 				if _, queued := pending[event.Path]; !queued {
 					paths = append(paths, event.Path)
 				}

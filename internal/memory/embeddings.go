@@ -249,9 +249,10 @@ type embeddingResponse struct {
 	} `json:"error"`
 }
 
-// GetEmbedding returns the embedding vector for the given text
+// GetEmbedding returns the embedding vector for a search query. It does not wait
+// out a rate limit: the caller falls back to text search while time remains.
 func (c *EmbeddingClient) GetEmbedding(ctx context.Context, text string) ([]float32, error) {
-	embeddings, err := c.GetEmbeddings(ctx, []string{text})
+	embeddings, err := c.getEmbeddings(ctx, []string{text}, false)
 	if err != nil {
 		return nil, err
 	}
