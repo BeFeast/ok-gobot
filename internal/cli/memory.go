@@ -129,7 +129,7 @@ func newMemoryIndexCommand(cfg *config.Config) *cobra.Command {
 
 			scope := memoryIndexScope{Managed: !extra || all, Extra: extra || all}
 			stats, extraStats, extraErrs, err := runMemoryIndex(cmd.Context(), cfg, memStore, embedder, force, scope)
-			if err != nil {
+			if err != nil && !errors.Is(err, memory.ErrEmbeddingsPending) {
 				return err
 			}
 			for _, e := range extraErrs {
@@ -143,7 +143,7 @@ func newMemoryIndexCommand(cfg *config.Config) *cobra.Command {
 			if scope.Extra {
 				fmt.Fprintf(out, "Indexed %d extra source file(s)\n", extraStats.FilesIndexed)
 			}
-			return nil
+			return err // nil, or the managed files that still lack embeddings
 		},
 	}
 	cmd.Flags().BoolVar(&force, "force", false, "clear the existing chunks of the selected scope before indexing")
@@ -665,12 +665,13 @@ func runMemoryIndex(ctx context.Context, cfg *config.Config, memStore *memory.Me
 	indexer := memory.NewIndexer(cfg.GetSoulPath(), memStore, embedder)
 	if scope.Managed {
 		managed, err = memory.IndexManagedSources(ctx, cfg.GetSoulPath(), indexer)
-		if err != nil {
+		if err != nil && !errors.Is(err, memory.ErrEmbeddingsPending) {
 			return managed, extra, nil, err
 		}
 	}
+	pendingErr := err // does not stop the extra paths
 	if !scope.Extra {
-		return managed, extra, nil, nil
+		return managed, extra, nil, pendingErr
 	}
 
 	extras, err := app.ExtraPathsFromConfig(cfg)
@@ -678,10 +679,10 @@ func runMemoryIndex(ctx context.Context, cfg *config.Config, memStore *memory.Me
 		return managed, extra, nil, err
 	}
 	if len(extras) == 0 {
-		return managed, extra, nil, nil
+		return managed, extra, nil, pendingErr
 	}
 	extra, extraErrs = memory.IndexExtraPaths(ctx, extras, indexer)
-	return managed, extra, extraErrs, nil
+	return managed, extra, extraErrs, pendingErr
 }
 
 type memoryStatusWriter interface {

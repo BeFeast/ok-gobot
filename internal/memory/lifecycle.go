@@ -3,6 +3,7 @@ package memory
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -180,13 +181,20 @@ func IndexManagedSources(ctx context.Context, rootPath string, indexer *Indexer)
 	}
 
 	stats := IndexRunStats{}
+	var pending []error
 	for _, source := range sources {
-		if err := indexer.IndexFile(ctx, source.Path, source.RelativePath); err != nil {
+		err := indexer.IndexFile(ctx, source.Path, source.RelativePath)
+		if errors.Is(err, ErrEmbeddingsPending) {
+			// Concerns this file only: finish the others, then report it.
+			pending = append(pending, fmt.Errorf("index %s: %w", source.RelativePath, err))
+			continue
+		}
+		if err != nil {
 			return stats, err
 		}
 		stats.FilesIndexed++
 	}
-	return stats, nil
+	return stats, errors.Join(pending...)
 }
 
 // ClearManagedSources removes built-in workspace memory chunks from the index.
