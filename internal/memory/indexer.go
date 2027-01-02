@@ -110,6 +110,20 @@ func WithIndexerRateLimitRetry() IndexerOption {
 	}
 }
 
+// EmbeddingsPause describes a cooldown during which no embeddings are added.
+type EmbeddingsPause struct {
+	Reason  string    `json:"reason"`
+	RetryAt time.Time `json:"retry_at"`
+}
+
+// WithIndexerPauseObserver reports every cooldown of background indexing, and
+// nil once a file got past it.
+func WithIndexerPauseObserver(observe func(*EmbeddingsPause)) IndexerOption {
+	return func(i *Indexer) {
+		i.onPause = observe
+	}
+}
+
 // Indexer consumes file-change events and keeps memory_chunks synchronized.
 // The embedder is optional; when absent, chunks are still indexed for lexical search.
 type Indexer struct {
@@ -124,6 +138,7 @@ type Indexer struct {
 	indexGate    chan struct{}
 	// Protected by indexGate; reset when all changed chunks in a file are embedded.
 	rateLimitBackoff time.Duration
+	onPause          func(*EmbeddingsPause)
 }
 
 func (i *Indexer) logf(format string, args ...any) {
@@ -203,8 +218,9 @@ func (i *Indexer) IndexFile(ctx context.Context, absPath, relativePath string) e
 
 	for ctx.Err() == nil {
 		err := i.indexUntilCurrent(ctx, absPath, relativePath)
-		reason := embeddingPauseReason(err)
+		reason, detail := embeddingPauseReason(err)
 		if reason == "" {
+			i.reportPause(nil)
 			return err
 		}
 		i.rateLimitBackoff = min(maxIndexCooldown, max(initialIndexCooldown, 2*i.rateLimitBackoff))
@@ -212,13 +228,20 @@ func (i *Indexer) IndexFile(ctx context.Context, absPath, relativePath string) e
 		if apiErr := embeddingRateLimit(err); apiErr != nil && apiErr.HasRetryAfter {
 			delay = min(maxIndexCooldown, max(delay, apiErr.RetryAfter))
 		}
-		i.logf("[memory] embeddings %s; indexing paused for %s", reason, delay)
+		i.reportPause(&EmbeddingsPause{Reason: reason, RetryAt: time.Now().Add(delay)})
+		i.logf("[memory] embeddings %s%s; indexing paused for %s", reason, detail, delay)
 		if err := sleepContext(ctx, delay); err != nil {
 			return err
 		}
 		// Read the file again: it may have changed or been deleted during cooldown.
 	}
 	return ctx.Err()
+}
+
+func (i *Indexer) reportPause(pause *EmbeddingsPause) {
+	if i.onPause != nil {
+		i.onPause(pause)
+	}
 }
 
 // indexUntilCurrent follows a file that changes during the embedding request.
@@ -234,20 +257,21 @@ func (i *Indexer) indexUntilCurrent(ctx context.Context, absPath, relativePath s
 // embeddingPauseReason describes errors that affect every file alike, so the
 // same request is worth repeating after a cooldown. It returns "" for errors
 // that may be specific to one file: retrying those would block all others.
-func embeddingPauseReason(err error) string {
+// detail quotes the provider and is meant for the log only.
+func embeddingPauseReason(err error) (reason, detail string) {
 	if apiErr := embeddingRateLimit(err); apiErr != nil {
 		// The body separates an exhausted quota from short-term throttling.
 		body := []rune(strings.Join(strings.Fields(apiErr.Body), " "))
 		if len(body) == 0 {
-			return "rate limited (HTTP 429)"
+			return "rate limited (HTTP 429)", ""
 		}
-		return "rate limited (HTTP 429): " + string(body[:min(len(body), 200)])
+		return "rate limited (HTTP 429)", ": " + string(body[:min(len(body), 200)])
 	}
 	var opErr *net.OpError
 	if errors.As(err, &opErr) && opErr.Op == "dial" {
-		return "provider unreachable"
+		return "provider unreachable", ""
 	}
-	return ""
+	return "", ""
 }
 
 // StoreText makes a file's current text searchable without calling the

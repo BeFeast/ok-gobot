@@ -78,6 +78,17 @@ func (r *StatusReporter) SetLastError(message string, err error) {
 	r.opts.LastError = text
 }
 
+// SetEmbeddingsPause records a cooldown of background indexing; nil ends it.
+// It is separate from the last error, which has its own owners.
+func (r *StatusReporter) SetEmbeddingsPause(pause *EmbeddingsPause) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.opts.EmbeddingsPause = pause
+}
+
 // ClearLastError clears any previously recorded runtime error.
 func (r *StatusReporter) ClearLastError() {
 	if r == nil {
