@@ -361,7 +361,7 @@ func newFilePlan(sourceFile string, chunks []indexedChunkRecord, stored map[chun
 
 func (i *Indexer) indexFile(ctx context.Context, absPath, relativePath string) error {
 	plan, err := i.planFile(ctx, absPath, relativePath)
-	if err != nil {
+	if err != nil || len(plan.changed)+len(plan.stale) == 0 {
 		return err
 	}
 
