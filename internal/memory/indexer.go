@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 )
@@ -109,6 +110,10 @@ type Indexer struct {
 	indexGate    chan struct{}
 	// Protected by indexGate; reset when all changed chunks in a file are embedded.
 	rateLimitBackoff time.Duration
+	// fileMu covers reading a file and applying it to the index, never a
+	// provider request. The last holder read the newest text, so an older
+	// snapshot cannot overwrite it.
+	fileMu sync.Mutex
 }
 
 func (i *Indexer) logf(format string, args ...any) {
@@ -235,6 +240,16 @@ func (i *Indexer) StoreText(ctx context.Context, absPath, relativePath string) e
 	if i.embedder == nil {
 		return nil // IndexFile does not wait for a provider.
 	}
+	return i.saveFile(ctx, absPath, relativePath, nil)
+}
+
+// saveFile brings the index in line with the file as it is now. vectors maps
+// content hashes to embeddings; changed chunks missing from it, such as text
+// written while a request was running, are stored as pending.
+func (i *Indexer) saveFile(ctx context.Context, absPath, relativePath string, vectors map[string][]float32) error {
+	i.fileMu.Lock()
+	defer i.fileMu.Unlock()
+
 	plan, err := i.planFile(ctx, absPath, relativePath)
 	if err != nil || plan == nil {
 		return err
@@ -242,6 +257,11 @@ func (i *Indexer) StoreText(ctx context.Context, absPath, relativePath string) e
 	unsaved := make([]int, 0, len(plan.changed))
 	for _, idx := range plan.changed {
 		chunk := &plan.chunks[idx]
+		if vector, done := vectors[chunk.ContentHash]; done {
+			chunk.Embedding = vector
+			unsaved = append(unsaved, idx)
+			continue
+		}
 		chunk.ContentHash = pendingHashPrefix + chunk.ContentHash
 		if plan.stored[chunkKey{headerPath: chunk.HeaderPath, ordinal: chunk.ChunkOrdinal}] != chunk.ContentHash {
 			unsaved = append(unsaved, idx)
@@ -274,7 +294,8 @@ type filePlan struct {
 	stale      map[chunkKey]string // stored chunks that left the file
 }
 
-// planFile returns nil when the file is gone or empty and its chunks were deleted.
+// planFile returns nil when the file is gone or empty and its chunks were
+// deleted. The caller holds fileMu.
 func (i *Indexer) planFile(ctx context.Context, absPath, relativePath string) (*filePlan, error) {
 	sourceFile := normalizeSourceFile(i.rootPath, absPath, relativePath)
 	if sourceFile == "" {
@@ -317,11 +338,14 @@ func (i *Indexer) planFile(ctx context.Context, absPath, relativePath string) (*
 }
 
 func (i *Indexer) indexFile(ctx context.Context, absPath, relativePath string) error {
+	i.fileMu.Lock()
 	plan, err := i.planFile(ctx, absPath, relativePath)
+	i.fileMu.Unlock()
 	if err != nil || plan == nil {
 		return err
 	}
 
+	vectors := make(map[string][]float32, len(plan.changed))
 	if len(plan.changed) > 0 {
 		embeddings, err := i.embedChangedChunks(ctx, plan.sourceFile, plan.chunks, plan.changed)
 		if err != nil {
@@ -331,11 +355,12 @@ func (i *Indexer) indexFile(ctx context.Context, absPath, relativePath string) e
 			i.rateLimitBackoff = 0
 		}
 		for pos, chunkIndex := range plan.changed {
-			plan.chunks[chunkIndex].Embedding = embeddings[pos]
+			vectors[plan.chunks[chunkIndex].ContentHash] = embeddings[pos]
 		}
 	}
 
-	return i.persistChunks(ctx, plan.sourceFile, plan.chunks, plan.changed, plan.stale)
+	// The file may have changed or disappeared during the request.
+	return i.saveFile(ctx, absPath, relativePath, vectors)
 }
 
 // embedJob is one file's worth of changed chunks being embedded.
@@ -490,6 +515,8 @@ func (i *Indexer) persistChunks(
 				content_hash = excluded.content_hash,
 				embedding = excluded.embedding,
 				indexed_at = CURRENT_TIMESTAMP
+			-- Another process may have added the vector for this same text.
+			WHERE ? || memory_chunks.content_hash <> excluded.content_hash
 		`,
 			sourceFile,
 			chunks[idx].HeaderPath,
@@ -497,6 +524,7 @@ func (i *Indexer) persistChunks(
 			chunks[idx].Content,
 			chunks[idx].ContentHash,
 			embeddingBytes,
+			pendingHashPrefix,
 		)
 		if err != nil {
 			return fmt.Errorf("upsert chunk (%s, %s, %d): %w",
