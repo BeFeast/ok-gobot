@@ -29,7 +29,15 @@ const (
 	// still owed. It never equals a real content hash, so the next indexing
 	// pass embeds the chunk, including after a restart.
 	pendingHashPrefix = "pending:"
+
+	// oneShotIndexPasses bounds how often a pass without a watcher follows a
+	// file that changes while its embeddings are being requested.
+	oneShotIndexPasses = 3
 )
+
+// ErrEmbeddingsPending reports a file that kept changing during a one-shot
+// pass. Its current text is searchable; indexing it again adds the vectors.
+var ErrEmbeddingsPending = errors.New("file changed while it was indexed, embeddings are pending")
 
 var markdownHeaderLineRegexp = regexp.MustCompile(`^(#{1,6})\s+(.+?)\s*$`)
 
@@ -181,7 +189,14 @@ func (i *Indexer) IndexFile(ctx context.Context, absPath, relativePath string) e
 		return fmt.Errorf("indexer is not fully configured")
 	}
 	if i.indexGate == nil {
-		return i.indexFile(ctx, absPath, relativePath)
+		// Nothing will report a later change, so catch up here.
+		var err error
+		for range oneShotIndexPasses {
+			if err = i.indexFile(ctx, absPath, relativePath); !errors.Is(err, ErrEmbeddingsPending) {
+				return err
+			}
+		}
+		return err
 	}
 
 	select {
@@ -193,6 +208,9 @@ func (i *Indexer) IndexFile(ctx context.Context, absPath, relativePath string) e
 
 	for ctx.Err() == nil {
 		err := i.indexFile(ctx, absPath, relativePath)
+		if errors.Is(err, ErrEmbeddingsPending) {
+			return nil // The watcher has queued the change that caused this.
+		}
 		reason := embeddingPauseReason(err)
 		if reason == "" {
 			return err
@@ -240,19 +258,20 @@ func (i *Indexer) StoreText(ctx context.Context, absPath, relativePath string) e
 	if i.embedder == nil {
 		return nil // IndexFile does not wait for a provider.
 	}
-	return i.saveFile(ctx, absPath, relativePath, nil)
+	_, err := i.saveFile(ctx, absPath, relativePath, nil)
+	return err
 }
 
 // saveFile brings the index in line with the file as it is now. vectors maps
 // content hashes to embeddings; changed chunks missing from it, such as text
-// written while a request was running, are stored as pending.
-func (i *Indexer) saveFile(ctx context.Context, absPath, relativePath string, vectors map[string][]float32) error {
+// written while a request was running, are stored as pending and counted.
+func (i *Indexer) saveFile(ctx context.Context, absPath, relativePath string, vectors map[string][]float32) (pending int, err error) {
 	i.fileMu.Lock()
 	defer i.fileMu.Unlock()
 
 	plan, err := i.planFile(ctx, absPath, relativePath)
 	if err != nil || plan == nil {
-		return err
+		return 0, err
 	}
 	unsaved := make([]int, 0, len(plan.changed))
 	for _, idx := range plan.changed {
@@ -262,12 +281,13 @@ func (i *Indexer) saveFile(ctx context.Context, absPath, relativePath string, ve
 			unsaved = append(unsaved, idx)
 			continue
 		}
+		pending++
 		chunk.ContentHash = pendingHashPrefix + chunk.ContentHash
 		if plan.stored[chunkKey{headerPath: chunk.HeaderPath, ordinal: chunk.ChunkOrdinal}] != chunk.ContentHash {
 			unsaved = append(unsaved, idx)
 		}
 	}
-	return i.persistChunks(ctx, plan.sourceFile, plan.chunks, unsaved, plan.stale)
+	return pending, i.persistChunks(ctx, plan.sourceFile, plan.chunks, unsaved, plan.stale)
 }
 
 // StoreSourcesText runs StoreText for every source. One unreadable file does
@@ -360,7 +380,11 @@ func (i *Indexer) indexFile(ctx context.Context, absPath, relativePath string) e
 	}
 
 	// The file may have changed or disappeared during the request.
-	return i.saveFile(ctx, absPath, relativePath, vectors)
+	pending, err := i.saveFile(ctx, absPath, relativePath, vectors)
+	if err == nil && pending > 0 {
+		return ErrEmbeddingsPending
+	}
+	return err
 }
 
 // embedJob is one file's worth of changed chunks being embedded.
