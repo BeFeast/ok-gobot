@@ -425,36 +425,20 @@ func retrievalEvalStaleFreshnessMarkdown() string {
 }
 
 func indexRetrievalEvalContent(ctx context.Context, indexer *Indexer, source, content string) error {
-	chunks := indexer.chunkFile(source, content)
-	if len(chunks) == 0 {
-		return indexer.deleteBySourceFile(ctx, source)
-	}
-
-	existingHashes, err := indexer.loadChunkHashes(ctx, source)
+	stored, err := indexer.loadChunkHashes(ctx, source)
 	if err != nil {
 		return err
 	}
-
-	changedIndexes := make([]int, 0, len(chunks))
-	for idx := range chunks {
-		key := chunkKey{headerPath: chunks[idx].HeaderPath, ordinal: chunks[idx].ChunkOrdinal}
-		if hash, exists := existingHashes[key]; exists && hash == chunks[idx].ContentHash {
-			delete(existingHashes, key)
-			continue
-		}
-		changedIndexes = append(changedIndexes, idx)
-		delete(existingHashes, key)
-	}
-
-	embeddings, err := indexer.embedChangedChunks(ctx, source, chunks, changedIndexes)
+	plan := newFilePlan(source, indexer.chunkFile(source, content), stored)
+	embeddings, err := indexer.embedChangedChunks(ctx, source, plan.chunks, plan.changed)
 	if err != nil {
 		return err
 	}
-	for pos, chunkIndex := range changedIndexes {
-		chunks[chunkIndex].Embedding = embeddings[pos]
+	for pos, chunkIndex := range plan.changed {
+		plan.chunks[chunkIndex].Embedding = embeddings[pos]
 	}
 
-	if err := indexer.persistChunks(ctx, source, chunks, changedIndexes, existingHashes); err != nil {
+	if err := indexer.persistChunks(ctx, plan, plan.changed); err != nil {
 		return fmt.Errorf("index retrieval eval fixture %s: %w", source, err)
 	}
 	return nil

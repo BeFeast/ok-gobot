@@ -13,7 +13,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
-	"sync"
 	"time"
 	"unicode/utf8"
 )
@@ -30,13 +29,16 @@ const (
 	// pass embeds the chunk, including after a restart.
 	pendingHashPrefix = "pending:"
 
-	// oneShotIndexPasses bounds how often a pass without a watcher follows a
-	// file that changes while its embeddings are being requested.
-	oneShotIndexPasses = 3
+	// maxIndexPasses bounds how often IndexFile follows a file that changes
+	// while its embeddings are being requested.
+	maxIndexPasses = 3
+	// maxSavePasses bounds how often a write is repeated because the file or
+	// its rows changed meanwhile.
+	maxSavePasses = 5
 )
 
-// ErrEmbeddingsPending reports a file that kept changing during a one-shot
-// pass. Its current text is searchable; indexing it again adds the vectors.
+// ErrEmbeddingsPending reports a file that kept changing while it was indexed.
+// Its text is searchable; indexing it again adds the missing vectors.
 var ErrEmbeddingsPending = errors.New("file changed while it was indexed, embeddings are pending")
 
 var markdownHeaderLineRegexp = regexp.MustCompile(`^(#{1,6})\s+(.+?)\s*$`)
@@ -57,6 +59,10 @@ type indexedChunkRecord struct {
 	Content      string
 	ContentHash  string
 	Embedding    []float32
+}
+
+func (c *indexedChunkRecord) key() chunkKey {
+	return chunkKey{headerPath: c.HeaderPath, ordinal: c.ChunkOrdinal}
 }
 
 type textSection struct {
@@ -118,10 +124,6 @@ type Indexer struct {
 	indexGate    chan struct{}
 	// Protected by indexGate; reset when all changed chunks in a file are embedded.
 	rateLimitBackoff time.Duration
-	// fileMu covers reading a file and applying it to the index, never a
-	// provider request. The last holder read the newest text, so an older
-	// snapshot cannot overwrite it.
-	fileMu sync.Mutex
 }
 
 func (i *Indexer) logf(format string, args ...any) {
@@ -189,14 +191,7 @@ func (i *Indexer) IndexFile(ctx context.Context, absPath, relativePath string) e
 		return fmt.Errorf("indexer is not fully configured")
 	}
 	if i.indexGate == nil {
-		// Nothing will report a later change, so catch up here.
-		var err error
-		for range oneShotIndexPasses {
-			if err = i.indexFile(ctx, absPath, relativePath); !errors.Is(err, ErrEmbeddingsPending) {
-				return err
-			}
-		}
-		return err
+		return i.indexUntilCurrent(ctx, absPath, relativePath)
 	}
 
 	select {
@@ -207,10 +202,7 @@ func (i *Indexer) IndexFile(ctx context.Context, absPath, relativePath string) e
 	defer func() { <-i.indexGate }()
 
 	for ctx.Err() == nil {
-		err := i.indexFile(ctx, absPath, relativePath)
-		if errors.Is(err, ErrEmbeddingsPending) {
-			return nil // The watcher has queued the change that caused this.
-		}
+		err := i.indexUntilCurrent(ctx, absPath, relativePath)
 		reason := embeddingPauseReason(err)
 		if reason == "" {
 			return err
@@ -227,6 +219,16 @@ func (i *Indexer) IndexFile(ctx context.Context, absPath, relativePath string) e
 		// Read the file again: it may have changed or been deleted during cooldown.
 	}
 	return ctx.Err()
+}
+
+// indexUntilCurrent follows a file that changes during the embedding request.
+func (i *Indexer) indexUntilCurrent(ctx context.Context, absPath, relativePath string) (err error) {
+	for range maxIndexPasses {
+		if err = i.indexFile(ctx, absPath, relativePath); !errors.Is(err, ErrEmbeddingsPending) {
+			return err
+		}
+	}
+	return err
 }
 
 // embeddingPauseReason describes errors that affect every file alike, so the
@@ -265,29 +267,40 @@ func (i *Indexer) StoreText(ctx context.Context, absPath, relativePath string) e
 // saveFile brings the index in line with the file as it is now. vectors maps
 // content hashes to embeddings; changed chunks missing from it, such as text
 // written while a request was running, are stored as pending and counted.
+//
+// Another Indexer, possibly in another process, may work on the same file.
+// Each write applies only to the row state its plan has seen, and saveFile
+// returns only after a fresh look at the file and its rows finds nothing left
+// to write. So whoever writes last has compared the index with the file.
 func (i *Indexer) saveFile(ctx context.Context, absPath, relativePath string, vectors map[string][]float32) (pending int, err error) {
-	i.fileMu.Lock()
-	defer i.fileMu.Unlock()
-
-	plan, err := i.planFile(ctx, absPath, relativePath)
-	if err != nil || plan == nil {
-		return 0, err
-	}
-	unsaved := make([]int, 0, len(plan.changed))
-	for _, idx := range plan.changed {
-		chunk := &plan.chunks[idx]
-		if vector, done := vectors[chunk.ContentHash]; done {
-			chunk.Embedding = vector
-			unsaved = append(unsaved, idx)
-			continue
+	for range maxSavePasses {
+		plan, err := i.planFile(ctx, absPath, relativePath)
+		if err != nil {
+			return 0, err
 		}
-		pending++
-		chunk.ContentHash = pendingHashPrefix + chunk.ContentHash
-		if plan.stored[chunkKey{headerPath: chunk.HeaderPath, ordinal: chunk.ChunkOrdinal}] != chunk.ContentHash {
-			unsaved = append(unsaved, idx)
+		pending = 0
+		unsaved := make([]int, 0, len(plan.changed))
+		for _, idx := range plan.changed {
+			chunk := &plan.chunks[idx]
+			if vector, done := vectors[chunk.ContentHash]; done {
+				chunk.Embedding = vector
+				unsaved = append(unsaved, idx)
+				continue
+			}
+			pending++
+			chunk.ContentHash = pendingHashPrefix + chunk.ContentHash
+			if plan.stored[chunk.key()] != chunk.ContentHash {
+				unsaved = append(unsaved, idx)
+			}
+		}
+		if len(unsaved) == 0 && len(plan.stale) == 0 {
+			return pending, nil
+		}
+		if err := i.persistChunks(ctx, plan, unsaved); err != nil {
+			return 0, err
 		}
 	}
-	return pending, i.persistChunks(ctx, plan.sourceFile, plan.chunks, unsaved, plan.stale)
+	return 0, fmt.Errorf("index of %s kept changing: %w", relativePath, ErrEmbeddingsPending)
 }
 
 // StoreSourcesText runs StoreText for every source. One unreadable file does
@@ -314,54 +327,41 @@ type filePlan struct {
 	stale      map[chunkKey]string // stored chunks that left the file
 }
 
-// planFile returns nil when the file is gone or empty and its chunks were
-// deleted. The caller holds fileMu.
+// planFile compares a file with its rows and writes nothing. A missing or empty
+// file has no chunks, so all its rows are stale. The rows are read first: a row
+// written from a newer version of the file then no longer matches the plan.
 func (i *Indexer) planFile(ctx context.Context, absPath, relativePath string) (*filePlan, error) {
 	sourceFile := normalizeSourceFile(i.rootPath, absPath, relativePath)
 	if sourceFile == "" {
 		return nil, fmt.Errorf("source file is empty")
 	}
-
-	contentBytes, err := os.ReadFile(absPath)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, i.deleteBySourceFile(ctx, sourceFile)
-		}
-		return nil, fmt.Errorf("read changed file %s: %w", absPath, err)
-	}
-
-	chunks := i.chunkFile(sourceFile, string(contentBytes))
-	if len(chunks) == 0 {
-		return nil, i.deleteBySourceFile(ctx, sourceFile)
-	}
-
 	stored, err := i.loadChunkHashes(ctx, sourceFile)
 	if err != nil {
 		return nil, err
 	}
-
-	plan := &filePlan{
-		sourceFile: sourceFile,
-		chunks:     chunks,
-		changed:    make([]int, 0, len(chunks)),
-		stored:     stored,
-		stale:      maps.Clone(stored),
+	contentBytes, err := os.ReadFile(absPath)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("read changed file %s: %w", absPath, err)
 	}
+
+	return newFilePlan(sourceFile, i.chunkFile(sourceFile, string(contentBytes)), stored), nil
+}
+
+func newFilePlan(sourceFile string, chunks []indexedChunkRecord, stored map[chunkKey]string) *filePlan {
+	plan := &filePlan{sourceFile: sourceFile, chunks: chunks, stored: stored, stale: maps.Clone(stored)}
 	for idx := range chunks {
-		key := chunkKey{headerPath: chunks[idx].HeaderPath, ordinal: chunks[idx].ChunkOrdinal}
+		key := chunks[idx].key()
 		if hash, exists := stored[key]; !exists || hash != chunks[idx].ContentHash {
 			plan.changed = append(plan.changed, idx)
 		}
 		delete(plan.stale, key)
 	}
-	return plan, nil
+	return plan
 }
 
 func (i *Indexer) indexFile(ctx context.Context, absPath, relativePath string) error {
-	i.fileMu.Lock()
 	plan, err := i.planFile(ctx, absPath, relativePath)
-	i.fileMu.Unlock()
-	if err != nil || plan == nil {
+	if err != nil {
 		return err
 	}
 
@@ -507,83 +507,56 @@ func (i *Indexer) loadChunkHashes(ctx context.Context, sourceFile string) (map[c
 	return hashes, nil
 }
 
-func (i *Indexer) persistChunks(
-	ctx context.Context,
-	sourceFile string,
-	chunks []indexedChunkRecord,
-	changedIndexes []int,
-	stale map[chunkKey]string,
-) error {
-	if len(changedIndexes) == 0 && len(stale) == 0 {
-		return nil
-	}
+const (
+	insertChunkSQL = `
+		INSERT INTO memory_chunks (
+			content, content_hash, embedding, source_file, header_path, chunk_ordinal, indexed_at
+		) VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+		ON CONFLICT(source_file, header_path, chunk_ordinal) DO NOTHING`
+	updateChunkSQL = `
+		UPDATE memory_chunks
+		SET content = ?, content_hash = ?, embedding = ?, indexed_at = CURRENT_TIMESTAMP
+		WHERE source_file = ? AND header_path = ? AND chunk_ordinal = ? AND content_hash = ?`
+	deleteChunkSQL = `
+		DELETE FROM memory_chunks
+		WHERE source_file = ? AND header_path = ? AND chunk_ordinal = ? AND content_hash = ?`
+)
 
+// persistChunks writes the chunks listed in save and deletes stale rows. A row
+// that no longer is as the plan saw it stays untouched: a changed row is not
+// overwritten, a deleted one is not restored. saveFile then plans again.
+func (i *Indexer) persistChunks(ctx context.Context, plan *filePlan, save []int) error {
 	tx, err := i.store.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin memory index transaction: %w", err)
 	}
 	defer tx.Rollback() //nolint:errcheck
 
-	for _, idx := range changedIndexes {
-		embeddingBytes, err := encodeEmbedding(chunks[idx].Embedding)
+	for _, idx := range save {
+		chunk := &plan.chunks[idx]
+		embedding, err := encodeEmbedding(chunk.Embedding)
 		if err != nil {
 			return fmt.Errorf("encode embedding: %w", err)
 		}
-
-		_, err = tx.ExecContext(ctx, `
-			INSERT INTO memory_chunks (
-				source_file, header_path, chunk_ordinal, content, content_hash, embedding, indexed_at
-			) VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-			ON CONFLICT(source_file, header_path, chunk_ordinal) DO UPDATE SET
-				content = excluded.content,
-				content_hash = excluded.content_hash,
-				embedding = excluded.embedding,
-				indexed_at = CURRENT_TIMESTAMP
-			-- Another process may have added the vector for this same text.
-			WHERE ? || memory_chunks.content_hash <> excluded.content_hash
-		`,
-			sourceFile,
-			chunks[idx].HeaderPath,
-			chunks[idx].ChunkOrdinal,
-			chunks[idx].Content,
-			chunks[idx].ContentHash,
-			embeddingBytes,
-			pendingHashPrefix,
-		)
-		if err != nil {
-			return fmt.Errorf("upsert chunk (%s, %s, %d): %w",
-				sourceFile, chunks[idx].HeaderPath, chunks[idx].ChunkOrdinal, err)
+		query := insertChunkSQL
+		args := []any{chunk.Content, chunk.ContentHash, embedding, plan.sourceFile, chunk.HeaderPath, chunk.ChunkOrdinal}
+		if seen, exists := plan.stored[chunk.key()]; exists {
+			query = updateChunkSQL
+			args = append(args, seen)
+		}
+		if _, err := tx.ExecContext(ctx, query, args...); err != nil {
+			return fmt.Errorf("save chunk (%s, %s, %d): %w", plan.sourceFile, chunk.HeaderPath, chunk.ChunkOrdinal, err)
 		}
 	}
 
-	for key := range stale {
-		if _, err := tx.ExecContext(
-			ctx,
-			`DELETE FROM memory_chunks
-			 WHERE source_file = ? AND header_path = ? AND chunk_ordinal = ?`,
-			sourceFile,
-			key.headerPath,
-			key.ordinal,
-		); err != nil {
-			return fmt.Errorf("delete stale chunk (%s, %s, %d): %w",
-				sourceFile, key.headerPath, key.ordinal, err)
+	for key, seen := range plan.stale {
+		if _, err := tx.ExecContext(ctx, deleteChunkSQL, plan.sourceFile, key.headerPath, key.ordinal, seen); err != nil {
+			return fmt.Errorf("delete stale chunk (%s, %s, %d): %w", plan.sourceFile, key.headerPath, key.ordinal, err)
 		}
 	}
 
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit memory index transaction: %w", err)
-	}
-	return nil
-}
-
-func (i *Indexer) deleteBySourceFile(ctx context.Context, sourceFile string) error {
-	_, err := i.store.db.ExecContext(
-		ctx,
-		`DELETE FROM memory_chunks WHERE source_file = ?`,
-		sourceFile,
-	)
-	if err != nil {
-		return fmt.Errorf("delete chunks for %s: %w", sourceFile, err)
 	}
 	return nil
 }
