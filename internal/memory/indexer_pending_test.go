@@ -105,6 +105,12 @@ func TestStoreTextKeepsNotesSearchableUntilProviderRecovers(t *testing.T) {
 	if err := indexer.StoreSourcesText(t.Context(), sources); err != nil {
 		t.Fatal(err)
 	}
+	if !finds("hedgehog") {
+		t.Fatal("a listing pass must not delete: the file may be on an unmounted disk")
+	}
+	if err := indexer.StoreText(t.Context(), sources[1].Path, sources[1].RelativePath); err != nil {
+		t.Fatal(err)
+	}
 	if finds("hedgehog") {
 		t.Fatal("deleted note is still searchable")
 	}

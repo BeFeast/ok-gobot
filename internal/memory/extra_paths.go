@@ -446,6 +446,11 @@ func IndexExtraPaths(ctx context.Context, extras []ExtraPath, indexer *Indexer) 
 			if err := ctx.Err(); err != nil {
 				return stats, append(errs, err)
 			}
+			// This pass can wait for the provider for days. A file that is gone by
+			// now may be on an unmounted disk; RemoveDeletedSources decides.
+			if _, err := os.Stat(source.Path); isGone(err) {
+				continue
+			}
 			if err := indexer.IndexFile(ctx, source.Path, source.RelativePath); err != nil {
 				errs = append(errs, fmt.Errorf("index %s: %w", source.RelativePath, err))
 				if embeddingRateLimit(err) != nil {

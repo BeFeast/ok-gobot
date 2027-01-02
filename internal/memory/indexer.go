@@ -337,12 +337,16 @@ func (i *Indexer) saveFile(ctx context.Context, absPath, relativePath string, ve
 }
 
 // StoreSourcesText runs StoreText for every source. One unreadable file does
-// not keep the others out of text search.
+// not keep the others out of text search. Files that are gone by now keep their
+// rows, see IndexExtraPaths.
 func (i *Indexer) StoreSourcesText(ctx context.Context, sources []ManagedSource) error {
 	var errs []error
 	for _, source := range sources {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if _, err := os.Stat(source.Path); isGone(err) {
+			continue
 		}
 		if err := i.StoreText(ctx, source.Path, source.RelativePath); err != nil {
 			errs = append(errs, fmt.Errorf("store text of %s: %w", source.RelativePath, err))
@@ -374,7 +378,7 @@ func (i *Indexer) planFile(ctx context.Context, absPath, relativePath string) (*
 		return nil, err
 	}
 	contentBytes, err := os.ReadFile(absPath)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err != nil && !isGone(err) {
 		return nil, fmt.Errorf("read changed file %s: %w", absPath, err)
 	}
 

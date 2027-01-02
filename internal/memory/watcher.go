@@ -1,6 +1,7 @@
 package memory
 
 import (
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -28,15 +29,19 @@ var ignoredMemoryDirectories = map[string]struct{}{
 	"node_modules": {},
 }
 
-// FileChangedEvent is emitted by Watcher when a tracked file changes.
+// FileChangedEvent is emitted by Watcher when a tracked file changes, or with
+// Dir set when a watched directory was renamed, moved or deleted: its files
+// get no events of their own.
 type FileChangedEvent struct {
 	Path         string
 	RelativePath string
 	Op           fsnotify.Op
+	Dir          bool
 }
 
 type pendingFileEvent struct {
 	op    fsnotify.Op
+	dir   bool
 	timer *time.Timer
 }
 
@@ -53,6 +58,7 @@ type Watcher struct {
 	mu       sync.Mutex
 	pending  map[string]*pendingFileEvent
 	watched  map[string]struct{}
+	resync   *time.Timer // used by loop only
 	stopOnce sync.Once
 }
 
@@ -81,9 +87,11 @@ func NewWatcher(rootPath string) (*Watcher, error) {
 		stopCh:   make(chan struct{}),
 		pending:  make(map[string]*pendingFileEvent),
 		watched:  make(map[string]struct{}),
+		resync:   time.NewTimer(0),
 	}
+	w.resync.Stop()
 
-	if err := w.addRecursive(w.rootPath); err != nil {
+	if err := w.addRecursive(w.rootPath, false); err != nil {
 		_ = fsWatcher.Close()
 		return nil, err
 	}
@@ -134,14 +142,13 @@ func (w *Watcher) loop() {
 				return
 			}
 			w.handleEvent(event)
+		case <-w.resync.C:
+			w.repairWatches()
 		case err, ok := <-w.watcher.Errors:
 			if !ok {
 				return
 			}
-			select {
-			case w.errors <- err:
-			default:
-			}
+			w.reportError(err)
 		}
 	}
 }
@@ -150,18 +157,25 @@ func (w *Watcher) handleEvent(event fsnotify.Event) {
 	if event.Op&fsnotify.Create == fsnotify.Create {
 		info, err := os.Stat(event.Name)
 		if err == nil && info.IsDir() && !isIgnoredMemoryPath(w.rootPath, event.Name) {
-			_ = w.addRecursive(event.Name)
+			w.reportError(w.addRecursive(event.Name, true))
 			return
 		}
+	}
+	if event.Op&(fsnotify.Rename|fsnotify.Remove) != 0 && w.forgetDirectory(event.Name) {
+		if event.Op&fsnotify.Rename != 0 {
+			w.resync.Reset(w.debounce)
+		}
+		w.debounceEvent(event.Name, event.Op, true)
+		return
 	}
 
 	if !isTrackedMemoryEvent(w.rootPath, event.Name, event.Op) {
 		return
 	}
-	w.debounceEvent(event.Name, event.Op)
+	w.debounceEvent(event.Name, event.Op, false)
 }
 
-func (w *Watcher) debounceEvent(path string, op fsnotify.Op) {
+func (w *Watcher) debounceEvent(path string, op fsnotify.Op, dir bool) {
 	absPath, err := filepath.Abs(path)
 	if err != nil {
 		return
@@ -173,6 +187,7 @@ func (w *Watcher) debounceEvent(path string, op fsnotify.Op) {
 
 	if pending := w.pending[absPath]; pending != nil {
 		pending.op |= op
+		pending.dir = pending.dir || dir
 		if pending.timer != nil {
 			pending.timer.Reset(w.debounce)
 		}
@@ -180,7 +195,8 @@ func (w *Watcher) debounceEvent(path string, op fsnotify.Op) {
 	}
 
 	pending := &pendingFileEvent{
-		op: op,
+		op:  op,
+		dir: dir,
 	}
 	pending.timer = time.AfterFunc(w.debounce, func() {
 		w.emit(absPath)
@@ -195,7 +211,7 @@ func (w *Watcher) emit(absPath string) {
 		w.mu.Unlock()
 		return
 	}
-	op := pending.op
+	op, dir := pending.op, pending.dir
 	delete(w.pending, absPath)
 	w.mu.Unlock()
 
@@ -212,6 +228,7 @@ func (w *Watcher) emit(absPath string) {
 		Path:         absPath,
 		RelativePath: rel,
 		Op:           op,
+		Dir:          dir,
 	}
 
 	select {
@@ -221,12 +238,47 @@ func (w *Watcher) emit(absPath string) {
 	}
 }
 
-func (w *Watcher) addRecursive(path string) error {
+func (w *Watcher) reportError(err error) {
+	if err == nil {
+		return
+	}
+	select {
+	case w.errors <- err:
+	default:
+	}
+}
+
+// repairWatches runs once renames have settled. When a directory is renamed
+// again before its first event is handled, inotify returns the watch of the old
+// path for the new one, and dropping the former removes both.
+func (w *Watcher) repairWatches() {
+	active := make(map[string]struct{})
+	for _, dir := range w.watcher.WatchList() {
+		active[dir] = struct{}{}
+	}
+	w.mu.Lock()
+	for dir := range w.watched {
+		if _, ok := active[dir]; !ok {
+			delete(w.watched, dir)
+		}
+	}
+	w.mu.Unlock()
+	w.reportError(w.addRecursive(w.rootPath, true))
+}
+
+// addRecursive watches path and every directory below it. With emit set, it
+// reports the files of newly watched directories: they may have changed before
+// the watch was there. Directories that vanish meanwhile are skipped.
+func (w *Watcher) addRecursive(path string, emit bool) error {
+	added := make(map[string]struct{})
 	return filepath.WalkDir(path, func(current string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return nil
 		}
 		if !d.IsDir() {
+			if _, ok := added[filepath.Dir(current)]; ok && emit && isTrackedMemoryEvent(w.rootPath, current, fsnotify.Create) {
+				w.debounceEvent(current, fsnotify.Create, false)
+			}
 			return nil
 		}
 
@@ -234,32 +286,62 @@ func (w *Watcher) addRecursive(path string) error {
 			return filepath.SkipDir
 		}
 
-		return w.addDirectory(current)
+		isNew, err := w.addDirectory(current)
+		if isNew {
+			added[current] = struct{}{}
+		}
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		return err
 	})
 }
 
-func (w *Watcher) addDirectory(path string) error {
+func (w *Watcher) addDirectory(path string) (added bool, err error) {
 	absPath, err := filepath.Abs(path)
 	if err != nil {
-		return err
+		return false, err
 	}
 	absPath = filepath.Clean(absPath)
 
 	w.mu.Lock()
 	if _, exists := w.watched[absPath]; exists {
 		w.mu.Unlock()
-		return nil
+		return false, nil
 	}
 	w.mu.Unlock()
 
 	if err := w.watcher.Add(absPath); err != nil {
-		return fmt.Errorf("watch directory %s: %w", absPath, err)
+		return false, fmt.Errorf("watch directory %s: %w", absPath, err)
 	}
 
 	w.mu.Lock()
 	w.watched[absPath] = struct{}{}
 	w.mu.Unlock()
-	return nil
+	return true, nil
+}
+
+// forgetDirectory drops the watches of path and everything below it, and
+// reports whether there were any. A renamed directory keeps its inotify watches
+// under the old names; they must go before the new path is watched.
+func (w *Watcher) forgetDirectory(path string) bool {
+	path = filepath.Clean(path)
+	if path == w.rootPath {
+		return false
+	}
+	var dropped []string
+	w.mu.Lock()
+	for dir := range w.watched {
+		if dir == path || strings.HasPrefix(dir, path+string(filepath.Separator)) {
+			dropped = append(dropped, dir)
+			delete(w.watched, dir)
+		}
+	}
+	w.mu.Unlock()
+	for _, dir := range dropped {
+		_ = w.watcher.Remove(dir) // already gone when the directory was deleted
+	}
+	return len(dropped) > 0
 }
 
 func isTrackedMemoryEvent(rootPath, path string, op fsnotify.Op) bool {
