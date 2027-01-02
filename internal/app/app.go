@@ -911,7 +911,8 @@ func (a *App) startMemoryIndexer(ctx context.Context, rootPath string, store *me
 		return
 	}
 
-	indexer := memory.NewIndexer(rootPath, store, embedder, memory.WithIndexerRateLimitRetry())
+	indexer := memory.NewIndexer(rootPath, store, embedder, memory.WithIndexerRateLimitRetry(),
+		memory.WithIndexerPauseObserver(reporter.SetEmbeddingsPause))
 
 	extras, extraErr := a.normalizedExtraPaths()
 	if extraErr != nil {

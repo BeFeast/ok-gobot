@@ -342,6 +342,12 @@ QMD models itself and defaults to `search` to avoid triggering model setup.
 Telegram operators can use `/memory_status` for memory health and `/qmd` for the
 QMD used/skipped/unavailable state in a compact format.
 
+When the embedding provider refuses requests (HTTP 429) or cannot be reached,
+`/memory_status` shows `degraded` with the reason and the time of the next try.
+New and changed notes are found by text search meanwhile. Their embeddings are
+added once the provider answers again. `ok-gobot memory status` runs in its own
+process and does not know about a pause in the running bot.
+
 ### Agent Tool Commands
 
 The active agent tools are:

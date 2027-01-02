@@ -42,6 +42,8 @@ type IndexStatus struct {
 	// It is "unavailable" when the binary was built without sqlite_fts5, in
 	// which case every lexical query degrades to a LIKE scan.
 	LexicalIndex string `json:"lexical_index"`
+	// EmbeddingsPause is set while background indexing waits for the provider.
+	EmbeddingsPause *EmbeddingsPause `json:"embeddings_pause,omitempty"`
 }
 
 const (
@@ -60,6 +62,8 @@ type StatusOptions struct {
 	LastError    string
 	ExtraPaths   []string
 	QMDStatus    string
+
+	EmbeddingsPause *EmbeddingsPause
 }
 
 const (
@@ -74,6 +78,8 @@ const (
 
 	MemoryStateDisabled = "disabled"
 	MemoryStateOK       = "ok"
+	// MemoryStateDegraded means text search is current but embeddings are paused.
+	MemoryStateDegraded = "degraded"
 	MemoryStateStale    = "stale"
 	MemoryStateError    = "error"
 )
@@ -257,6 +263,8 @@ func CollectStatus(ctx context.Context, store *MemoryStore, opts StatusOptions) 
 		WatcherState: strings.TrimSpace(opts.WatcherState),
 		LastError:    strings.TrimSpace(opts.LastError),
 		ExtraPaths:   append([]string(nil), opts.ExtraPaths...),
+
+		EmbeddingsPause: opts.EmbeddingsPause,
 	}
 	if status.BackendType == "" {
 		status.BackendType = BackendSQLite
@@ -347,4 +355,7 @@ func finalizeStatus(status *IndexStatus) {
 		return
 	}
 	status.State = MemoryStateOK
+	if status.EmbeddingsPause != nil {
+		status.State = MemoryStateDegraded
+	}
 }

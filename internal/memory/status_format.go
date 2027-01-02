@@ -2,7 +2,9 @@ package memory
 
 import (
 	"fmt"
+	"math"
 	"strings"
+	"time"
 )
 
 // FormatStatusCLI renders memory health for terminal output.
@@ -32,6 +34,7 @@ func FormatStatusCLI(status IndexStatus) string {
 	if status.Stale {
 		sb.WriteString("Stale: true\n")
 	}
+	sb.WriteString(formatEmbeddingsPause(status.EmbeddingsPause))
 	if status.LastError != "" {
 		sb.WriteString(fmt.Sprintf("Last error: %s\n", status.LastError))
 	}
@@ -68,6 +71,7 @@ func FormatStatusTelegram(status IndexStatus) string {
 	if status.Stale {
 		sb.WriteString("Stale: true\n")
 	}
+	sb.WriteString(formatEmbeddingsPause(status.EmbeddingsPause))
 	if status.LastError != "" {
 		sb.WriteString(fmt.Sprintf("Last error: %s\n", status.LastError))
 	}
@@ -75,6 +79,17 @@ func FormatStatusTelegram(status IndexStatus) string {
 		sb.WriteString(fmt.Sprintf("Action: %s\n", status.Action))
 	}
 	return strings.TrimRight(sb.String(), "\n")
+}
+
+func formatEmbeddingsPause(pause *EmbeddingsPause) string {
+	if pause == nil {
+		return ""
+	}
+	next := "retrying now"
+	if wait := time.Until(pause.RetryAt); wait > 0 {
+		next = fmt.Sprintf("next try in %d min", int(math.Ceil(wait.Minutes())))
+	}
+	return fmt.Sprintf("Embeddings: paused, %s, %s. New notes are found by text search.\n", pause.Reason, next)
 }
 
 func valueOr(value, fallback string) string {
