@@ -26,6 +26,22 @@ func ManagedRoot(rootPath string) SourceRoot {
 	return SourceRoot{Path: rootPath}
 }
 
+// base is the directory that has to be available before a missing source can
+// count as deleted. memory/ may be a mount or a symlink of its own.
+func (r SourceRoot) base(source string) string {
+	if r.LabelPrefix == "" && strings.HasPrefix(source, "memory/") {
+		return filepath.Join(r.Path, "memory")
+	}
+	return r.Path
+}
+
+// Unreachable reports whether a source has no file although nothing shows that
+// it was deleted: indexing it now would drop its rows.
+func (r SourceRoot) Unreachable(source ManagedSource) bool {
+	_, err := os.Stat(source.Path)
+	return isGone(err) && (behindBrokenLink(source.Path) || !hasVisibleEntries(r.base(source.RelativePath)))
+}
+
 // Root is the SourceRoot of an extra-path collection.
 func (e ExtraPath) Root() SourceRoot {
 	return SourceRoot{Path: e.Path, LabelPrefix: ExtraSourcePrefix + e.Name + "/"}
@@ -37,14 +53,15 @@ func (e ExtraPath) Root() SourceRoot {
 //
 // Embedding a collection again can take days, so files that may only be out of
 // reach keep their rows: those of an empty or missing root (or memory/
-// directory), as an unmounted one looks, and those behind a broken symlink. An
-// unmounted directory deeper inside a collection is not recognised.
+// directory), as an unmounted one looks, all files of a collection when none is
+// left, and those behind a broken symlink. An unmounted directory deeper inside
+// a collection is not recognised.
 func (i *Indexer) RemoveDeletedSources(ctx context.Context, root SourceRoot) (int, error) {
 	if root.LabelPrefix != "" {
-		return i.removeDeleted(ctx, root, root.LabelPrefix, root.Path)
+		return i.removeDeleted(ctx, root, root.LabelPrefix, true)
 	}
-	notes, err := i.removeDeleted(ctx, root, "memory/", filepath.Join(root.Path, "memory"))
-	main, mainErr := i.removeDeleted(ctx, root, "MEMORY.md", root.Path)
+	notes, err := i.removeDeleted(ctx, root, "memory/", true)
+	main, mainErr := i.removeDeleted(ctx, root, "MEMORY.md", false)
 	return notes + main, errors.Join(err, mainErr)
 }
 
@@ -58,13 +75,13 @@ func (i *Indexer) RemoveDeletedDirectory(ctx context.Context, root SourceRoot, d
 	if root.LabelPrefix == "" && rel != "memory" && !strings.HasPrefix(rel, "memory/") {
 		return 0, nil
 	}
-	return i.removeDeleted(ctx, root, root.LabelPrefix+rel+"/", root.Path)
+	return i.removeDeleted(ctx, root, root.LabelPrefix+rel+"/", false)
 }
 
 // removeDeleted checks the source called name or, when name ends in a slash,
-// everything below it. It removes nothing unless base has visible entries
-// after the files were found missing.
-func (i *Indexer) removeDeleted(ctx context.Context, root SourceRoot, name, base string) (int, error) {
+// everything below it. With keepLast set, it removes nothing when no file is
+// left. The base directory is checked after the files were found missing.
+func (i *Indexer) removeDeleted(ctx context.Context, root SourceRoot, name string, keepLast bool) (int, error) {
 	if i == nil || i.store == nil {
 		return 0, fmt.Errorf("indexer is not fully configured")
 	}
@@ -79,7 +96,7 @@ func (i *Indexer) removeDeleted(ctx context.Context, root SourceRoot, name, base
 			missing = append(missing, ManagedSource{Path: path, RelativePath: source})
 		}
 	}
-	if len(missing) == 0 || !hasVisibleEntries(base) {
+	if len(missing) == 0 || keepLast && len(missing) == len(stored) || !hasVisibleEntries(root.base(name)) {
 		return 0, nil
 	}
 

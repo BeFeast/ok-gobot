@@ -58,7 +58,7 @@ type Watcher struct {
 	mu       sync.Mutex
 	pending  map[string]*pendingFileEvent
 	watched  map[string]struct{}
-	resync   *time.Timer
+	resync   *time.Timer // used by loop only
 	stopOnce sync.Once
 }
 
@@ -87,7 +87,9 @@ func NewWatcher(rootPath string) (*Watcher, error) {
 		stopCh:   make(chan struct{}),
 		pending:  make(map[string]*pendingFileEvent),
 		watched:  make(map[string]struct{}),
+		resync:   time.NewTimer(0),
 	}
+	w.resync.Stop()
 
 	if err := w.addRecursive(w.rootPath, false); err != nil {
 		_ = fsWatcher.Close()
@@ -124,9 +126,6 @@ func (w *Watcher) Stop() {
 			}
 			delete(w.pending, key)
 		}
-		if w.resync != nil {
-			w.resync.Stop()
-		}
 		w.mu.Unlock()
 
 		_ = w.watcher.Close()
@@ -143,6 +142,8 @@ func (w *Watcher) loop() {
 				return
 			}
 			w.handleEvent(event)
+		case <-w.resync.C:
+			w.repairWatches()
 		case err, ok := <-w.watcher.Errors:
 			if !ok {
 				return
@@ -162,7 +163,7 @@ func (w *Watcher) handleEvent(event fsnotify.Event) {
 	}
 	if event.Op&(fsnotify.Rename|fsnotify.Remove) != 0 && w.forgetDirectory(event.Name) {
 		if event.Op&fsnotify.Rename != 0 {
-			w.scheduleResync()
+			w.resync.Reset(w.debounce)
 		}
 		w.debounceEvent(event.Name, event.Op, true)
 		return
@@ -247,36 +248,22 @@ func (w *Watcher) reportError(err error) {
 	}
 }
 
-// scheduleResync repairs the watches once renames have settled. When a
-// directory is renamed again before its first event is handled, inotify returns
-// the watch of the old path for the new one, and dropping the former removes
-// both.
-func (w *Watcher) scheduleResync() {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if w.resync != nil {
-		w.resync.Reset(w.debounce)
-		return
+// repairWatches runs once renames have settled. When a directory is renamed
+// again before its first event is handled, inotify returns the watch of the old
+// path for the new one, and dropping the former removes both.
+func (w *Watcher) repairWatches() {
+	active := make(map[string]struct{})
+	for _, dir := range w.watcher.WatchList() {
+		active[dir] = struct{}{}
 	}
-	w.resync = time.AfterFunc(w.debounce, func() {
-		select {
-		case <-w.stopCh:
-			return
-		default:
+	w.mu.Lock()
+	for dir := range w.watched {
+		if _, ok := active[dir]; !ok {
+			delete(w.watched, dir)
 		}
-		active := make(map[string]struct{})
-		for _, dir := range w.watcher.WatchList() {
-			active[dir] = struct{}{}
-		}
-		w.mu.Lock()
-		for dir := range w.watched {
-			if _, ok := active[dir]; !ok {
-				delete(w.watched, dir)
-			}
-		}
-		w.mu.Unlock()
-		w.reportError(w.addRecursive(w.rootPath, true))
-	})
+	}
+	w.mu.Unlock()
+	w.reportError(w.addRecursive(w.rootPath, true))
 }
 
 // addRecursive watches path and every directory below it. With emit set, it

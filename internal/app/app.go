@@ -1037,6 +1037,9 @@ func runIndexWatcher(ctx context.Context, watcher *memory.Watcher, watcherError 
 	defer close(work)
 	go func() {
 		for source := range work {
+			if root.Unreachable(source) {
+				continue
+			}
 			reindexError := "reindex failed for " + source.RelativePath
 			err := indexer.IndexFile(ctx, source.Path, source.RelativePath)
 			if ctx.Err() != nil {
@@ -1084,7 +1087,7 @@ func runIndexWatcher(ctx context.Context, watcher *memory.Watcher, watcherError 
 				logRemovedSources(ctx, event.Path, removed, err)
 				continue
 			}
-			if label, ok := sourceLabel(event.Path); ok {
+			if label, ok := sourceLabel(event.Path); ok && !root.Unreachable(memory.ManagedSource{Path: event.Path, RelativePath: label}) {
 				// The worker may be waiting for the provider; text search should not.
 				if err := indexer.StoreText(ctx, event.Path, label); err != nil && ctx.Err() == nil {
 					log.Printf("⚠️ [memory] text index of %s: %v", label, err)

@@ -66,6 +66,15 @@ func TestRemoveDeletedSources(t *testing.T) {
 	remove(extra.Root(), 0)
 	mustWrite(t, filepath.Join(vault, ".hidden"), "")
 	remove(extra.Root(), 0)
+	note := ManagedSource{Path: filepath.Join(vault, "a.md"), RelativePath: "extra:my_vault/a.md"}
+	if !extra.Root().Unreachable(note) {
+		t.Fatal("a note of an empty root counts as deleted")
+	}
+	mustWrite(t, filepath.Join(vault, "NOT_MOUNTED"), "")
+	remove(extra.Root(), 0) // no file of the collection is left
+	if extra.Root().Unreachable(note) {
+		t.Fatal("a missing note of an available root counts as unreachable")
+	}
 	if err := os.RemoveAll(vault); err != nil {
 		t.Fatal(err)
 	}
