@@ -34,7 +34,7 @@ func FormatStatusCLI(status IndexStatus) string {
 	if status.Stale {
 		sb.WriteString("Stale: true\n")
 	}
-	sb.WriteString(formatEmbeddingsPause(status.EmbeddingsPause))
+	sb.WriteString(formatEmbeddingsPause(status))
 	if status.LastError != "" {
 		sb.WriteString(fmt.Sprintf("Last error: %s\n", status.LastError))
 	}
@@ -71,7 +71,7 @@ func FormatStatusTelegram(status IndexStatus) string {
 	if status.Stale {
 		sb.WriteString("Stale: true\n")
 	}
-	sb.WriteString(formatEmbeddingsPause(status.EmbeddingsPause))
+	sb.WriteString(formatEmbeddingsPause(status))
 	if status.LastError != "" {
 		sb.WriteString(fmt.Sprintf("Last error: %s\n", status.LastError))
 	}
@@ -81,7 +81,8 @@ func FormatStatusTelegram(status IndexStatus) string {
 	return strings.TrimRight(sb.String(), "\n")
 }
 
-func formatEmbeddingsPause(pause *EmbeddingsPause) string {
+func formatEmbeddingsPause(status IndexStatus) string {
+	pause := status.EmbeddingsPause
 	if pause == nil {
 		return ""
 	}
@@ -89,7 +90,11 @@ func formatEmbeddingsPause(pause *EmbeddingsPause) string {
 	if wait := time.Until(pause.RetryAt); wait > 0 {
 		next = fmt.Sprintf("next try in %d min", int(math.Ceil(wait.Minutes())))
 	}
-	return fmt.Sprintf("Embeddings: paused, %s, %s. New notes are found by text search.\n", pause.Reason, next)
+	line := fmt.Sprintf("Embeddings: paused, %s, %s.", pause.Reason, next)
+	if status.WatcherState == WatcherStateActive { // otherwise new notes go unnoticed
+		line += " New notes are found by text search."
+	}
+	return line + "\n"
 }
 
 func valueOr(value, fallback string) string {

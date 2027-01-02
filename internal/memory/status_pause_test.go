@@ -66,6 +66,11 @@ func TestStatusShowsEmbeddingsPauseUntilIndexingResumes(t *testing.T) {
 			t.Errorf("error and pause are not both shown:\n%s", out)
 		}
 		reporter.ClearLastError()
+		reporter.SetWatcherState(WatcherStateError)
+		if _, out := format(); !strings.Contains(out, "Embeddings: paused") || strings.Contains(out, "found by text search") {
+			t.Errorf("text search is promised without a working watcher:\n%s", out)
+		}
+		reporter.SetWatcherState(WatcherStateActive)
 
 		time.Sleep(time.Minute)
 		if err := <-done; err != nil {
