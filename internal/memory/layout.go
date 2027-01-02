@@ -25,6 +25,7 @@ type chunkLayout struct {
 	rows           []layoutRow // stored chunks of one header path, by ordinal
 	starts         map[string][]int
 	next           int // rows before it are used up
+	budget         int // row comparisons left, see find
 }
 
 type layoutRow struct {
@@ -37,6 +38,7 @@ const layoutKeyWords = 8
 
 func newChunkLayout(stored []storedChunk, limit, overlap int) *chunkLayout {
 	l := &chunkLayout{limit: limit, overlap: overlap, starts: make(map[string][]int)}
+	l.budget = 10_000 + 20*len(stored)
 	stored = slices.Clone(stored)
 	slices.SortFunc(stored, func(a, b storedChunk) int { return a.key.ordinal - b.key.ordinal })
 	for idx, chunk := range stored {
@@ -54,14 +56,11 @@ func newChunkLayout(stored []storedChunk, limit, overlap int) *chunkLayout {
 // change it returns exactly the stored chunks.
 func (l *chunkLayout) split(text string) []string {
 	words := strings.Fields(text)
-	if len(words) <= l.limit || l.overlap < 1 || l.overlap >= l.limit/2 {
+	if len(words) <= l.limit || l.overlap < layoutKeyWords || l.overlap >= l.limit/2 {
 		pieces := splitChunkText(text, l.limit, l.overlap)
 		for _, piece := range pieces {
-			for idx := l.next; idx < len(l.rows); idx++ {
-				if l.rows[idx].text == piece {
-					l.next = idx + 1
-					break
-				}
+			if l.next < len(l.rows) && l.rows[l.next].text == piece {
+				l.next++
 			}
 		}
 		return pieces
@@ -89,11 +88,19 @@ func (l *chunkLayout) split(text string) []string {
 
 // find returns the first surviving window at or after start, or -1. Away from
 // start it skips short windows, so that repeated small insertions are merged
-// with them instead of leaving a trail of tiny chunks.
+// with them instead of leaving a trail of tiny chunks. Unchanged text takes one
+// comparison per window; the budget stops a rewrite of repetitive text, where
+// every position resembles every row, from taking quadratic time.
 func (l *chunkLayout) find(words []string, start int) (row, at int) {
 	for at = start; at+layoutKeyWords <= len(words); at++ {
 		for _, idx := range l.starts[strings.Join(words[at:at+layoutKeyWords], " ")] {
-			if idx >= l.next && (at == start || len(l.rows[idx].words) >= l.limit/2) && l.fits(words, at, idx) {
+			if idx < l.next || (at > start && len(l.rows[idx].words) < l.limit/2) {
+				continue
+			}
+			if l.budget--; l.budget < 0 {
+				return -1, 0
+			}
+			if l.fits(words, at, idx) {
 				return idx, at
 			}
 		}
@@ -107,7 +114,7 @@ func (l *chunkLayout) find(words []string, start int) (row, at int) {
 // add a chunk each time instead of filling up the last one.
 func (l *chunkLayout) fits(words []string, at, idx int) bool {
 	row := l.rows[idx].words
-	if !hasWordsAt(words, at, row) {
+	if len(row) > l.limit || !hasWordsAt(words, at, row) {
 		return false
 	}
 	end := at + len(row)

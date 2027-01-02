@@ -392,7 +392,7 @@ func (i *Indexer) planFile(ctx context.Context, absPath, relativePath string) (*
 	plan = newFilePlan(sourceFile, i.chunkFileLike(sourceFile, string(contentBytes), rows), stored)
 	plan.known = make(map[string][]byte, len(rows))
 	for _, row := range rows {
-		if !strings.HasPrefix(row.hash, pendingHashPrefix) {
+		if len(row.embedding) > 0 && !strings.HasPrefix(row.hash, pendingHashPrefix) {
 			plan.known[row.hash] = row.embedding
 		}
 	}
@@ -579,9 +579,6 @@ func (i *Indexer) loadChunks(ctx context.Context, sourceFile string) ([]storedCh
 		chunk := storedChunk{}
 		if err := rows.Scan(&chunk.key.headerPath, &chunk.key.ordinal, &chunk.content, &chunk.hash, &chunk.embedding); err != nil {
 			return nil, fmt.Errorf("scan stored chunk of %s: %w", sourceFile, err)
-		}
-		if chunk.embedding == nil {
-			chunk.embedding = []byte{} // text-only on purpose, see embedSpan
 		}
 		out = append(out, chunk)
 	}

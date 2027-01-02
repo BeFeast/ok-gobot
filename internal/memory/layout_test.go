@@ -92,6 +92,31 @@ func TestChunkLayoutSurvivesRandomEdits(t *testing.T) {
 	}
 }
 
+// Several sections can share one heading path and so one sequence of rows.
+func TestChunkLayoutKeepsLongSectionBelowNewShortOne(t *testing.T) {
+	const limit, overlap = 32, 8
+	long := "first line " + strings.Join(numberedWords("word", 2000), " ")
+	stored := append(splitChunkText(long, limit, overlap), "short")
+	edited := "inserted " + long
+	split := func(stored []string) []string {
+		layout := newChunkLayout(storedLayout(stored), limit, overlap)
+		return slices.Concat(layout.split("short"), layout.split(edited), layout.split("short"))
+	}
+	next := split(stored)
+	fresh := 0
+	for _, piece := range next {
+		if !slices.Contains(stored, piece) {
+			fresh++
+		}
+	}
+	if fresh > 2 {
+		t.Errorf("%d new windows after one inserted word and section", fresh)
+	}
+	if !slices.Equal(split(next), next) {
+		t.Error("layout of unchanged text moved")
+	}
+}
+
 func TestIndexerEmbedsOnlyTextNearTheEdit(t *testing.T) {
 	db, store := newBatchingTestStore(t)
 	root := t.TempDir()
