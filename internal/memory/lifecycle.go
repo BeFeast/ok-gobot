@@ -189,6 +189,9 @@ func IndexManagedSources(ctx context.Context, rootPath string, indexer *Indexer)
 	stats := IndexRunStats{}
 	var pending []error
 	for _, source := range sources {
+		if _, err := os.Stat(source.Path); isGone(err) {
+			continue // see IndexExtraPaths
+		}
 		err := indexer.IndexFile(ctx, source.Path, source.RelativePath)
 		if errors.Is(err, ErrEmbeddingsPending) {
 			// Concerns this file only: finish the others, then report it.

@@ -961,7 +961,9 @@ func (a *App) runInitialMemoryIndex(ctx context.Context, rootPath string, extras
 	if err != nil {
 		log.Printf("⚠️ [memory] list managed sources: %v", err)
 	}
+	roots := []memory.SourceRoot{memory.ManagedRoot(rootPath)}
 	for _, extra := range extras {
+		roots = append(roots, extra.Root())
 		// IndexExtraPaths reports unavailable paths below.
 		if extraSources, err := memory.ExtraPathSources(extra); err == nil {
 			sources = append(sources, extraSources...)
@@ -969,6 +971,10 @@ func (a *App) runInitialMemoryIndex(ctx context.Context, rootPath string, extras
 	}
 	if err := indexer.StoreSourcesText(ctx, sources); err != nil && ctx.Err() == nil {
 		log.Printf("⚠️ [memory] text index: %v", err)
+	}
+	for _, root := range roots {
+		removed, err := indexer.RemoveDeletedSources(ctx, root)
+		logRemovedSources(ctx, root.Path, removed, err)
 	}
 
 	stats, err := memory.IndexManagedSources(ctx, rootPath, indexer)
@@ -997,14 +1003,23 @@ func (a *App) runInitialMemoryIndex(ctx context.Context, rootPath string, extras
 	}
 }
 
+func logRemovedSources(ctx context.Context, path string, removed int, err error) {
+	if removed > 0 {
+		log.Printf("🧠 [memory] removed %d deleted source file(s) of %s", removed, path)
+	}
+	if err != nil && ctx.Err() == nil {
+		log.Printf("⚠️ [memory] remove deleted sources of %s: %v", path, err)
+	}
+}
+
 func (a *App) runMemoryWatcher(ctx context.Context, rootPath string, watcher *memory.Watcher, indexer *memory.Indexer, reporter *memory.StatusReporter) {
-	runIndexWatcher(ctx, watcher, "memory watcher error", indexer, reporter, func(path string) (string, bool) {
+	runIndexWatcher(ctx, watcher, "memory watcher error", indexer, reporter, memory.ManagedRoot(rootPath), func(path string) (string, bool) {
 		return memory.ManagedRelativePath(rootPath, path)
 	})
 }
 
 func (a *App) runExtraPathWatcher(ctx context.Context, extra memory.ExtraPath, watcher *memory.Watcher, indexer *memory.Indexer, reporter *memory.StatusReporter) {
-	runIndexWatcher(ctx, watcher, extraWatcherError(extra.Name), indexer, reporter, func(path string) (string, bool) {
+	runIndexWatcher(ctx, watcher, extraWatcherError(extra.Name), indexer, reporter, extra.Root(), func(path string) (string, bool) {
 		rel, ok := memory.ExtraPathRelative(extra, path)
 		if !ok {
 			return "", false
@@ -1016,7 +1031,7 @@ func (a *App) runExtraPathWatcher(ctx context.Context, extra memory.ExtraPath, w
 // Keep draining watcher events during long provider cooldowns. The worker
 // reads files from disk, so a single pending entry per path covers repeated
 // writes, renames and deletions while it is waiting.
-func runIndexWatcher(ctx context.Context, watcher *memory.Watcher, watcherError string, indexer *memory.Indexer, reporter *memory.StatusReporter, sourceLabel func(string) (string, bool)) {
+func runIndexWatcher(ctx context.Context, watcher *memory.Watcher, watcherError string, indexer *memory.Indexer, reporter *memory.StatusReporter, root memory.SourceRoot, sourceLabel func(string) (string, bool)) {
 	defer watcher.Stop()
 	work := make(chan memory.ManagedSource)
 	defer close(work)
@@ -1063,6 +1078,11 @@ func runIndexWatcher(ctx context.Context, watcher *memory.Watcher, watcherError 
 		case event, ok := <-watcher.Events():
 			if !ok {
 				return
+			}
+			if event.Dir {
+				removed, err := indexer.RemoveDeletedDirectory(ctx, root, event.Path)
+				logRemovedSources(ctx, event.Path, removed, err)
+				continue
 			}
 			if label, ok := sourceLabel(event.Path); ok {
 				// The worker may be waiting for the provider; text search should not.

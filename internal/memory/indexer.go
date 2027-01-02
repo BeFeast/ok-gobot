@@ -374,7 +374,7 @@ func (i *Indexer) planFile(ctx context.Context, absPath, relativePath string) (*
 		return nil, err
 	}
 	contentBytes, err := os.ReadFile(absPath)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err != nil && !isGone(err) {
 		return nil, fmt.Errorf("read changed file %s: %w", absPath, err)
 	}
 

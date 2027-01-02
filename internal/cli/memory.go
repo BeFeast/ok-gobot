@@ -663,13 +663,15 @@ func runMemoryIndex(ctx context.Context, cfg *config.Config, memStore *memory.Me
 		}
 	}
 	indexer := memory.NewIndexer(cfg.GetSoulPath(), memStore, embedder)
+	var removeErr error // reported, but does not stop indexing
 	if scope.Managed {
+		_, removeErr = indexer.RemoveDeletedSources(ctx, memory.ManagedRoot(cfg.GetSoulPath()))
 		managed, err = memory.IndexManagedSources(ctx, cfg.GetSoulPath(), indexer)
 		if err != nil && !errors.Is(err, memory.ErrEmbeddingsPending) {
 			return managed, extra, nil, err
 		}
 	}
-	pendingErr := err // does not stop the extra paths
+	pendingErr := errors.Join(removeErr, err) // does not stop the extra paths
 	if !scope.Extra {
 		return managed, extra, nil, pendingErr
 	}
@@ -681,7 +683,14 @@ func runMemoryIndex(ctx context.Context, cfg *config.Config, memStore *memory.Me
 	if len(extras) == 0 {
 		return managed, extra, nil, pendingErr
 	}
+	var removeErrs []error
+	for _, e := range extras {
+		if _, err := indexer.RemoveDeletedSources(ctx, e.Root()); err != nil {
+			removeErrs = append(removeErrs, err)
+		}
+	}
 	extra, extraErrs = memory.IndexExtraPaths(ctx, extras, indexer)
+	extraErrs = append(removeErrs, extraErrs...)
 	return managed, extra, extraErrs, pendingErr
 }
 
