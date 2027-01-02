@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -59,6 +60,9 @@ type indexedChunkRecord struct {
 	Content      string
 	ContentHash  string
 	Embedding    []float32
+	// storedEmbedding is the vector of the same text taken from another row; it
+	// is copied as is and takes the place of Embedding.
+	storedEmbedding []byte
 }
 
 func (c *indexedChunkRecord) key() chunkKey {
@@ -311,6 +315,11 @@ func (i *Indexer) saveFile(ctx context.Context, absPath, relativePath string, ve
 				unsaved = append(unsaved, idx)
 				continue
 			}
+			if stored, done := plan.known[chunk.ContentHash]; done {
+				chunk.storedEmbedding = stored
+				unsaved = append(unsaved, idx)
+				continue
+			}
 			pending++
 			chunk.ContentHash = pendingHashPrefix + chunk.ContentHash
 			if plan.stored[chunk.key()] != chunk.ContentHash {
@@ -349,6 +358,7 @@ type filePlan struct {
 	changed    []int               // indexes into chunks without a current vector
 	stored     map[chunkKey]string // hashes of all stored chunks
 	stale      map[chunkKey]string // stored chunks that left the file
+	known      map[string][]byte   // vectors already stored for this file, by content hash
 }
 
 // planFile compares a file with its rows and writes nothing. A missing or empty
@@ -368,7 +378,25 @@ func (i *Indexer) planFile(ctx context.Context, absPath, relativePath string) (*
 		return nil, fmt.Errorf("read changed file %s: %w", absPath, err)
 	}
 
-	return newFilePlan(sourceFile, i.chunkFile(sourceFile, string(contentBytes)), stored), nil
+	plan := newFilePlan(sourceFile, i.chunkFile(sourceFile, string(contentBytes)), stored)
+	if len(plan.changed) == 0 || len(stored) == 0 {
+		return plan, nil
+	}
+
+	// Something changed: keep the windows and vectors of text that did not.
+	// A vector belongs to its text, so rows written meanwhile do no harm here.
+	rows, err := i.loadChunks(ctx, sourceFile)
+	if err != nil {
+		return nil, err
+	}
+	plan = newFilePlan(sourceFile, i.chunkFileLike(sourceFile, string(contentBytes), rows), stored)
+	plan.known = make(map[string][]byte, len(rows))
+	for _, row := range rows {
+		if !strings.HasPrefix(row.hash, pendingHashPrefix) {
+			plan.known[row.hash] = row.embedding
+		}
+	}
+	return plan, nil
 }
 
 func newFilePlan(sourceFile string, chunks []indexedChunkRecord, stored map[chunkKey]string) *filePlan {
@@ -389,16 +417,20 @@ func (i *Indexer) indexFile(ctx context.Context, absPath, relativePath string) e
 		return err
 	}
 
-	vectors := make(map[string][]float32, len(plan.changed))
-	if len(plan.changed) > 0 {
-		embeddings, err := i.embedChangedChunks(ctx, plan.sourceFile, plan.chunks, plan.changed)
+	missing := slices.DeleteFunc(slices.Clone(plan.changed), func(idx int) bool {
+		_, known := plan.known[plan.chunks[idx].ContentHash]
+		return known
+	})
+	vectors := make(map[string][]float32, len(missing))
+	if len(missing) > 0 {
+		embeddings, err := i.embedChangedChunks(ctx, plan.sourceFile, plan.chunks, missing)
 		if err != nil {
 			return err
 		}
 		if i.indexGate != nil {
 			i.rateLimitBackoff = 0
 		}
-		for pos, chunkIndex := range plan.changed {
+		for pos, chunkIndex := range missing {
 			vectors[plan.chunks[chunkIndex].ContentHash] = embeddings[pos]
 		}
 	}
@@ -531,6 +563,34 @@ func (i *Indexer) loadChunkHashes(ctx context.Context, sourceFile string) (map[c
 	return hashes, nil
 }
 
+// loadChunks reads a file's rows with their text and vectors.
+func (i *Indexer) loadChunks(ctx context.Context, sourceFile string) ([]storedChunk, error) {
+	rows, err := i.store.db.QueryContext(ctx, `
+		SELECT header_path, chunk_ordinal, content, content_hash, embedding
+		FROM memory_chunks
+		WHERE source_file = ?`, sourceFile)
+	if err != nil {
+		return nil, fmt.Errorf("query stored chunks of %s: %w", sourceFile, err)
+	}
+	defer rows.Close()
+
+	var out []storedChunk
+	for rows.Next() {
+		chunk := storedChunk{}
+		if err := rows.Scan(&chunk.key.headerPath, &chunk.key.ordinal, &chunk.content, &chunk.hash, &chunk.embedding); err != nil {
+			return nil, fmt.Errorf("scan stored chunk of %s: %w", sourceFile, err)
+		}
+		if chunk.embedding == nil {
+			chunk.embedding = []byte{} // text-only on purpose, see embedSpan
+		}
+		out = append(out, chunk)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate stored chunks of %s: %w", sourceFile, err)
+	}
+	return out, nil
+}
+
 const (
 	insertChunkSQL = `
 		INSERT INTO memory_chunks (
@@ -558,9 +618,11 @@ func (i *Indexer) persistChunks(ctx context.Context, plan *filePlan, save []int)
 
 	for _, idx := range save {
 		chunk := &plan.chunks[idx]
-		embedding, err := encodeEmbedding(chunk.Embedding)
-		if err != nil {
-			return fmt.Errorf("encode embedding: %w", err)
+		embedding := chunk.storedEmbedding
+		if embedding == nil {
+			if embedding, err = encodeEmbedding(chunk.Embedding); err != nil {
+				return fmt.Errorf("encode embedding: %w", err)
+			}
 		}
 		query := insertChunkSQL
 		args := []any{chunk.Content, chunk.ContentHash, embedding, plan.sourceFile, chunk.HeaderPath, chunk.ChunkOrdinal}
@@ -586,6 +648,21 @@ func (i *Indexer) persistChunks(ctx context.Context, plan *filePlan, save []int)
 }
 
 func (i *Indexer) chunkFile(sourceFile, content string) []indexedChunkRecord {
+	return i.chunkFileLike(sourceFile, content, nil)
+}
+
+// chunkFileLike cuts a file like chunkFile, but keeps the bounds of stored
+// chunks whose text is still there.
+func (i *Indexer) chunkFileLike(sourceFile, content string, stored []storedChunk) []indexedChunkRecord {
+	byHeader := make(map[string][]storedChunk)
+	for _, chunk := range stored {
+		byHeader[chunk.key.headerPath] = append(byHeader[chunk.key.headerPath], chunk)
+	}
+	layouts := make(map[string]*chunkLayout, len(byHeader))
+	for header, chunks := range byHeader {
+		layouts[header] = newChunkLayout(chunks, i.chunkTokens, i.chunkOverlap)
+	}
+
 	sections := splitIntoSections(sourceFile, content)
 	if len(sections) == 0 {
 		return nil
@@ -594,16 +671,20 @@ func (i *Indexer) chunkFile(sourceFile, content string) []indexedChunkRecord {
 	ordinals := make(map[string]int)
 	out := make([]indexedChunkRecord, 0, len(sections))
 	for _, section := range sections {
-		pieces := splitChunkText(section.Content, i.chunkTokens, i.chunkOverlap)
+		headerPath := strings.TrimSpace(section.HeaderPath)
+		if headerPath == "" {
+			headerPath = "root"
+		}
+		var pieces []string
+		if layout := layouts[headerPath]; layout != nil {
+			pieces = layout.split(section.Content)
+		} else {
+			pieces = splitChunkText(section.Content, i.chunkTokens, i.chunkOverlap)
+		}
 		for _, piece := range pieces {
 			trimmed := strings.TrimSpace(piece)
 			if trimmed == "" {
 				continue
-			}
-
-			headerPath := strings.TrimSpace(section.HeaderPath)
-			if headerPath == "" {
-				headerPath = "root"
 			}
 
 			ordinal := ordinals[headerPath]
